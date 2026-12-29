@@ -66,6 +66,7 @@ impl BridgeStream {
         }
     }
 
+    #[cfg(any(target_os = "macos", feature = "local-mic"))]
     pub fn set_nonblocking(&self, nb: bool) -> std::io::Result<()> {
         match self {
             #[cfg(unix)]
@@ -338,17 +339,17 @@ pub fn run_ssh(args: &[String]) -> Result<ExitCode> {
     // discover the newest live bridge socket without refreshing their environment.
     let remote_bootstrap = if remote_cmd.is_empty() {
         format!(
-            "export CHICKEN_BRIDGE='{remote_sock}'; \
-ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true; \
-\"${{SHELL:-/bin/bash}}\" -l; \
+            "export CHICKEN_BRIDGE='{remote_sock}'\n\
+ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true\n\
+\"${{SHELL:-/bin/bash}}\" -l\n\
 _rc=$?; rm -f '{remote_sock}'; exit $_rc"
         )
     } else {
         let user_cmd = remote_cmd.join(" ");
         format!(
-            "export CHICKEN_BRIDGE='{remote_sock}'; \
-ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true; \
-{user_cmd}; \
+            "export CHICKEN_BRIDGE='{remote_sock}'\n\
+ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true\n\
+{user_cmd}\n\
 _rc=$?; rm -f '{remote_sock}'; exit $_rc"
         )
     };
