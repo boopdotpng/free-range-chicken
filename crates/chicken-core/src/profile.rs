@@ -162,12 +162,12 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "description": { "type": "string", "description": "Optional short label (3-6 words) describing what this command does" },
+                    "description": { "type": "string", "description": "3-6 words the user sees as this command's label, e.g. \"Run carton tests\"" },
                     "timeout_ms": { "type": "integer", "description": "How long to wait before moving the command to the background" },
                     "cwd": { "type": "string", "description": "Working directory, if not the project directory" },
                     "stdin": { "type": "boolean", "description": "true to open a writable stdin pipe (default false: stdin is /dev/null); required for jobs(\"input\", ...)" }
                 },
-                "required": ["command"]
+                "required": ["command", "description"]
             }
         }),
         json!({
