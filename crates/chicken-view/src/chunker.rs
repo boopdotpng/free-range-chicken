@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 /// Minimum spacing for word-only updates (roughly one 120 Hz frame).
 const PHRASE: Duration = Duration::from_millis(8);
+/// Ceiling for holding incomplete spans or code lines on slow token streams, so output glides
+/// continuously instead of freezing for seconds and dumping chunks.
+const MAX_HOLD: Duration = Duration::from_millis(120);
 
 const ABBREVIATIONS: [&str; 16] = [
     "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "cf", "approx", "fig", "no", "jr",
@@ -20,6 +23,8 @@ pub struct Chunker {
     /// Byte length of the complete, safe prefix awaiting the next frame.
     ready: usize,
     last_commit: Option<Instant>,
+    /// When `pending` last became non-empty (or after a partial drain), for `MAX_HOLD`.
+    pending_since: Option<Instant>,
 }
 
 impl Default for Chunker {
@@ -30,36 +35,113 @@ impl Default for Chunker {
             line_start: true,
             ready: 0,
             last_commit: None,
+            pending_since: None,
         }
     }
 }
 
 impl Chunker {
     pub fn push(&mut self, delta: &str, now: Instant) -> Option<String> {
+        if self.pending.is_empty() && !delta.is_empty() {
+            self.pending_since = Some(now);
+        }
         self.pending.push_str(delta);
         let (urgent, ready) = self.boundaries();
         self.ready = ready;
         // Check on arrival as well as on the timer: a busy stream may never go idle.
-        if self.deadline().is_some_and(|t| now < t) {
-            self.take(urgent, now)
-        } else {
-            self.take(ready, now)
+        if self.phrase_deadline().is_some_and(|t| now < t) {
+            return self.take(urgent, now);
         }
+        if ready > 0 {
+            return self.take(ready, now);
+        }
+        if self.stall_deadline().is_some_and(|t| now >= t) {
+            let end = self.stall_flush_end();
+            return self.take(end, now);
+        }
+        None
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<String> {
-        if now < self.deadline()? {
-            return None;
+        if self.ready > 0 {
+            if now < self.phrase_deadline()? {
+                return None;
+            }
+            return self.take(self.ready, now);
         }
-        self.take(self.ready, now)
+        if now >= self.stall_deadline()? {
+            let end = self.stall_flush_end();
+            return self.take(end, now);
+        }
+        None
     }
 
-    /// An incomplete word or open span can't progress without new data; don't poll it.
+    /// Next time `tick` can commit held text (either a coalesced word burst or a slow-stream
+    /// stall ceiling).
     pub fn deadline(&self) -> Option<Instant> {
+        if self.ready > 0 {
+            self.phrase_deadline()
+        } else {
+            self.stall_deadline()
+        }
+    }
+
+    fn phrase_deadline(&self) -> Option<Instant> {
         if self.ready == 0 {
             return None;
         }
         Some(self.last_commit? + PHRASE)
+    }
+
+    fn stall_deadline(&self) -> Option<Instant> {
+        if self.stall_flush_end() == 0 {
+            return None;
+        }
+        Some(self.pending_since? + MAX_HOLD)
+    }
+
+    /// Safe byte prefix to flush when `MAX_HOLD` elapses on a slow stream. Never splits a
+    /// potential code-fence opener/closer, a markdown table row, or a bare list/heading marker.
+    fn stall_flush_end(&self) -> usize {
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let mut safe = 0;
+        let mut start = 0;
+        let mut fence = self.fence;
+        for line in self.pending.split_inclusive('\n') {
+            let end = start + line.len();
+            let at_start = start > 0 || self.line_start;
+            let trimmed = line.trim_start();
+            if line.ends_with('\n') {
+                if at_start && is_fence(line) {
+                    fence = !fence;
+                }
+                safe = end;
+                start = end;
+                continue;
+            }
+            // Incomplete trailing line: never flush a potential fence delimiter, table row,
+            // bare list/heading marker, or punctuation-only opener.
+            let potential_fence = at_start
+                && (trimmed.starts_with('`') || trimmed.starts_with('~'))
+                && (is_fence(line)
+                    || trimmed
+                        .chars()
+                        .all(|c| c == '`' || c == '~'));
+            let is_table = !fence && at_start && trimmed.starts_with('|');
+            let bare = !fence && at_start && bare_marker(line);
+            let only_opener = !fence
+                && matches!(
+                    trimmed.trim_end(),
+                    "" | "*" | "**" | "`" | "[" | "]("
+                );
+            if !potential_fence && !is_table && !bare && !only_opener {
+                safe = end;
+            }
+            break;
+        }
+        safe
     }
 
     /// Everything held, e.g. at TextDone or cancellation. The next message starts fresh.
@@ -78,8 +160,13 @@ impl Chunker {
             }
             self.line_start = line.ends_with('\n');
         }
-        self.ready -= end;
+        self.ready = self.ready.saturating_sub(end);
         self.last_commit = Some(now);
+        self.pending_since = if self.pending.is_empty() {
+            None
+        } else {
+            Some(now)
+        };
         Some(chunk)
     }
 
@@ -307,9 +394,9 @@ mod tests {
         let t = Instant::now();
         let mut c = Chunker::default();
         assert!(c.push("Hel", t).is_none());
-        assert_eq!(c.deadline(), None);
+        assert_eq!(c.deadline(), Some(t + MAX_HOLD));
         assert_eq!(c.push("lo wor", t).as_deref(), Some("Hello "));
-        assert_eq!(c.deadline(), None);
+        assert_eq!(c.deadline(), Some(t + MAX_HOLD));
         let later = t + Duration::from_secs(2);
         assert_eq!(c.push("ld ", later).as_deref(), Some("world "));
         assert_eq!(c.flush(), "");
@@ -326,7 +413,7 @@ mod tests {
         assert_eq!(c.deadline(), Some(t + PHRASE));
         assert!(c.tick(t + PHRASE / 2).is_none());
         assert_eq!(c.tick(t + PHRASE).as_deref(), Some("second third "));
-        assert_eq!(c.deadline(), None);
+        assert_eq!(c.deadline(), Some(t + PHRASE + MAX_HOLD));
         assert_eq!(
             c.push("ial. Next word", t + PHRASE).as_deref(),
             Some("partial. ")
@@ -336,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_open_construct_waits() {
+    fn open_constructs_wait_briefly_then_glide_on_slow_streams() {
         let t = Instant::now();
         let mut c = Chunker::default();
         for span in [
@@ -346,10 +433,13 @@ mod tests {
             "[a link](a url",
         ] {
             assert_eq!(c.push(&format!("Look {span}"), t).as_deref(), Some("Look "));
-            assert_eq!(c.deadline(), None);
-            assert!(c.tick(t + Duration::from_secs(2)).is_none());
-            assert_eq!(c.flush(), span);
+            assert_eq!(c.deadline(), Some(t + MAX_HOLD));
+            assert!(c.tick(t + MAX_HOLD / 2).is_none());
+            // Slow streams never freeze indefinitely: MAX_HOLD flushes the open span smoothly.
+            assert_eq!(c.tick(t + MAX_HOLD).as_deref(), Some(span));
+            assert_eq!(c.flush(), "");
         }
+        // Structural starters (tables, fences, bare markers) still wait rather than flickering.
         for input in [
             "| Name. | Time",
             "```rs ",
@@ -388,15 +478,19 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_fence_lines_wait() {
+    fn incomplete_fence_lines_wait_briefly_then_stream_safely() {
         let t0 = Instant::now();
-        // Inside a fence, complete lines stream immediately while partial lines wait.
+        // Fast bursts commit complete fence lines; slow streams flush partial code after MAX_HOLD
+        // while keeping closing fence detection intact.
         let mut c = Chunker::default();
         assert_eq!(
             c.push("```\nline one\nline t", t0).as_deref(),
             Some("```\nline one\n")
         );
-        assert!(c.push("wo\n", t0).as_deref() == Some("line two\n"));
-        assert_eq!(c.push("```\n", t0).as_deref(), Some("```\n"));
+        assert_eq!(c.tick(t0 + MAX_HOLD).as_deref(), Some("line t"));
+        assert_eq!(c.push("wo\n", t0 + MAX_HOLD).as_deref(), Some("wo\n"));
+        assert!(c.push("```", t0 + MAX_HOLD).is_none());
+        assert_eq!(c.deadline(), None, "potential closing fence waits for newline");
+        assert_eq!(c.push("\n", t0 + MAX_HOLD * 2).as_deref(), Some("```\n"));
     }
 }
