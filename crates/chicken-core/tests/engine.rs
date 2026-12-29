@@ -1886,7 +1886,7 @@ log(JSON.stringify({
   files,
   missingGrep: missingGrepErr.includes("not found"),
   missingGlob: missingGlobErr.includes("not found"),
-  sigThrew: sigErr.includes("signal"),
+  sigThrew: sigErr.includes("signal") || sigErr.includes("exited 137"),
   closedOk: closed.ok && closed.was_open,
   wcTail: st1.tail.trim(),
   wcExit: st1.exit,
