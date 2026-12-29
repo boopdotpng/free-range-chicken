@@ -10,6 +10,8 @@ pub enum Outcome {
     /// The model is still writing the call.
     Writing,
     Running,
+    /// A recorded call with no known result, e.g. a detached job on resume.
+    Unknown,
     Ok,
     Failed(String),
 }
@@ -31,8 +33,15 @@ pub struct Step {
     /// Kinds of operations a code program ran.
     pub ops: Vec<StepKind>,
     pub failed_ops: usize,
-    /// Settled labels, shown only in the expanded view.
-    pub details: Vec<String>,
+    /// What the one-line view can't say (a message's words, a program's operations), for
+    /// Ctrl+O. Never a restatement of the step itself.
+    pub notes: Vec<String>,
+    /// The shell command, tidied: no `cd` preamble, env assignments or `| tail`.
+    pub command: Option<String>,
+    /// Patterns a code program looked for, kept apart from the files it touched.
+    pub patterns: Vec<String>,
+    /// A search that found nothing. `rg` exits 1 for that; it isn't a failure.
+    pub no_match: bool,
     /// The subagent this call started.
     pub agent: Option<String>,
     /// The background job this call started, and once it ended, its exit code and run time.
@@ -68,7 +77,10 @@ impl Step {
             written: 0,
             ops: Vec::new(),
             failed_ops: 0,
-            details: Vec::new(),
+            notes: Vec::new(),
+            command: None,
+            patterns: Vec::new(),
+            no_match: false,
             agent: None,
             job: None,
             job_ended: None,
@@ -112,6 +124,39 @@ impl Step {
         }
     }
 
+    /// What to name this step by: patterns for a search, else files, scripts or people.
+    pub fn whats(&self) -> &[String] {
+        if self.kind() == StepKind::Search && !self.patterns.is_empty() {
+            &self.patterns
+        } else {
+            &self.targets
+        }
+    }
+
+    /// Its pass or fail is news: `cargo test`, and also `run.sh` when run as `tests/run.sh`.
+    pub fn is_check(&self) -> bool {
+        self.kind() == StepKind::Run
+            && self.targets.iter().any(|t| {
+                crate::activity::is_check(t)
+                    || self.command.as_ref().is_some_and(|c| {
+                        c.split_whitespace()
+                            .any(|w| w.ends_with(t.as_str()) && crate::activity::is_check(w))
+                    })
+            })
+    }
+
+    /// How long a command ran: its job's time if it went to the background, once that ends.
+    pub fn run_ms(&self) -> Option<u64> {
+        if let Some((_, ms)) = self.job_ended {
+            return Some(ms);
+        }
+        if self.job.is_some() || !is_run(self.kind()) {
+            return None;
+        }
+        let from = self.run_started.unwrap_or(self.started);
+        Some(self.ended?.saturating_duration_since(from).as_millis() as u64)
+    }
+
     pub fn duration(&self, now: Instant) -> Duration {
         self.ended
             .unwrap_or(now)
@@ -144,6 +189,32 @@ pub struct Stretch {
     pub agents: Vec<String>,
     /// Background jobs started in this stretch, by job ID.
     pub jobs: Vec<String>,
+}
+
+/// How a piece of a receipt reads; frontends map these to colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Plain,
+    /// A file, command, pattern or subagent.
+    Name,
+    Added,
+    Removed,
+    Good,
+    Bad,
+    Dim,
+}
+
+/// A run of receipt text in one ink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bit {
+    pub ink: Ink,
+    pub text: String,
+}
+
+impl Bit {
+    fn new(ink: Ink, text: impl Into<String>) -> Self {
+        Self { ink, text: text.into() }
+    }
 }
 
 /// One summary line of a live stretch, e.g. `ran bench.py ✓ · test_strided.py ✗ exit 1`.
@@ -201,6 +272,14 @@ pub struct Beat {
     pub agent: Option<String>,
     /// Image path when this beat included reading an image (for click-to-expand).
     pub image_path: Option<std::path::PathBuf>,
+    /// The command as a person would type it, for a shell step.
+    pub command: Option<String>,
+    /// See [`Step::is_check`].
+    pub check: bool,
+    /// A search that came back empty.
+    pub no_match: bool,
+    /// What a message said or a code program did, for Ctrl+O.
+    pub notes: Vec<String>,
 }
 
 impl Stretch {
@@ -229,90 +308,196 @@ impl Stretch {
         self.steps.iter().rev().find(|s| s.live())
     }
 
-    fn unique_targets(&self, kind: StepKind) -> usize {
-        let mut t: Vec<&String> = self
-            .steps
-            .iter()
-            .filter(|s| s.kind() == kind)
-            .flat_map(|s| &s.targets)
-            .collect();
-        t.sort();
-        t.dedup();
-        t.len()
-    }
-
-    /// `Edited 3 files · ran 5 commands (2 failed) · read 52 files · searched 1 pattern`.
+    /// The receipt as plain text.
     pub fn summary(&self) -> String {
         self.summary_named(&|_| None)
     }
 
-    /// The summary with subagents named (`started agent-1`) when `name` knows them by
-    /// activity ID. Every count has its noun; failures sit on the kind that failed; edits come
-    /// first, then kinds with failures, then commands, reads, searches, agents, messages.
     pub fn summary_named(&self, name: &dyn Fn(&str) -> Option<String>) -> String {
-        let of = |f: &dyn Fn(StepKind) -> bool| -> Vec<&Step> {
-            self.steps.iter().filter(|s| f(s.kind())).collect()
-        };
-        let plural = |n: usize, one: &str, many: &str| {
-            if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
-        };
-        // (rank, phrase, failures)
-        let mut parts: Vec<(usize, String, usize)> = Vec::new();
-        let failed = |steps: &[&Step]| steps.iter().filter(|s| s.failed()).count();
-        let edits = of(&|k| k == StepKind::Edit);
-        if !edits.is_empty() {
-            let n = self.unique_targets(StepKind::Edit).max(1);
-            parts.push((0, format!("edited {}", plural(n, "file", "files")), failed(&edits)));
+        self.receipt(name).into_iter().map(|b| b.text).collect()
+    }
+
+    /// What this stretch amounted to, by name and in order of consequence: files edited, how
+    /// the commands turned out, then what was looked at. `name` knows subagents by activity ID.
+    /// `Edited eggs.rs +4 −1 · ran cargo test ✓ 14s · explored 5 files, 2 searches`.
+    pub fn receipt(&self, name: &dyn Fn(&str) -> Option<String>) -> Vec<Bit> {
+        let segments = [
+            self.edits_receipt(),
+            self.runs_receipt(),
+            self.looks_receipt(),
+            self.people_receipt(name),
+        ];
+        let mut out: Vec<Bit> = Vec::new();
+        for segment in segments.into_iter().filter(|s| !s.is_empty()) {
+            if !out.is_empty() {
+                out.push(Bit::new(Ink::Dim, crate::tuning::SUMMARY_SEPARATOR));
+            }
+            out.extend(segment);
         }
-        let runs = of(&is_run);
-        if !runs.is_empty() {
-            let text = format!("ran {}", plural(runs.len(), "command", "commands"));
-            parts.push((2, text, failed(&runs)));
+        if out.is_empty() {
+            out.push(Bit::new(Ink::Plain, "checked on background work"));
         }
-        let reads = of(&|k| k == StepKind::Read);
-        if !reads.is_empty() {
-            let n = self.unique_targets(StepKind::Read).max(1);
-            parts.push((3, format!("read {}", plural(n, "file", "files")), failed(&reads)));
+        let first = &mut out[0].text;
+        if let Some(c) = first.chars().next() {
+            *first = c.to_uppercase().chain(first.chars().skip(1)).collect();
         }
-        let searches = of(&|k| k == StepKind::Search);
-        if !searches.is_empty() {
-            let text = format!("searched {}", plural(searches.len(), "pattern", "patterns"));
-            parts.push((4, text, failed(&searches)));
+        out
+    }
+
+    fn of(&self, kind: StepKind) -> Vec<&Step> {
+        self.steps.iter().filter(|s| s.kind() == kind).collect()
+    }
+
+    fn edits_receipt(&self) -> Vec<Bit> {
+        let steps = self.of(StepKind::Edit);
+        if steps.is_empty() {
+            return vec![];
         }
-        let agents = of(&|k| k == StepKind::Agent);
-        if !agents.is_empty() {
-            let names: Vec<String> = agents
-                .iter()
-                .filter_map(|s| s.agent.as_deref().and_then(name))
-                .collect();
-            let text = if !names.is_empty() && names.len() == agents.len() && names.len() <= 3 {
-                format!("started {}", names.join(", "))
-            } else {
-                format!("started {}", plural(agents.len(), "agent", "agents"))
+        let failed = steps.iter().filter(|s| s.failed()).count();
+        let files = unique(steps.iter().filter(|s| !s.failed()).flat_map(|s| &s.targets));
+        if failed == steps.len() {
+            let tried = unique(steps.iter().flat_map(|s| s.targets.iter().chain(&s.preview_target)));
+            let mut out = vec![Bit::new(Ink::Bad, "couldn't edit ")];
+            out.extend(names(&tried, "a file"));
+            return out;
+        }
+        let mut out = vec![Bit::new(Ink::Plain, "edited ")];
+        out.extend(names(&files, "a file"));
+        let (add, del) = steps
+            .iter()
+            .filter_map(|s| s.diffstat)
+            .fold((0, 0), |(a, d), (x, y)| (a + x, d + y));
+        if add > 0 {
+            out.push(Bit::new(Ink::Added, format!(" +{add}")));
+        }
+        if del > 0 {
+            out.push(Bit::new(Ink::Removed, format!(" −{del}")));
+        }
+        out
+    }
+
+    /// Commands by name with their latest result: ones still failing first, then the newest.
+    fn runs_receipt(&self) -> Vec<Bit> {
+        let mut latest: Vec<(&str, &Step)> = Vec::new();
+        for step in self.steps.iter().rev() {
+            if !matches!(step.kind(), StepKind::Run | StepKind::Mcp | StepKind::Other) {
+                continue;
+            }
+            let label = match step.targets.last() {
+                Some(t) => t.as_str(),
+                None if step.tool == "code" => "a script",
+                None if step.tool == "handoff" => "a handoff",
+                None => "a command",
             };
-            parts.push((5, text, failed(&agents)));
+            if !latest.iter().any(|(l, _)| *l == label) {
+                latest.push((label, step));
+            }
         }
-        let messages = of(&|k| k == StepKind::Message);
+        if latest.is_empty() {
+            return vec![];
+        }
+        latest.sort_by_key(|(_, s)| !s.failed());
+        let mut out = vec![Bit::new(Ink::Plain, "ran ")];
+        for (i, (label, step)) in latest.iter().take(crate::tuning::RECEIPT_RUNS).enumerate() {
+            if i > 0 {
+                out.push(Bit::new(Ink::Plain, ", "));
+            }
+            out.push(Bit::new(Ink::Name, *label));
+            let pending = step.job.is_some() && step.job_ended.is_none();
+            if let Some(reason) = step.reason() {
+                out.push(Bit::new(Ink::Bad, format!(" {} {reason}", crate::tuning::FAILED_GLYPH)));
+            } else if pending {
+                out.push(Bit::new(Ink::Dim, format!(" {}", crate::tuning::BACKGROUND_NOTE)));
+            } else if step.outcome == Outcome::Ok && step.is_check() {
+                out.push(Bit::new(Ink::Good, " ✓"));
+            }
+            if !step.failed()
+                && let Some(t) = step.run_ms().and_then(crate::format::took)
+            {
+                out.push(Bit::new(Ink::Dim, format!(" {t}")));
+            }
+        }
+        if latest.len() > crate::tuning::RECEIPT_RUNS {
+            let more = latest.len() - crate::tuning::RECEIPT_RUNS;
+            out.push(Bit::new(Ink::Dim, format!(" +{more}")));
+        }
+        out
+    }
+
+    /// Reads and searches, folded together: only a lone few are worth naming.
+    fn looks_receipt(&self) -> Vec<Bit> {
+        let reads = self.of(StepKind::Read);
+        let searches = self.of(StepKind::Search);
+        if reads.is_empty() && searches.is_empty() {
+            return vec![];
+        }
+        let failed = reads.iter().chain(&searches).filter(|s| s.failed()).count();
+        if failed == reads.len() + searches.len() {
+            let tried = unique(reads.iter().chain(&searches).flat_map(|s| s.whats()));
+            let mut out = vec![Bit::new(Ink::Bad, "couldn't read ")];
+            out.extend(names(&tried, "a file"));
+            return out;
+        }
+        let seen = unique(reads.iter().filter(|s| !s.failed()).flat_map(|s| &s.targets));
+        // Directory listings (`src/`) are looking around, not reading.
+        let files: Vec<&str> = seen.into_iter().filter(|t| !t.ends_with('/')).collect();
+        let patterns = unique(searches.iter().filter(|s| !s.failed()).flat_map(|s| s.whats()));
+        let hunted = searches.iter().filter(|s| !s.failed()).count();
+        let mut out = match (files.len(), hunted) {
+            (0, 0) => vec![Bit::new(Ink::Plain, "looked around")],
+            (0, n) if n <= 2 && patterns.len() == n => {
+                let quoted: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
+                vec![
+                    Bit::new(Ink::Plain, "searched "),
+                    Bit::new(Ink::Name, quoted.join(", ")),
+                ]
+            }
+            (0, n) => vec![Bit::new(Ink::Plain, format!("searched {}", plural(n, "pattern", "patterns")))],
+            (n, 0) if n <= 2 => {
+                let mut out = vec![Bit::new(Ink::Plain, "read ")];
+                out.extend(names(&files, "a file"));
+                out
+            }
+            (n, 0) => vec![Bit::new(Ink::Plain, format!("read {n} files"))],
+            (n, m) => vec![Bit::new(
+                Ink::Plain,
+                format!("explored {}, {}", plural(n, "file", "files"), plural(m, "search", "searches")),
+            )],
+        };
+        if failed > 0 {
+            out.push(Bit::new(Ink::Dim, format!(" ({failed} failed)")));
+        }
+        out
+    }
+
+    fn people_receipt(&self, name: &dyn Fn(&str) -> Option<String>) -> Vec<Bit> {
+        let mut out = Vec::new();
+        let agents = self.of(StepKind::Agent);
+        if !agents.is_empty() {
+            let known: Vec<String> =
+                agents.iter().filter_map(|s| s.agent.as_deref().and_then(name)).collect();
+            out.push(Bit::new(Ink::Plain, "started "));
+            out.push(if known.len() == agents.len() && known.len() <= 3 {
+                Bit::new(Ink::Name, known.join(", "))
+            } else {
+                Bit::new(Ink::Plain, plural(agents.len(), "agent", "agents"))
+            });
+        }
+        let messages = self.of(StepKind::Message);
         if !messages.is_empty() {
-            let text = format!("sent {}", plural(messages.len(), "message", "messages"));
-            parts.push((6, text, failed(&messages)));
+            if !out.is_empty() {
+                out.push(Bit::new(Ink::Dim, crate::tuning::SUMMARY_SEPARATOR));
+            }
+            let to = unique(messages.iter().flat_map(|s| &s.targets));
+            if to.is_empty() {
+                out.push(Bit::new(Ink::Plain, "sent a message"));
+            } else {
+                let to: Vec<String> = to.iter().map(|t| crate::tuning::chick_name(t)).collect();
+                out.push(Bit::new(Ink::Plain, "messaged "));
+                out.push(Bit::new(Ink::Name, to.join(", ")));
+            }
         }
-        // Kinds with failures move up behind edits.
-        parts.sort_by_key(|(rank, _, f)| match (*rank, *f) {
-            (0, _) => 0,
-            (r, f) if f > 0 => 1 + r,
-            (r, _) => 10 + r,
-        });
-        let s = parts
-            .into_iter()
-            .map(|(_, text, f)| if f > 0 { format!("{text} ({f} failed)") } else { text })
-            .collect::<Vec<_>>()
-            .join(crate::tuning::SUMMARY_SEPARATOR);
-        let mut chars = s.chars();
-        match chars.next() {
-            Some(c) => c.to_uppercase().chain(chars).collect(),
-            None => s,
-        }
+        out
     }
 
     /// Up to three lines: what was read, what ran (with outcomes), what was edited.
@@ -369,6 +554,11 @@ impl Stretch {
     /// into single beats so a 45-call silent tirade stays compact and readable. Older beats
     /// beyond `max_beats` roll up into `Earlier`.
     pub fn storyline(&self, max_beats: usize) -> Storyline {
+        roll_up(self.beats(true), max_beats)
+    }
+
+    /// Completed steps in order: folded into beats for the live view, or one each (Ctrl+O).
+    pub fn beats(&self, folded: bool) -> Vec<Beat> {
         let mut beats: Vec<Beat> = Vec::new();
         for step in &self.steps {
             if step.live() {
@@ -377,18 +567,11 @@ impl Stretch {
             let kind = step.kind();
             let is_code_pure = step.tool == "code" && step.ops.is_empty();
             let background = step.job.is_some();
-            let done = !background || step.job_ended.is_some();
+            let done = step.outcome != Outcome::Unknown && (!background || step.job_ended.is_some());
             let ok = done.then(|| !step.failed());
-            let took_ms = match step.job_ended {
-                Some((_, ms)) => Some(ms),
-                None if done && !background && is_run(kind) => step.ended.map(|e| {
-                    let from = step.run_started.unwrap_or(step.started);
-                    e.saturating_duration_since(from).as_millis() as u64
-                }),
-                None => None,
-            };
+            let took_ms = step.run_ms();
             let mut targets: Vec<String> = step
-                .targets
+                .whats()
                 .iter()
                 .filter(|t| !t.is_empty())
                 .cloned()
@@ -429,8 +612,10 @@ impl Stretch {
             }
 
             // Decide whether to fold into the previous beat.
-            let fold = beats.last().is_some_and(|prev| {
-                if prev.kind != kind || prev.verb != verb || prev.background != background {
+            let fold = folded && beats.last().is_some_and(|prev| {
+                if prev.kind != kind || prev.verb != verb || prev.background != background
+                    || prev.no_match != step.no_match
+                {
                     return false;
                 }
                 match kind {
@@ -452,6 +637,7 @@ impl Stretch {
             if fold {
                 let prev = beats.last_mut().expect("checked");
                 prev.count += 1;
+                prev.notes.extend(step.notes.iter().cloned());
                 if step.failed() {
                     prev.failed_count += 1;
                     prev.reason = reason.or(prev.reason.take());
@@ -494,10 +680,39 @@ impl Stretch {
                     background,
                     agent: step.agent.clone(),
                     image_path: step.image_path.clone(),
+                    command: step.command.clone(),
+                    check: step.is_check(),
+                    no_match: step.no_match,
+                    notes: step.notes.clone(),
                 });
             }
         }
+        beats
+    }
 
+    /// Failed steps in a row at the end of the stretch.
+    pub fn fail_streak(&self) -> usize {
+        self.steps
+            .iter()
+            .rev()
+            .filter(|s| !s.live())
+            .take_while(|s| s.failed())
+            .count()
+    }
+
+    /// The model keeps failing: several steps in a row, or the same target again and again.
+    pub fn trouble(&self) -> bool {
+        self.fail_streak() >= TROUBLE_STREAK
+            || self
+                .lines()
+                .iter()
+                .flat_map(|l| &l.entries)
+                .any(|e| e.streak >= TROUBLE_STREAK)
+    }
+}
+
+/// Keep the newest beats and count the rest.
+fn roll_up(mut beats: Vec<Beat>, max_beats: usize) -> Storyline {
         // Never collapse a single beat into a 1-row summary: that saves zero rows and hides detail.
         if beats.len() <= max_beats + 1 {
             return Storyline {
@@ -556,25 +771,34 @@ impl Stretch {
         }
     }
 
-    /// Failed steps in a row at the end of the stretch.
-    pub fn fail_streak(&self) -> usize {
-        self.steps
-            .iter()
-            .rev()
-            .filter(|s| !s.live())
-            .take_while(|s| s.failed())
-            .count()
-    }
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
 
-    /// The model keeps failing: several steps in a row, or the same target again and again.
-    pub fn trouble(&self) -> bool {
-        self.fail_streak() >= TROUBLE_STREAK
-            || self
-                .lines()
-                .iter()
-                .flat_map(|l| &l.entries)
-                .any(|e| e.streak >= TROUBLE_STREAK)
+/// Non-empty strings in first-seen order.
+fn unique<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for t in items.filter(|t| !t.is_empty()) {
+        if !out.contains(&t.as_str()) {
+            out.push(t);
+        }
     }
+    out
+}
+
+/// `a.rs, b.rs, c.rs`, or `a.rs, b.rs +4` past the limit.
+fn names(all: &[&str], none: &str) -> Vec<Bit> {
+    let max = crate::tuning::RECEIPT_FILES;
+    if all.is_empty() {
+        return vec![Bit::new(Ink::Plain, none)];
+    }
+    if all.len() <= max {
+        return vec![Bit::new(Ink::Name, all.join(", "))];
+    }
+    vec![
+        Bit::new(Ink::Name, all[..max - 1].join(", ")),
+        Bit::new(Ink::Dim, format!(" +{}", all.len() - (max - 1))),
+    ]
 }
 
 /// One entry per target, newest first. With `outcomes`, each carries its latest result, its
@@ -582,7 +806,7 @@ impl Stretch {
 fn targets(steps: &[&Step], outcomes: bool) -> Vec<Entry> {
     let mut out: Vec<(Entry, bool)> = Vec::new();
     for step in steps {
-        let done = !step.live();
+        let done = !step.live() && step.outcome != Outcome::Unknown;
         for target in step.targets.iter().filter(|t| !t.is_empty()) {
             if let Some((e, counting)) = out.iter_mut().find(|(e, _)| e.target == *target) {
                 // An older step of a target already listed: extend its streak, or find when it
@@ -661,7 +885,7 @@ mod tests {
         st.steps.push(step("edit", "kernel.py", Outcome::Ok, t));
         assert_eq!(
             st.summary(),
-            "Edited 1 file · ran 2 commands (1 failed) · read 2 files · searched 2 patterns"
+            "Edited kernel.py · ran test.py ✗ exit 1, bench.py · explored 2 files, 2 searches"
         );
         let lines = st.lines();
         assert_eq!(lines.len(), 3);
@@ -683,17 +907,49 @@ mod tests {
         for _ in 0..4 {
             st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
         }
-        assert_eq!(st.summary(), "Ran 4 commands · searched 1 pattern");
+        assert_eq!(st.summary(), "Ran cargo test ✓ · searched 1 pattern");
         st.steps.push(step("read", "a.rs", Outcome::Failed("not found".into()), t));
         let mut agent = step("agent", "", Outcome::Ok, t);
         agent.agent = Some("act-1".into());
         st.steps.push(agent);
         assert_eq!(
             st.summary(),
-            "Read 1 file (1 failed) · ran 4 commands · searched 1 pattern · started 1 agent"
+            "Ran cargo test ✓ · searched 1 pattern (1 failed) · started 1 agent"
         );
         let named = st.summary_named(&|id| (id == "act-1").then(|| "agent-1".to_owned()));
         assert!(named.ends_with("started agent-1"), "{named}");
+    }
+
+    #[test]
+    fn receipts_tell_how_things_ended() {
+        let t = Instant::now();
+        let mut st = Stretch::new(t);
+        st.steps.push(step("read", "./", Outcome::Ok, t));
+        assert_eq!(st.summary(), "Looked around", "a listing is not a file");
+        st.steps.push(step("read", "a.rs", Outcome::Ok, t));
+        assert_eq!(st.summary(), "Read a.rs");
+        // Failed, fixed, passed: only the ending matters.
+        st.steps.push(step("bash", "cargo test", Outcome::Failed("exit 101".into()), t));
+        let mut e = step("edit", "a.rs", Outcome::Ok, t);
+        e.diffstat = Some((4, 1));
+        st.steps.push(e);
+        st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
+        assert_eq!(st.summary(), "Edited a.rs +4 −1 · ran cargo test ✓ · read a.rs");
+        // Something still failing outranks newer successes; the rest are counted.
+        st.steps.push(step("bash", "cargo clippy", Outcome::Failed("exit 1".into()), t));
+        st.steps.push(step("bash", "git status", Outcome::Ok, t));
+        st.steps.push(step("bash", "git diff", Outcome::Ok, t));
+        assert_eq!(
+            st.summary(),
+            "Edited a.rs +4 −1 · ran cargo clippy ✗ exit 1, git diff +2 · read a.rs"
+        );
+        for f in ["b.rs", "c.rs", "d.rs"] {
+            st.steps.push(step("edit", f, Outcome::Ok, t));
+        }
+        assert!(st.summary().starts_with("Edited a.rs, b.rs +2 +4 −1"), "{}", st.summary());
+        let mut st = Stretch::new(t);
+        st.steps.push(step("read", "gone.rs", Outcome::Failed("not found".into()), t));
+        assert_eq!(st.summary(), "Couldn't read gone.rs");
     }
 
     #[test]
@@ -710,7 +966,7 @@ mod tests {
         assert_eq!((e.ok, e.took_ms), (Some(true), Some(8700)));
         st.steps[0].job_ended = Some((Some(2), 8700));
         st.steps[0].outcome = Outcome::Failed("exit 2".into());
-        assert_eq!(st.summary(), "Ran 1 command (1 failed)");
+        assert_eq!(st.summary(), "Ran cargo test ✗ exit 2");
     }
 
     #[test]

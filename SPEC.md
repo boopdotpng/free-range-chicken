@@ -156,9 +156,16 @@ await handoff(note)                        // explicit context rollover
 
 ### 6.0 Built around Astra, not copied from Claude Code
 
-Astra works in long silent stretches where the model, not the tools, is the wait ([measurements](FINDINGS.md#astras-working-rhythm)). The unit of activity display is therefore a **stretch**: everything between two assistant messages. It renders as one live block of fixed height: a strip with one glyph per step (`·` read, `/` search, `▸` run, `✎` edit, `◆` agent or message, `✗` failed), up to three summary lines (files read, what ran and how it turned out, files edited), and a "now" line with the real phase (`waiting`, `thinking`, `writing a command · 6s`, `running · 1.2s`). When prose arrives or the turn ends, the stretch collapses to one line plus its strip. After repeated failures, the dot turns amber for the user; nothing is sent to the model.
+Astra works in long silent stretches where the model, not the tools, is the wait ([measurements](FINDINGS.md#astras-working-rhythm)). The unit of activity display is therefore a **stretch**: everything between two assistant messages.
 
-Not shown by default: one row per call, commands, diffs, output previews, thinking blocks, turn receipts with stats, the model name, context and cache figures below 75%. Ctrl+O expands any stretch into per-step detail. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Glyphs, labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
+- **Live:** one heading (a verb kept for the whole turn, and the turn's clock), then a storyline of rail, verb and target. Related steps fold into one row, older rows roll up into `earlier`, and the last row says what is happening now, with up to three lines of live output. Searches show their pattern and commands show the part that matters, without `cd` preambles or `| tail`.
+- **Settled:** a quiet one-line receipt, by name and in order of consequence: files edited with `+N −M`, how commands ended (still-failing ones first), then what was looked at. Only checks (tests, builds, lints) earn a `✓`. A search with no matches is not a failure.
+- **Unfolded** (click, or Ctrl+O): every step in the same columns, with full commands.
+- **The model's words come first.** `●` marks only prose: gray for commentary, yolk for the final answer.
+- **The page holds still.** Rows freed when a stretch folds are held as blanks for the next prose to fill, and a scrolled reader keeps their place.
+- After repeated failures the heading turns red for the user; nothing is sent to the model.
+
+**Never shown: diffs.** Not inline, not on Ctrl+O. Read them in an editor. Also not shown by default: thinking blocks, turn receipts with stats, the model name, context and cache figures below 75%. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
 
 ### 6.1 Activity is a view of events
 

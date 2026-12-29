@@ -38,13 +38,40 @@ pub struct ImageRef {
     pub data_base64: Option<Arc<str>>,
 }
 
+/// What a piece of prose is, as the model marked it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Voice {
+    /// Said while working.
+    #[default]
+    Aside,
+    /// The reply the turn was for.
+    Answer,
+}
+
+impl Voice {
+    fn from_phase(phase: Option<&str>) -> Self {
+        match phase {
+            Some("final_answer") => Self::Answer,
+            _ => Self::Aside,
+        }
+    }
+}
+
+/// Prose committed a moment ago, so a frontend can fade it in.
+#[derive(Clone, Copy, Debug)]
+pub struct Fresh {
+    /// Non-blank characters.
+    pub chars: usize,
+    pub at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub enum Block {
     User(String),
     /// A steer the engine actually delivered mid-turn.
     Steer(String),
     /// Committed assistant prose (Markdown). Grows while streaming.
-    Assistant(String),
+    Assistant(String, Voice),
     /// The tool calls between two pieces of prose.
     Stretch(Stretch),
     Image(ImageRef),
@@ -92,6 +119,8 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub started: Instant,
+    /// The live line's label for this whole turn.
+    pub verb: &'static str,
     phase: Phase,
     /// The phase on display and since when: changes are held for `PHASE_HOLD` so
     /// sub-second bursts don't flicker.
@@ -104,9 +133,10 @@ pub struct Turn {
 }
 
 impl Turn {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, verb: &'static str) -> Self {
         Self {
             started: now,
+            verb,
             phase: Phase::Waiting,
             shown: Phase::Waiting,
             shown_since: now,
@@ -273,6 +303,7 @@ impl AgentView {
         let step = self.session.stretches().last()?.current()?;
         let verb = tuning::doing(step.kind());
         Some(match step.targets.last() {
+            Some(t) if !t.is_empty() && step.kind() == StepKind::Search => format!("{verb} \"{t}\""),
             Some(t) if !t.is_empty() => format!("{verb} {t}"),
             _ => verb.to_owned(),
         })
@@ -316,7 +347,11 @@ pub struct Session {
     /// Messages typed during the turn and not yet sent (the frontend pushes; events clear).
     pub queue: crate::controls::Queue,
     rev: u64,
+    turns: usize,
     text: Option<usize>,
+    voice: Voice,
+    /// The newest prose, oldest first, all in the last assistant block.
+    fresh: VecDeque<Fresh>,
     text_chunks: Chunker,
     /// The stretch new calls join, until prose or the end of the turn.
     stretch: Option<usize>,
@@ -463,20 +498,22 @@ impl Session {
                     self.begin_turn(now);
                 }
             }
-            TextDelta { delta, .. } => {
+            TextDelta { delta, phase } => {
                 self.count(delta.len());
+                self.voice = Voice::from_phase(phase.as_deref());
                 if let Some(chunk) = self.text_chunks.push(delta, now) {
                     self.append_text(&chunk, now);
                 }
             }
-            TextDone { full, .. } => {
+            TextDone { full, phase } => {
+                self.voice = Voice::from_phase(phase.as_deref());
                 let rest = self.text_chunks.flush();
                 if !rest.is_empty() {
                     self.append_text(&rest, now);
                 }
                 if self.text.take().is_none() && !full.is_empty() {
                     self.close_stretch(now);
-                    self.push(Block::Assistant(clean(full)), true);
+                    self.push(Block::Assistant(clean(full), self.voice), true);
                 }
             }
             // Reasoning summaries aren't shown (the now-line says `thinking`); they only feed
@@ -584,8 +621,9 @@ impl Session {
                 step.live_tail.clear();
                 let message = step.base == StepKind::Message;
                 let mark = if *ok { "" } else { "! " };
-                step.details
-                    .push(format!("{mark}{}", one_line(settled_label, 120)));
+                if nested {
+                    step.notes.push(format!("{mark}{}", one_line(settled_label, 120)));
+                }
                 if kind == StepKind::Edit && *ok {
                     step.targets.extend(activity::edited_files(detail));
                     if let Some((a, d)) = activity::edit_diffstat(detail) {
@@ -596,7 +634,12 @@ impl Session {
                 if nested {
                     step.failed_ops += usize::from(!ok);
                 } else {
-                    let outcome = if *ok {
+                    // Searchers exit 1 for "no matches", which is an answer, not a failure.
+                    step.no_match = !ok
+                        && step.kind() == StepKind::Search
+                        && detail.trim().is_empty()
+                        && settled_label.ends_with(" exited 1");
+                    let outcome = if *ok || step.no_match {
                         Outcome::Ok
                     } else {
                         let reason = activity::failure_reason(step.kind(), settled_label, detail);
@@ -646,7 +689,6 @@ impl Session {
                     return;
                 };
                 let step = self.step(at);
-                step.details.push(format!("code: {}", one_line(code, 120)));
                 let hint = activity::code_preview(code);
                 if !hint.is_empty() {
                     step.code_hint = Some(hint);
@@ -917,8 +959,13 @@ impl Session {
                 self.add_step(step)
             }
         };
+        let mut command = None;
         let (shown_kind, shown) = match (kind, target.as_deref()) {
-            (StepKind::Run, Some(command)) => activity::classify_command(command),
+            (StepKind::Run, Some(raw)) => {
+                let (kind, name, tidy) = activity::describe_command(raw);
+                command = Some(tidy);
+                (kind, name)
+            }
             (k, Some(t)) => (k, activity::short_target(k, t)),
             (k, None) => (k, String::new()),
         };
@@ -933,10 +980,13 @@ impl Session {
             if step.base == StepKind::Run && step.tool != "code" {
                 step.base = shown_kind;
             }
+            step.command = command;
             step.outcome = Outcome::Running;
             step.run_started = Some(now);
         }
-        if !shown.is_empty() && kind != StepKind::Agent {
+        if nested && shown_kind == StepKind::Search {
+            step.patterns.extend(Some(shown).filter(|s| !s.is_empty()));
+        } else if !shown.is_empty() && kind != StepKind::Agent {
             step.targets.push(shown);
         }
         if kind == StepKind::Read
@@ -1007,8 +1057,8 @@ impl Session {
     /// A `message` call finished: show it in the recipient's view.
     fn message_sent(&mut self, at: StepAt, to: String, text: String) {
         self.step(at)
-            .details
-            .push(format!("→ {to}: {}", one_line(&text, 100)));
+            .notes
+            .push(one_line(&text, 160));
         self.touch(at.0);
         if to == "parent" {
             self.to_parent.push(text);
@@ -1135,7 +1185,8 @@ impl Session {
     pub fn begin_turn(&mut self, now: Instant) {
         self.rev += 1;
         self.context_full = false;
-        self.turn = Some(Turn::new(now));
+        self.turn = Some(Turn::new(now, tuning::turn_verb(std::process::id() as usize + self.turns)));
+        self.turns += 1;
     }
 
     pub fn push_user(&mut self, text: &str, images: Vec<ImageRef>) {
@@ -1179,6 +1230,7 @@ impl Session {
     pub fn restore(&mut self, history: &[HistoryItem]) -> usize {
         let now = Instant::now();
         let mut images = 0;
+        let mut shell_calls = HashMap::new();
         for item in history {
             match item {
                 HistoryItem::User {
@@ -1204,20 +1256,47 @@ impl Session {
                         );
                     }
                 }
-                HistoryItem::AssistantMessage { text, .. } => {
+                HistoryItem::AssistantMessage { text, phase, .. } => {
                     self.close_stretch(now);
-                    self.push(Block::Assistant(clean(text)), true);
+                    let voice = Voice::from_phase(phase.as_deref());
+                    self.push(Block::Assistant(clean(text), voice), true);
                 }
                 HistoryItem::ToolCall {
-                    name, arguments, ..
+                    call_id, name, arguments, ..
                 } => {
                     let (kind, targets) = activity::from_call(name, arguments);
                     let mut step = Step::new(None, name, now);
                     step.base = kind;
                     step.targets = targets;
-                    step.outcome = Outcome::Ok;
+                    step.command = activity::command_from_call(name, arguments);
                     step.ended = Some(now);
-                    self.add_step(step);
+                    if step.command.is_some() {
+                        step.outcome = Outcome::Unknown;
+                        shell_calls.insert(call_id, self.add_step(step));
+                    } else {
+                        step.outcome = Outcome::Ok;
+                        self.add_step(step);
+                    }
+                }
+                HistoryItem::ToolOutput { call_id, output, .. } => {
+                    let Some(at) = shell_calls.remove(call_id) else { continue };
+                    let step = self.step(at);
+                    // The engine prefixes foreground shell output with `exit N · 0.1s`.
+                    // A missing result or a background notification isn't a passing check.
+                    let (header, body) = output.split_once('\n').unwrap_or((output, ""));
+                    let status = header.split_once(" · ").map_or(header, |(s, _)| s);
+                    step.no_match = step.kind() == StepKind::Search
+                        && status == "exit 1"
+                        && body.trim() == "(no output)";
+                    step.outcome = if status == "exit 0" || step.no_match {
+                        Outcome::Ok
+                    } else if status.starts_with("exit ") || status == "killed by a signal" {
+                        Outcome::Failed(one_line(status, 60))
+                    } else if let Some(error) = header.strip_prefix("Error: ") {
+                        Outcome::Failed(one_line(error, 60))
+                    } else {
+                        Outcome::Unknown
+                    };
                 }
                 _ => {}
             }
@@ -1314,10 +1393,24 @@ impl Session {
         }
     }
 
+    /// Prose still warming up, newest last; empty once it has all settled.
+    pub fn fresh(&self) -> impl DoubleEndedIterator<Item = Fresh> + '_ {
+        self.fresh.iter().copied()
+    }
+
     fn append_text(&mut self, chunk: &str, now: Instant) {
+        if self.text.is_none() {
+            self.fresh.clear();
+        }
+        self.fresh
+            .retain(|f| now.saturating_duration_since(f.at) < tuning::INK_FADE);
+        self.fresh.push_back(Fresh {
+            chars: chunk.chars().filter(|c| !c.is_whitespace()).count(),
+            at: now,
+        });
         match self.text {
             Some(i) => {
-                if let Block::Assistant(text) = &mut self.items[i].block {
+                if let Block::Assistant(text, _) = &mut self.items[i].block {
                     text.push_str(&clean(chunk));
                 }
                 self.touch(i);
@@ -1325,7 +1418,7 @@ impl Session {
             None => {
                 // Prose ends the stretch before it.
                 self.close_stretch(now);
-                self.text = Some(self.push(Block::Assistant(clean(chunk)), true));
+                self.text = Some(self.push(Block::Assistant(clean(chunk), self.voice), true));
             }
         }
     }

@@ -907,7 +907,8 @@ impl ToolBroker {
         let (aid, started) = self.emit_start(
             ActivityCategory::Bash,
             "Running",
-            Some(short_cmd.clone()),
+            // Enough for a frontend to find the real command behind a `cd …; export …` preamble.
+            Some(command.trim().chars().take(600).collect()),
             from_code_mode,
         );
 

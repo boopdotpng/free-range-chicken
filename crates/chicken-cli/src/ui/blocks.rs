@@ -1,11 +1,11 @@
 //! Layout for one timeline block at one width. Pure apart from asking the gallery to decode an
 //! image it is about to show; the transcript caches the result per item revision.
 use super::{Cx, markdown, stretch};
-use super::theme::{self, chip, dim, ink, muted, settled};
+use super::theme::{self, accent, chip, dim, ink, muted, settled};
 use super::wrap::wrap;
 use crate::images::{self, Gallery, Slot};
 use chicken_view::tuning::chick_name;
-use chicken_view::{Block, ImageRef, Tone};
+use chicken_view::{Block, ImageRef, Tone, Voice};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::PathBuf;
@@ -66,7 +66,7 @@ pub fn layout(
     laid.lines = match block {
         Block::User(text) => paper("❯ ", text, width),
         Block::Steer(text) => paper("↳ ", text, width),
-        Block::Assistant(text) => {
+        Block::Assistant(text, voice) => {
             let (md_lines, md_images) =
                 markdown::render_with_images(text, width.saturating_sub(2), gallery);
             laid.images = md_images
@@ -84,7 +84,12 @@ pub fn layout(
                     ready: img.ready,
                 })
                 .collect();
-            hanging("● ", Style::new().fg(ink()), md_lines)
+            // The answer gets the yolk; words said along the way a quieter dot.
+            let dot = match voice {
+                Voice::Answer => accent(),
+                Voice::Aside => muted(),
+            };
+            hanging("● ", Style::new().fg(dot), md_lines)
         }
         Block::Stretch(st) => {
             let s = stretch::layout(
@@ -107,7 +112,7 @@ pub fn layout(
         Block::Status { text, failed } => {
             let dot = if *failed { theme::failed() } else { muted() };
             let shown = rewrite_chick_prefix(text);
-            let mut lines = prefixed("● ", "  ", &[Span::styled(shown, settled())], width);
+            let mut lines = prefixed("◆ ", "  ", &[Span::styled(shown, settled())], width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
                 first.style = Style::new().fg(dot);
             }

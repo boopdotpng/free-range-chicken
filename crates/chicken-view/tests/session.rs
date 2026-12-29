@@ -2,7 +2,7 @@
 use chicken_core::engine::{InboxItem, Wakeup};
 use chicken_core::types::{AgentEvent, ReasoningEffort};
 use chicken_view::activity::StepKind;
-use chicken_view::{AgentStatus, Block, Outcome, Phase, Session, Stretch, Tone};
+use chicken_view::{AgentStatus, Block, Outcome, Phase, Session, Stretch, Tone, Voice};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,7 @@ fn labels(s: &Session) -> Vec<String> {
         .iter()
         .map(|i| match &i.block {
             Block::Stretch(st) => format!("[{}]", st.summary()),
-            Block::Assistant(t) => format!("A: {t}"),
+            Block::Assistant(t, _) => format!("A: {t}"),
             Block::User(t) => format!("U: {t}"),
             Block::Steer(t) => format!("S: {t}"),
             Block::Note(t, _) => format!("N: {t}"),
@@ -100,9 +100,9 @@ fn calls_between_prose_form_one_stretch_matched_by_call_id() {
         labels(&s),
         [
             "A: Looking. ",
-            "[Ran 1 command (1 failed) · read 1 file · searched 1 pattern]",
+            "[Ran cargo test ✗ exit 101 · explored 1 file, 1 search]",
             "A: Found it. ",
-            "[Edited 1 file]"
+            "[Edited a file]"
         ]
     );
     let st = stretch(&s, 1);
@@ -131,10 +131,10 @@ fn code_programs_are_one_step_of_their_main_kind() {
     assert_eq!(st.steps[0].kind(), StepKind::Read);
     assert_eq!(st.steps[0].outcome, Outcome::Ok);
     assert_eq!(
-        st.steps[0].details,
-        ["Read a.rs", "code: await read('a.rs')"]
+        st.steps[0].notes,
+        ["Read a.rs"]
     );
-    assert_eq!(st.summary(), "Read 2 files");
+    assert_eq!(st.summary(), "Read a.rs, b.rs");
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn steers_settings_and_endings() {
     assert!(!s.is_running());
     assert_eq!(
         labels(&s),
-        ["[Read 1 file]", "S: check tests too"],
+        ["[Looked around]", "S: check tests too"],
         "no receipt"
     );
     s.begin_turn(Instant::now());
@@ -238,7 +238,7 @@ fn interrupted_turn_marks_open_steps() {
     ]);
     assert_eq!(
         labels(&s),
-        ["[Ran 1 command (1 failed)]", "N: Interrupted"]
+        ["[Ran sleep ✗ interrupted]", "N: Interrupted"]
     );
     assert_eq!(stretch(&s, 0).steps[0].reason(), Some("interrupted"));
     assert!(matches!(s.items[1].block, Block::Note(_, Tone::Muted)));
@@ -286,7 +286,7 @@ fn subagents_are_full_nested_sessions() {
         labels(&agent.session),
         [
             "U: Find the flaky test\nin crates/",
-            "[Read 1 file]",
+            "[Read a.rs]",
             "A: Found it. ",
             "[Started 1 agent]"
         ]
@@ -398,7 +398,7 @@ fn messages_flow_both_ways() {
     ));
     let mut s = replay(&events);
     let l = labels(&s);
-    assert_eq!(l[2], "[Sent 1 message]");
+    assert_eq!(l[2], "[Messaged Pip]");
     assert_eq!(l[3], "M agent-1: tests pass");
     assert_eq!(stretch(&s, 2).steps[0].targets, ["agent-1"]);
     let child = &s.agents["ag1"].session;
@@ -407,7 +407,7 @@ fn messages_flow_both_ways() {
         [
             "U: watch the build",
             "M parent: also run tests",
-            "[Sent 1 message]"
+            "[Messaged parent]"
         ]
     );
     // Inbox mail already shown isn't repeated; reports and failures add rows.
@@ -469,13 +469,33 @@ fn restore_rebuilds_stretches_with_targets() {
     assert_eq!(s.restore(&history), 1);
     assert_eq!(
         labels(&s),
-        ["U: look", "I: [Image #1]", "[Ran 1 command · read 1 file]", "A: Done."]
+        ["U: look", "I: [Image #1]", "[Ran bench.py · read main.rs]", "A: Done."]
     );
     assert_eq!(stretch(&s, 2).steps[1].targets, ["bench.py"]);
     assert_eq!(
         s.image(Some("[Image #1]")).unwrap().path.to_str(),
         Some("/s/a.png")
     );
+}
+
+#[test]
+fn restored_checks_only_show_a_pass_for_a_recorded_success() {
+    let history: Vec<chicken_core::types::HistoryItem> = serde_json::from_value(json!([
+        {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"bash", "is_custom":false,
+            "arguments":"{\"command\":\"cargo test\"}"},
+        {"kind":"tool_call", "id":"fc_2", "call_id":"c2", "name":"bash", "is_custom":false,
+            "arguments":"{\"command\":\"cargo check\"}"},
+        {"kind":"tool_output", "call_id":"c2", "is_custom":false, "output":"exit 0 · 0.3s\nok"},
+        {"kind":"tool_output", "call_id":"c1", "is_custom":false, "output":"exit 101 · 1.2s\nfailed"},
+        {"kind":"assistant_message", "text":"Retrying."},
+        {"kind":"tool_call", "id":"fc_3", "call_id":"c3", "name":"bash", "is_custom":false,
+            "arguments":"{\"command\":\"cargo test\"}"}
+    ])).unwrap();
+    let mut s = Session::new();
+    s.restore(&history);
+    assert_eq!(stretch(&s, 0).summary(), "Ran cargo test ✗ exit 101, cargo check ✓");
+    assert_eq!(stretch(&s, 2).summary(), "Ran cargo test");
+    assert_eq!(stretch(&s, 2).beats(false)[0].ok, None);
 }
 
 #[test]
@@ -542,6 +562,58 @@ fn reasoning_summaries_are_never_shown_but_thinking_is() {
     s.apply_at(&ev(done("Done.")), later);
     s.tick(later + Duration::from_secs(2));
     assert_eq!(labels(&s), vec!["A: Done."]);
+}
+
+#[test]
+fn an_empty_search_is_an_answer_not_a_failure() {
+    let mut events = Vec::new();
+    for i in 0..3 {
+        let (c, a) = (format!("c{i}"), format!("a{i}"));
+        events.push(call(&c, "bash"));
+        events.push(start(&a, &c, "bash", Some("cd /x && rg -n \"old name\" src"), false));
+        events.push(finish(&a, "bash", false, "`cd /x && rg` exited 1", ""));
+    }
+    let s = replay(&events);
+    let st = stretch(&s, 0);
+    assert!(st.steps.iter().all(|s| s.no_match && !s.failed()));
+    assert!(!st.trouble());
+    assert_eq!(st.steps[0].command.as_deref(), Some("rg -n \"old name\" src"));
+    assert_eq!(st.beats(true).len(), 1);
+    // A real error (exit 2, or anything on stderr) still is one.
+    for (settled, detail) in [("`rg` exited 2", ""), ("`rg` exited 1", "[stderr]\nbad regex")] {
+        let s = replay(&[
+            call("c", "bash"),
+            start("a", "c", "bash", Some("rg x"), false),
+            finish("a", "bash", false, settled, detail),
+        ]);
+        assert!(stretch(&s, 0).steps[0].failed(), "{settled} {detail}");
+    }
+}
+
+#[test]
+fn prose_knows_its_voice_and_warms_up_briefly() {
+    let said = |phase: &str, t: &str| json!({"type": "text_delta", "phase": phase, "delta": t});
+    let t0 = Instant::now();
+    let mut s = Session::new();
+    s.begin_turn(t0);
+    let verb = s.turn.as_ref().unwrap().verb;
+    s.apply_at(&ev(said("commentary", "Found it. ")), t0);
+    assert_eq!(s.fresh().map(|f| f.chars).sum::<usize>(), 8);
+    s.apply_at(&ev(call("c1", "read")), t0);
+    s.apply_at(&ev(said("final_answer", "Fixed. ")), t0 + Duration::from_secs(2));
+    assert_eq!(s.fresh().count(), 1, "only the newest block is fresh");
+    let voices: Vec<Voice> = s
+        .items
+        .iter()
+        .filter_map(|i| match &i.block {
+            Block::Assistant(_, v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(voices, [Voice::Aside, Voice::Answer]);
+    assert_eq!(s.turn.as_ref().unwrap().verb, verb, "one verb a turn");
+    s.begin_turn(t0);
+    assert_ne!(s.turn.as_ref().unwrap().verb, verb);
 }
 
 #[test]
@@ -617,6 +689,6 @@ fn standalone_image_closes_open_stretch_so_subsequent_work_goes_below() {
     ]);
     assert_eq!(
         labels(&s),
-        ["[Read 1 file]", "I: chart.png", "[Read 1 file]"]
+        ["[Read main.rs]", "I: chart.png", "[Read lib.rs]"]
     );
 }

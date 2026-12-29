@@ -295,6 +295,68 @@ fn first_pipe_segment(seg: &str) -> &str {
     seg
 }
 
+/// Flags of search tools that take a value, so the value isn't mistaken for the pattern.
+const SEARCH_VALUE_FLAGS: [&str; 17] = [
+    "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-j", "-M", "-f", "--glob", "--iglob", "--type",
+    "--type-not", "--max-count", "--context", "--file",
+];
+/// `fd` spells its flags differently (`-e rs` is an extension there, a pattern in grep).
+const FD_VALUE_FLAGS: [&str; 6] = ["-e", "-t", "-d", "-E", "-x", "-X"];
+
+/// What a search command looks for: `rg -n "fn layout" src` is `fn layout`. Empty when there is
+/// no pattern (`rg --files`).
+fn search_pattern(program: &str, args: &[&str]) -> String {
+    let show = |w: &str| one_line(w.trim_matches(['\'', '"']), 40);
+    if program == "find" {
+        return args
+            .iter()
+            .position(|w| matches!(*w, "-name" | "-iname" | "-path" | "-ipath" | "-regex"))
+            .and_then(|i| args.get(i + 1))
+            .map(|w| show(w))
+            .unwrap_or_default();
+    }
+    let mut it = args.iter();
+    while let Some(&w) = it.next() {
+        if w == "--files" {
+            return String::new();
+        }
+        if w == "--" {
+            return it.next().map(|w| show(w)).unwrap_or_default();
+        }
+        if !w.starts_with('-') {
+            return show(w);
+        }
+        if program == "fd" {
+            if FD_VALUE_FLAGS.contains(&w) {
+                it.next();
+            }
+            continue;
+        }
+        // `-e PATTERN`, also at the end of a cluster (`-rne PATTERN`).
+        if w == "--regexp" || (!w.starts_with("--") && w.ends_with('e')) {
+            return it.next().map(|w| show(w)).unwrap_or_default();
+        }
+        if SEARCH_VALUE_FLAGS.contains(&w) {
+            it.next();
+        }
+    }
+    String::new()
+}
+
+/// A segment as a person would type it: no env assignments or loop keywords, no `2>&1`, and no
+/// trailing `| tail -20` that only trims what the model reads.
+fn tidy_segment(seg: &str) -> String {
+    let mut words = strip_shell_keywords(shell_words(seg));
+    words.retain(|w| !matches!(*w, "2>&1" | "2>/dev/null"));
+    while let Some(at) = words.iter().rposition(|w| *w == "|") {
+        if !matches!(words.get(at + 1), Some(&("head" | "tail" | "cat"))) {
+            break;
+        }
+        words.truncate(at);
+    }
+    words.join(" ")
+}
+
 /// Classify a single shell segment. Returns `(kind, target, is_boilerplate)`.
 fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
     // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`
@@ -347,11 +409,16 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
     };
     let is_boiler = BOILERPLATE.contains(&program.as_str());
     if SEARCHERS.contains(&program.as_str()) || SEARCHERS.contains(&two.as_str()) {
-        return Some((StepKind::Search, String::new(), false));
+        let skip = if SEARCHERS.contains(&program.as_str()) { 1 } else { 2 };
+        let pattern = search_pattern(&program, &words[skip.min(words.len())..]);
+        return Some((StepKind::Search, pattern, false));
     }
     if READERS.contains(&program.as_str()) {
         let target = if matches!(program.as_str(), "ls" | "tree") {
-            file_arg().unwrap_or_else(|| ".".into())
+            // A trailing slash marks a directory, so listings never count as files read.
+            let dir = words[1..].iter().find(|w| !w.starts_with(['-', '>', '<']) && **w != "2>&1");
+            let dir = dir.map(|w| file_name(w.trim_matches(['\'', '"'])));
+            format!("{}/", dir.filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into()))
         } else {
             file_arg().unwrap_or_default()
         };
@@ -381,11 +448,23 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
     Some((StepKind::Run, program, is_boiler))
 }
 
-/// A shell command's kind and its display name, without echoing the command itself.
+/// A shell command's kind and its short name (`cargo test`), used to group and count steps.
 /// For compound Astra commands (`cd repo; export FOO=1; cargo test`), skips preamble
 /// boilerplate (`cd`, `export`, `VAR=...`, `sleep`, `mktemp`, `echo`) to surface the
 /// substantive command.
 pub fn classify_command(command: &str) -> (StepKind, String) {
+    let (kind, target, _) = describe_command(command);
+    (kind, target)
+}
+
+/// [`classify_command`] plus the part of the command that matters, for display:
+/// `cd repo && RUST_LOG=1 cargo test -p x 2>&1 | tail -5` reads `cargo test -p x`.
+pub fn describe_command(command: &str) -> (StepKind, String, String) {
+    // A heredoc's body is data, not more commands.
+    let command = match command.find("<<").filter(|&i| !command[i..].starts_with("<<<")) {
+        Some(i) => command[i..].find('\n').map_or(command, |nl| &command[..i + nl]),
+        None => command,
+    };
     // Unwrap a single outer subshell `(cd foo && cargo test)` so inner segments are visible.
     let trimmed = command.trim();
     let inner = trimmed
@@ -393,8 +472,8 @@ pub fn classify_command(command: &str) -> (StepKind, String) {
         .and_then(|s| s.strip_suffix(')'))
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed);
-    let mut best: Option<(StepKind, String)> = None;
-    let mut fallback: Option<(StepKind, String)> = None;
+    let mut best: Option<(StepKind, String, &str)> = None;
+    let mut fallback: Option<(StepKind, String, &str)> = None;
     for seg in split_segments(inner) {
         let Some((kind, target, boiler)) = classify_segment(seg) else {
             continue;
@@ -404,32 +483,37 @@ pub fn classify_command(command: &str) -> (StepKind, String) {
             // compound shell script whose substantive command was wrapped; keep only non-cd
             // fallbacks unless nothing else exists.
             if target != "cd" {
-                fallback.get_or_insert((kind, target));
+                fallback.get_or_insert((kind, target, seg));
             }
             continue;
         }
         // Prefer Edit or Run over Read/Search if a compound command does both
         // (e.g. `ls; cat > pair.py <<'PY'` or `ls; cargo test`).
         match &best {
-            None => best = Some((kind, target)),
-            Some((StepKind::Read | StepKind::Search, _))
+            None => best = Some((kind, target, seg)),
+            Some((StepKind::Read | StepKind::Search, ..))
                 if matches!(kind, StepKind::Run | StepKind::Edit) =>
             {
-                best = Some((kind, target));
+                best = Some((kind, target, seg));
             }
-            Some((StepKind::Run, _)) if kind == StepKind::Edit => {
-                best = Some((kind, target));
+            Some((StepKind::Run, ..)) if kind == StepKind::Edit => {
+                best = Some((kind, target, seg));
             }
             _ => {}
         }
     }
-    best.or(fallback).unwrap_or((StepKind::Run, String::new()))
+    match best.or(fallback) {
+        Some((kind, target, seg)) => (kind, target, tidy_segment(seg)),
+        None => (StepKind::Run, String::new(), one_line(command, 200)),
+    }
 }
 
 /// Display form of an activity target for a step of this kind.
 pub fn short_target(kind: StepKind, target: &str) -> String {
     match kind {
+        StepKind::Read if matches!(target.trim_end_matches('/'), "" | "." | "..") => "./".into(),
         StepKind::Read | StepKind::Edit => file_name(target),
+        StepKind::Search => one_line(target, 40),
         StepKind::Agent => one_line(target, 72),
         StepKind::Mcp | StepKind::Message => one_line(target, 40),
         _ => String::new(),
@@ -690,6 +774,27 @@ pub fn failure_reason(_kind: StepKind, settled: &str, detail: &str) -> String {
     }
 }
 
+/// The shell command inside a recorded call, tidied for display.
+pub fn command_from_call(name: &str, arguments: &str) -> Option<String> {
+    if !matches!(name, "bash" | "shell" | "exec") {
+        return None;
+    }
+    let args: Value = serde_json::from_str(arguments).ok()?;
+    Some(describe_command(args.get("command")?.as_str()?).2)
+}
+
+/// Words that make a command a check: its pass or fail is news, unlike `git status`'s.
+const CHECKS: [&str; 12] = [
+    "test", "tests", "check", "clippy", "build", "lint", "pytest", "tsc", "typecheck", "nextest",
+    "vitest", "jest",
+];
+
+pub fn is_check(target: &str) -> bool {
+    target
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| CHECKS.contains(&w))
+}
+
 /// Kind and targets recovered from a recorded call, so resumed stretches read like live ones.
 pub fn from_call(name: &str, arguments: &str) -> (StepKind, Vec<String>) {
     let kind = StepKind::from_tool(name);
@@ -737,8 +842,8 @@ mod tests {
     #[test]
     fn commands_classify_without_echoing() {
         let c = |s| classify_command(s);
-        assert_eq!(c("rg -n foo src/"), (StepKind::Search, String::new()));
-        assert_eq!(c("git grep x"), (StepKind::Search, String::new()));
+        assert_eq!(c("rg -n foo src/"), (StepKind::Search, "foo".into()));
+        assert_eq!(c("git grep x"), (StepKind::Search, "x".into()));
         assert_eq!(c("sed -n 1,80p src/engine.rs"), (StepKind::Read, "engine.rs".into()));
         assert_eq!(c("FOO=1 python3 bench/bench.py --n 3"), (StepKind::Run, "bench.py".into()));
         assert_eq!(c("cargo test -p chicken-view"), (StepKind::Run, "cargo test".into()));
@@ -751,7 +856,7 @@ mod tests {
         );
         assert_eq!(
             c("cd /tmp/codex-rs; rg -n 'instructions'"),
-            (StepKind::Search, String::new())
+            (StepKind::Search, "instructions".into())
         );
         assert_eq!(
             c("sleep 3 && cargo --version"),
@@ -765,7 +870,8 @@ mod tests {
             c("for ref in a b; do curl -sSL https://x; done"),
             (StepKind::Run, "curl".into())
         );
-        assert_eq!(c("ls"), (StepKind::Read, ".".into()));
+        assert_eq!(c("ls"), (StepKind::Read, "./".into()));
+        assert_eq!(c("ls -la src"), (StepKind::Read, "src/".into()));
         // Unspaced pipes never leak into filenames, and outer subshells unwrap cleanly.
         assert_eq!(
             c("cat crates/chicken-view/src/activity.rs|head -n 20"),
@@ -777,6 +883,32 @@ mod tests {
         );
         // Pure `cd` preamble without a recognized command shouldn't show `ran cd`.
         assert_eq!(c("cd /tmp/work && [[ -f ok ]]"), (StepKind::Run, String::new()));
+    }
+
+    #[test]
+    fn searches_name_their_pattern() {
+        let p = |s| classify_command(s).1;
+        assert_eq!(p(r#"rg -n "fn layout" crates | head -5"#), "fn layout");
+        assert_eq!(p("rg -g '*.rs' -A 3 TODO src"), "TODO");
+        assert_eq!(p("grep -rne 'a b' ."), "a b");
+        assert_eq!(p("grep -rnE 'a|b' src"), "a|b");
+        assert_eq!(p("rg -- --flag"), "--flag");
+        assert_eq!(p("fd -e rs stretch"), "stretch");
+        assert_eq!(p("find . -type f -name '*.rs'"), "*.rs");
+        assert_eq!(p("rg --files"), "");
+    }
+
+    #[test]
+    fn commands_show_the_part_that_matters() {
+        let d = |s| describe_command(s).2;
+        assert_eq!(
+            d("cd /a/very/long/path && RUST_LOG=1 cargo test -p x 2>&1 | tail -20"),
+            "cargo test -p x"
+        );
+        assert_eq!(d("cat log.json | jq .errors | head -3"), "cat log.json | jq .errors");
+        assert_eq!(d("python3 - <<'PY'\nimport os\nprint(1)\nPY"), "python3 - <<'PY'");
+        assert!(is_check("cargo test") && is_check("pytest") && is_check("run-tests.sh"));
+        assert!(!is_check("latest.json") && !is_check("git status"));
     }
 
     #[test]
@@ -847,7 +979,7 @@ mod tests {
             from_call("edit", "*** Begin Patch\n*** Update File: a/b.rs\n@@\n*** Add File: c.rs\n"),
             (StepKind::Edit, vec!["b.rs".into(), "c.rs".into()])
         );
-        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Search, vec![]));
+        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Search, vec!["x".into()]));
         assert_eq!(from_call("mcp", r#"{"server":"gh","tool":"search"}"#).1, ["gh search"]);
         assert_eq!(from_call("read", "not json"), (StepKind::Read, vec![]));
     }

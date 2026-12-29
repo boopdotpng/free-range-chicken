@@ -9,8 +9,10 @@ pub const PHASE_HOLD: Duration = Duration::from_millis(300);
 pub const TROUBLE_STREAK: usize = 3;
 /// Between the parts of a settled stretch's summary.
 pub const SUMMARY_SEPARATOR: &str = " · ";
-/// Targets listed per summary line before `+N`.
-pub const SUMMARY_TARGETS: usize = 4;
+/// Files named in a receipt before `+N`.
+pub const RECEIPT_FILES: usize = 3;
+/// Commands named in a receipt before `+N`.
+pub const RECEIPT_RUNS: usize = 2;
 
 pub const FAILED_GLYPH: char = '✗';
 /// A one-cell sun grows rays, lingering at the extremes of the cycle.
@@ -24,33 +26,31 @@ pub fn spinner(elapsed: Duration) -> char {
     SPINNER[frame as usize % SPINNER.len()]
 }
 
-/// Live tip pip for the grain-pip trail (steady hollow ring so only the header dot breathes).
-pub const LIVE_PIP: char = '◦';
-
 /// Background jobs and waits. Plain ASCII: `◷` and friends render wider than one cell in
-/// many fonts and knock the step strip out of line.
+/// many fonts.
 pub const JOB_GLYPH: char = '~';
 
-/// What each grain-pip stands for, for the Ctrl+O view.
-pub const GLYPH_LEGEND: &[(char, &str)] = &[
-    ('·', "read/search"),
-    ('•', "run/edit"),
-    ('◆', "chick/message"),
-    (FAILED_GLYPH, "failed"),
+/// What the chicken is up to: one per turn, kept from Enter to the last step so the live line
+/// never relabels itself. The honest phase (`thinking`, `running …`) is always shown beside it.
+const TURN_VERBS: [&str; 10] = [
+    "Foraging…", "Pecking…", "Scratching…", "Roaming…", "Rustling…", "Nesting…", "Strutting…",
+    "Ruffling…", "Clucking…", "Wandering…",
 ];
+
+pub fn turn_verb(turn: usize) -> &'static str {
+    TURN_VERBS[turn % TURN_VERBS.len()]
+}
+
+/// A live header once steps keep failing.
+pub const TROUBLE_VERB: &str = "Struggling…";
+
+/// Newly committed prose warms up to full ink over this long.
+pub const INK_FADE: Duration = Duration::from_millis(420);
+/// A finished stretch's receipt glows, then cools to its resting color.
+pub const RECEIPT_GLOW: Duration = Duration::from_millis(900);
 
 /// After a run that went to the background, in the `ran` line.
 pub const BACKGROUND_NOTE: &str = "(background)";
-
-/// Grain pip for a completed step: quiet dots for exploration, fuller pips for runs and edits
-/// (color carries the rest), diamonds for subagents and messages.
-pub fn glyph(kind: StepKind) -> char {
-    match kind {
-        StepKind::Read | StepKind::Search => '·',
-        StepKind::Run | StepKind::Edit | StepKind::Mcp | StepKind::Wait | StepKind::Other => '•',
-        StepKind::Agent | StepKind::Message => '◆',
-    }
-}
 
 /// Recent chronological beats shown in a live vertical storyline before older ones roll up.
 pub const STORYLINE_BEATS: usize = 4;

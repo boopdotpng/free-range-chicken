@@ -463,7 +463,7 @@ fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
     Some(match event {
         ToolCallStarted { name, .. } => format!("· {name}"),
         ToolActivityStarted { label, target, .. } => match target {
-            Some(path) => format!("  {label} {path}"),
+            Some(target) => format!("  {label} {}", chicken_view::format::one_line(&target, 120)),
             None => format!("  {label}"),
         },
         ToolActivityFinished {

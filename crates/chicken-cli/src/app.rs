@@ -609,7 +609,7 @@ impl App {
                 .iter()
                 .rev()
                 .filter_map(|i| match &i.block {
-                    chicken_view::Block::Assistant(t) => Some(t.clone()),
+                    chicken_view::Block::Assistant(t, _) => Some(t.clone()),
                     _ => None,
                 })
                 .nth(n - 1)

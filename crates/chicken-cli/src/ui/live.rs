@@ -1,11 +1,14 @@
 //! One visual beat, whether the turn is on its own or heading a stretch. The clock starts
 //! at submit, not on a token or tool transition. Only the marker and label catch the light.
 use super::theme::{accent, dim, honey, sunlight, blend};
-use chicken_view::format::took_suffix;
+use chicken_view::format::{took, took_suffix};
 use chicken_view::{Phase, Turn, tuning};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use std::time::{Duration, Instant};
+
+/// Say what a wait is for once it lasts this long.
+const LONG_WAIT: Duration = Duration::from_secs(4);
 
 pub fn heading(label: &str, age: Duration, reduced: bool) -> Vec<Span<'static>> {
     if reduced {
@@ -36,24 +39,32 @@ pub fn heading(label: &str, age: Duration, reduced: bool) -> Vec<Span<'static>> 
     spans
 }
 
-/// Used only without a live step. A held tool label mustn't say "running" after it settled.
+/// What the model is doing between steps, said plainly beside the turn's playful verb.
 pub fn phase(turn: &Turn) -> &'static str {
     match turn.shown {
-        Phase::Thinking => "Thinking…",
-        Phase::Writing => "Writing…",
-        Phase::Compacting => "Compacting…",
-        Phase::Waiting | Phase::Running(_) | Phase::Calling(_) => "Waiting…",
+        Phase::Thinking => "thinking",
+        Phase::Writing => "writing",
+        Phase::Compacting => "compacting",
+        Phase::Waiting | Phase::Running(_) | Phase::Calling(_) => "waiting for the model",
     }
 }
 
+/// ` 34s` since `since`, or nothing in the first second.
+pub fn clock(since: Instant, now: Instant) -> Span<'static> {
+    let ms = now.saturating_duration_since(since).as_millis() as u64;
+    Span::styled(took(ms).map(|t| format!(" {t}")).unwrap_or_default(), dim())
+}
+
+/// The heading with no stretch under it. Same verb, sun and clock as over a stretch, so the
+/// first tool call grows out of this row instead of replacing it.
 pub fn inline(turn: &Turn, now: Instant, reduced: bool) -> Line<'static> {
-    let mut spans = heading(
-        phase(turn),
-        now.saturating_duration_since(turn.started),
-        reduced,
-    );
-    let elapsed = now.saturating_duration_since(turn.shown_since);
-    spans.push(Span::styled(took_suffix(elapsed.as_millis() as u64), dim()));
+    let mut spans = heading(turn.verb, now.saturating_duration_since(turn.started), reduced);
+    spans.push(clock(turn.started, now));
+    // The wait before the first token speaks for itself until it gets long.
+    let waited = now.saturating_duration_since(turn.shown_since);
+    if turn.shown != Phase::Waiting || waited >= LONG_WAIT {
+        spans.push(Span::styled(format!("  {}", phase(turn)), dim()));
+    }
     Line::from(spans)
 }
 

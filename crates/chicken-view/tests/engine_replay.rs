@@ -56,7 +56,7 @@ async fn real_run_reduces_to_the_expected_timeline() {
         .iter()
         .map(|i| match &i.block {
             Block::Stretch(st) => format!("[{}]", st.summary()),
-            Block::Assistant(t) => format!("A: {t}"),
+            Block::Assistant(t, _) => format!("A: {t}"),
             Block::User(t) => format!("U: {t}"),
             other => format!("{other:?}"),
         })
@@ -66,7 +66,7 @@ async fn real_run_reduces_to_the_expected_timeline() {
         [
             "U: go",
             "A: Reading both files. ",
-            "[Ran 2 commands (1 failed) · read 2 files · started 1 agent]",
+            "[Ran false ✗ exit 1, true · read a.txt, b.txt · started 1 agent]",
             "A: **All done.**",
         ]
     );
@@ -85,12 +85,12 @@ async fn real_run_reduces_to_the_expected_timeline() {
         .iter()
         .map(|i| match &i.block {
             Block::Stretch(st) => format!("[{}]", st.summary()),
-            Block::Assistant(t) => format!("A: {t}"),
+            Block::Assistant(t, _) => format!("A: {t}"),
             Block::User(t) => format!("U: {t}"),
             other => format!("{other:?}"),
         })
         .collect();
-    assert_eq!(child, ["U: Check a.txt", "[Read 1 file]", "A: a.txt says alpha."]);
+    assert_eq!(child, ["U: Check a.txt", "[Read a.txt]", "A: a.txt says alpha."]);
     assert!(s.applied.is_some());
     assert!(!s.is_running());
 }

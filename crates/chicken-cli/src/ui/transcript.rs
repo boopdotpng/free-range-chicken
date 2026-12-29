@@ -2,15 +2,16 @@
 //! Each item is laid out once per revision, width and detail setting; a frame only lays out
 //! items that changed and draws the rows on screen.
 use super::blocks::{self, Laid};
-use super::theme::{accent, dim, ink, muted, rule};
+use super::theme::{accent, blend, dim, ink, muted, rule};
 use super::{Canvas, Component, Cx, Link, Placement, live, stretch};
 use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
 use chicken_view::activity::{StepKind, classify_command};
-use chicken_view::tuning::{BANNER_MARGIN, TRANSCRIPT_MARGIN};
+use chicken_view::tuning::{BANNER_MARGIN, INK_FADE, TRANSCRIPT_MARGIN};
 use chicken_view::{Block, Phase};
 use ratatui::layout::Rect;
-use ratatui::style::Stylize;
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Stylize};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
@@ -19,6 +20,38 @@ use std::time::Instant;
 
 /// Base Kitty image ID for inline transcript thumbnails (offset by item index).
 const INLINE_IMAGE_BASE: u32 = 0xC500;
+
+/// Most blank rows held at the bottom after a live block folds up.
+const MAX_HELD_ROWS: usize = 14;
+
+/// Warm just-committed prose from dim to full ink. `rows` are its screen rows, top to bottom;
+/// characters are counted back from the end, so Markdown markers that vanished in rendering
+/// only make the fade reach a letter or two further.
+fn fade_in(buf: &mut Buffer, rows: &[Rect], cx: &Cx) {
+    let mut fresh = cx.session.fresh().rev();
+    let mut left = 0usize;
+    let mut k = 1.0;
+    for rect in rows.iter().rev() {
+        for x in (rect.x + 2..rect.right()).rev() {
+            let cell = &mut buf[(x, rect.y)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            while left == 0 {
+                let Some(f) = fresh.next() else { return };
+                let age = cx.now.saturating_duration_since(f.at);
+                if age >= INK_FADE {
+                    return;
+                }
+                left = f.chars;
+                k = age.as_secs_f64() / INK_FADE.as_secs_f64();
+            }
+            let full = if cell.fg == Color::Reset { ink() } else { cell.fg };
+            cell.fg = blend(dim(), full, k);
+            left -= 1;
+        }
+    }
+}
 
 struct Cached {
     rev: u64,
@@ -35,8 +68,13 @@ pub struct TranscriptView {
     light: bool,
     /// Rows scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
-    /// Total rows last frame, to keep a scrolled reader's place as output grows below.
-    total: usize,
+    /// Rows last frame (blank ones held at the bottom included), so what's on screen stays
+    /// put while things below it change height. `None` after a relayout.
+    rows: Option<usize>,
+    /// Items last frame; fewer means another thread took this view over.
+    items: usize,
+    /// The user just folded a stretch: close the space at once instead of holding it.
+    folded: bool,
     /// How far up there was to scroll last frame.
     max_scroll: usize,
     /// The mascot header (main thread only), its workspace breed, and the intro animation step.
@@ -65,7 +103,9 @@ impl TranscriptView {
             details: false,
             light: super::theme::is_light(),
             scroll: 0,
-            total: 0,
+            rows: None,
+            items: 0,
+            folded: false,
             max_scroll: 0,
             banner,
             breed,
@@ -111,6 +151,7 @@ impl TranscriptView {
         if !self.toggled.remove(&idx) {
             self.toggled.insert(idx);
         }
+        self.folded = true;
         true
     }
 
@@ -119,6 +160,27 @@ impl TranscriptView {
             .scroll
             .saturating_add_signed(rows as isize)
             .min(self.max_scroll);
+    }
+
+    /// Total rows to scroll over, given `real` rows of content. A live stretch folding into its
+    /// receipt would yank the page down several rows just as an answer starts, so the space it
+    /// leaves is held as blank rows and the new prose grows into it.
+    fn steady(&mut self, real: usize, items: usize) -> usize {
+        let prev = self.rows.filter(|_| items >= self.items);
+        let folded = std::mem::take(&mut self.folded);
+        let rows = match prev {
+            Some(p) if !folded => real + p.saturating_sub(real).min(MAX_HELD_ROWS),
+            _ => real,
+        };
+        // A scrolled reader keeps their place whichever way the height below them went.
+        if self.scroll > 0
+            && let Some(p) = prev
+        {
+            self.scroll = self.scroll.saturating_add_signed(rows as isize - p as isize);
+        }
+        self.rows = Some(rows);
+        self.items = items;
+        rows
     }
 
     /// Lay out stale items; returns the total row count including gaps.
@@ -269,16 +331,13 @@ impl Component for TranscriptView {
             self.details = cx.details;
             self.light = light;
             self.cache.clear();
+            self.rows = None;
         }
         let total = self.layout(cx);
         self.hits.clear();
         self.job_hits.clear();
         self.stretch_hits.clear();
         self.image_hits.clear();
-        if self.scroll > 0 && total > self.total {
-            self.scroll += total - self.total;
-        }
-        self.total = total;
         let height = area.height as usize;
         let banner = self.banner_rows(area);
         // Inline the phase right below the latest block whenever a turn is running
@@ -298,7 +357,7 @@ impl Component for TranscriptView {
         let has_inline = inline_turn.is_some() || waiting_job.is_some();
         let inline_gap = usize::from(has_inline && total > 0);
         let inline_rows = inline_gap + usize::from(has_inline);
-        let rows = total + banner + inline_rows;
+        let rows = self.steady(total + banner + inline_rows, cx.session.items.len());
         self.max_scroll = rows.saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let top = rows.saturating_sub(height + self.scroll);
@@ -319,6 +378,11 @@ impl Component for TranscriptView {
                 self.draw_banner(row, sy, area, canvas, cx);
             }
         }
+        // Only the last prose block can still be streaming, and only a turn redraws often enough
+        // to finish a fade.
+        let fading = (!cx.reduced_motion && cx.session.turn.is_some())
+            .then(|| cx.session.items.len().checked_sub(1))
+            .flatten();
         for (i, item) in cx.session.items.iter().enumerate() {
             if y >= bottom {
                 break;
@@ -333,6 +397,8 @@ impl Component for TranscriptView {
             if item.gap && i > 0 {
                 put(&mut v, &mut y);
             }
+            let mut prose_rows: Vec<Rect> = Vec::new();
+            let mut end_shown = false;
             let mut img_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
             let mut img_vis: Vec<u16> = vec![0; cached.laid.images.len()];
             let mut hit_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
@@ -378,9 +444,22 @@ impl Component for TranscriptView {
                 }
                 let rect = Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1);
                 if li == 0 && let Block::Stretch(st) = &item.block && st.live() {
-                    stretch::header(st, cached.laid.trouble, width, cx).render(rect, canvas.buf);
+                    stretch::header(st, cached.laid.trouble, cx).render(rect, canvas.buf);
+                } else if li == 0
+                    && let Block::Stretch(st) = &item.block
+                    && let Some(glow) = stretch::glow(st, cx)
+                {
+                    let mut line = line.clone();
+                    for span in &mut line.spans {
+                        span.style.fg = span.style.fg.map(|c| stretch::warm(c, glow));
+                    }
+                    line.render(rect, canvas.buf);
                 } else {
                     line.render(rect, canvas.buf);
+                }
+                if fading == Some(i) && matches!(item.block, Block::Assistant(..)) {
+                    prose_rows.push(rect);
+                    end_shown = li + 1 == cached.laid.lines.len();
                 }
                 if let Some((row, col, text, url)) = &cached.laid.link
                     && *row == li
@@ -393,6 +472,10 @@ impl Component for TranscriptView {
                         url: url.clone(),
                     });
                 }
+            }
+            // New words land at the end of the block; with that scrolled away, nothing fades.
+            if end_shown {
+                fade_in(canvas.buf, &prose_rows, cx);
             }
             for (k, img_box) in cached.laid.images.iter().enumerate() {
                 // Record clickable hit box across the image frame & caption.
@@ -478,5 +561,40 @@ impl Component for TranscriptView {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_holds_still_when_a_live_block_folds() {
+        let mut t = TranscriptView::new(None);
+        assert_eq!(t.steady(60, 3), 60);
+        // Nine rows fold away: they stay as blanks, and prose grows into them.
+        assert_eq!(t.steady(51, 4), 60);
+        assert_eq!(t.steady(55, 4), 60);
+        assert_eq!(t.steady(63, 4), 63);
+        // Never more than a few blank rows, and none for a fold the user asked for.
+        assert_eq!(t.steady(20, 4), 20 + MAX_HELD_ROWS);
+        t.folded = true;
+        assert_eq!(t.steady(20, 4), 20);
+        // A new thread in the same view starts clean.
+        assert_eq!(t.steady(2, 0), 2);
+    }
+
+    #[test]
+    fn a_scrolled_reader_keeps_their_place() {
+        let mut t = TranscriptView::new(None);
+        t.steady(100, 5);
+        t.scroll = 30;
+        let top = |rows: usize, t: &TranscriptView| rows - t.scroll;
+        let before = top(100, &t);
+        let rows = t.steady(108, 5);
+        assert_eq!(top(rows, &t), before);
+        t.folded = true;
+        let rows = t.steady(95, 5);
+        assert_eq!(top(rows, &t), before);
     }
 }
