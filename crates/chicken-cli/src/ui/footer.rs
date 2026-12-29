@@ -3,7 +3,7 @@
 //! `⚡ fast` in yolk when on, pending model transitions,
 //! and the model and effort (`6.3 Astra high`), or the quit prompt.
 use super::status::BOTTOM_INSET;
-use super::theme::{accent, dim, failed, muted, rule};
+use super::theme::{accent, dim, failed, green, muted, rule};
 use super::{Canvas, Component, Cx};
 use chicken_core::engine::Settings;
 use chicken_view::controls::{EffortShown, FastLabel, Shown, effort_shown, fast_shown};
@@ -28,6 +28,13 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         return vec![Span::styled("Press Ctrl+C again to quit", accent())];
     }
     let mut spans = Vec::new();
+    if let Some((added, removed)) = cx.root.session_diffstat() {
+        spans.push(Span::styled(format!("+{added}"), green()));
+        spans.push(Span::raw(" "));
+        let del_color = if removed > 0 { failed() } else { dim() };
+        spans.push(Span::styled(format!("−{removed}"), del_color));
+        spans.push(Span::styled(" · ", rule()));
+    }
     if cx.yolo {
         spans.push(Span::styled("yolo", failed()));
         spans.push(Span::styled(" · ", rule()));

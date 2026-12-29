@@ -512,6 +512,28 @@ impl Session {
         })
     }
 
+    /// Cumulative `(added, removed)` lines across all completed edits in this session and its
+    /// subagents, or `None` when nothing has been edited yet.
+    pub fn session_diffstat(&self) -> Option<(usize, usize)> {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for st in self.stretches() {
+            for step in &st.steps {
+                if let Some((a, r)) = step.diffstat {
+                    added += a;
+                    removed += r;
+                }
+            }
+        }
+        for agent in self.agents.values() {
+            if let Some((a, r)) = agent.session.session_diffstat() {
+                added += a;
+                removed += r;
+            }
+        }
+        (added > 0 || removed > 0).then_some((added, removed))
+    }
+
     pub fn apply(&mut self, ev: &AgentEvent) {
         self.apply_at(ev, Instant::now());
     }

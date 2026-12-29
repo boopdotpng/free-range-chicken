@@ -947,7 +947,8 @@ pub fn code_preview(code: &str) -> String {
     String::new()
 }
 
-/// Sum `(+A -R)` diffstats from edit detail lines (`updated src/a.rs (+12 -4)`).
+/// Sum `(+A -R)` diffstats from edit detail lines (`updated src/a.rs (+12 -4)`), or
+/// `{"lines": N, "path": ...}` JSON from `write_file`.
 pub fn edit_diffstat(detail: &str) -> Option<(usize, usize)> {
     let mut add = 0usize;
     let mut del = 0usize;
@@ -968,7 +969,17 @@ pub fn edit_diffstat(detail: &str) -> Option<(usize, usize)> {
             any = true;
         }
     }
-    any.then_some((add, del))
+    if any {
+        return Some((add, del));
+    }
+    if detail.trim_start().starts_with('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(detail)
+        && let Some(lines) = v.get("lines").and_then(|n| n.as_u64())
+        && v.get("path").is_some()
+    {
+        return Some((lines as usize, 0));
+    }
+    None
 }
 
 /// First substantive error line from a failed step's detail: prefers lines after `[stderr]`
@@ -1367,6 +1378,10 @@ mod tests {
         assert_eq!(
             edit_diffstat("updated src/a.rs (+12 -4)\nadded src/b.rs (+3 -0)"),
             Some((15, 4))
+        );
+        assert_eq!(
+            edit_diffstat(r#"{"bytes":120,"lines":10,"path":"src/c.rs"}"#),
+            Some((10, 0))
         );
         assert_eq!(edit_diffstat("no stats here"), None);
     }
