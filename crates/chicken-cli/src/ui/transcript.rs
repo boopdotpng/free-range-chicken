@@ -2,6 +2,7 @@
 //! Each item is laid out once per revision, width and detail setting; a frame only lays out
 //! items that changed and draws the rows on screen.
 use super::blocks::{self, Laid};
+use super::stretch::phase_spans;
 use super::theme::{ACCENT, DIM, INK, MUTED, pulse};
 use super::{Canvas, Component, Cx, Link, Placement};
 use crate::images::Graphics;
@@ -255,7 +256,17 @@ impl Component for TranscriptView {
         self.total = total;
         let height = area.height as usize;
         let banner = self.banner_rows(area);
-        let rows = total + banner;
+        // Inline `● waiting` / `● thinking` / `● writing` right below the latest block whenever
+        // a turn is running with no stretch open, so it morphs in place into `● Working` instead
+        // of jumping from the composer up to the top of the screen.
+        let inline_turn = cx
+            .session
+            .turn
+            .as_ref()
+            .filter(|_| cx.session.open_stretch().is_none());
+        let inline_gap = usize::from(inline_turn.is_some() && total > 0);
+        let inline_rows = inline_gap + usize::from(inline_turn.is_some());
+        let rows = total + banner + inline_rows;
         self.max_scroll = rows.saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let top = rows.saturating_sub(height + self.scroll);
@@ -354,6 +365,19 @@ impl Component for TranscriptView {
                         rect: Rect::new(x, sy, img_box.cols, img_box.rows),
                     });
                 }
+            }
+        }
+        if let Some(turn) = inline_turn {
+            if inline_gap > 0 {
+                put(&mut v, &mut y);
+            }
+            if let Some(sy) = put(&mut v, &mut y) {
+                let mut spans = vec![Span::styled("● ", Style::new().fg(glow))];
+                spans.extend(phase_spans(turn, None, cx.now));
+                ratatui::text::Line::from(spans).render(
+                    Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
+                    canvas.buf,
+                );
             }
         }
     }

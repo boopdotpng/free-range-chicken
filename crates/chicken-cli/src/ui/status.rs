@@ -1,12 +1,9 @@
-//! The row above the composer, after a blank one that keeps it off the transcript. While a
-//! turn runs with no stretch open (waiting for the first token, thinking, writing prose) it
-//! says what the model is doing; while a stretch is open, it keeps `esc to interrupt` steadily
-//! anchored so the hint never jumps away. When scrolled up, a click (or Alt+Down) returns to
-//! the bottom.
-use super::stretch::phase_spans;
-use super::theme::{ACCENT, DIM, MUTED, pulse};
+//! The row above the composer, after a blank one that keeps it off the transcript. Shows
+//! steady interrupt hints while running, the exit confirmation prompt when background tasks are
+//! active, or the scroll-return notice when scrolled up. Live `waiting`/`thinking`/`writing`
+//! phase status lives inline in the transcript so it never jumps from composer to top.
+use super::theme::{ACCENT, DIM, MUTED};
 use super::{Canvas, Component, Cx};
-use chicken_view::tuning::{LIVE_PIP, spinner};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -41,17 +38,6 @@ impl Component for StatusLine {
         let line = match &cx.session.turn {
             _ if cx.scrolled && cx.mouse => Line::styled("↑ Scrolled · click to return", MUTED),
             _ if cx.scrolled => Line::styled("↑ Scrolled · Alt+↓ to return", MUTED),
-            Some(turn) if cx.session.open_stretch().is_none() => {
-                let elapsed = cx.now.saturating_duration_since(turn.started);
-                let glyph = if cx.reduced_motion { LIVE_PIP } else { spinner(elapsed) };
-                let color = pulse(turn.started, cx.now, cx.reduced_motion);
-                let mut spans = vec![Span::styled(format!("{glyph} "), color)];
-                spans.extend(phase_spans(turn, None, cx.now));
-                if cx.agent.is_none() {
-                    spans.push(Span::styled(" · esc to interrupt", DIM));
-                }
-                Line::from(spans)
-            }
             Some(_) if cx.agent.is_none() => Line::from(vec![
                 Span::styled("  esc to interrupt", DIM),
                 Span::styled(" · ctrl+o details", DIM),
