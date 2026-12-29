@@ -1,12 +1,11 @@
 //! Right-aligned status badge on the 1-row bottom bar directly underneath the composer's
 //! bottom rule (matching Claude Code's placement, inset 2 cols so rounded corners never clip):
 //! `compacting…`, `⚡ fast` in yolk when on, pending model transitions,
-//! and the effort dial (`◕ high`), or the quit prompt.
+//! and the model and effort (`6.3 Astra high`), or the quit prompt.
 use super::status::BOTTOM_INSET;
-use super::theme::{accent, dim, muted, rule, straw};
+use super::theme::{accent, dim, muted, rule};
 use super::{Canvas, Component, Cx};
 use chicken_core::engine::Settings;
-use chicken_core::types::ReasoningEffort;
 use chicken_view::controls::{EffortShown, Shown, effort_shown};
 use chicken_view::tuning::{COMPACTING, EFFORT_PENDING};
 use ratatui::layout::Rect;
@@ -22,16 +21,6 @@ pub struct Footer {
     initial_model: Option<String>,
     /// Screen column span `(start_x, end_x)` of the rendered footer badge last frame (for clicks).
     pub hit_cols: Option<(u16, u16)>,
-}
-
-fn effort_pip(e: ReasoningEffort) -> &'static str {
-    match e {
-        ReasoningEffort::Low => "○ ",
-        ReasoningEffort::Medium => "◐ ",
-        ReasoningEffort::High => "◕ ",
-        ReasoningEffort::Xhigh => "● ",
-        ReasoningEffort::Max | ReasoningEffort::Ultra | ReasoningEffort::Persistent => "◉ ",
-    }
 }
 
 fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> {
@@ -55,28 +44,22 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         initial_model,
     );
     match model {
-        None => {}
-        Some(Shown::Settled(name)) => {
-            spans.push(Span::styled(name, muted()));
-            spans.push(Span::styled(" · ", rule()));
-        }
-        Some(Shown::Pending { from, to }) => {
+        Shown::Settled(name) => spans.push(Span::styled(name, muted())),
+        Shown::Pending { from, to } => {
             spans.push(Span::styled(from, dim()));
-            spans.push(Span::styled(EFFORT_PENDING, rule()));
-            spans.push(Span::styled(to, dim()));
-            spans.push(Span::styled(" · ", rule()));
+            spans.push(Span::styled(EFFORT_PENDING, muted()));
+            spans.push(Span::styled(to, muted()));
         }
     }
+    spans.push(Span::raw(" "));
     let applied = cx.session.applied.map(|a| a.effort);
     match effort_shown(cx.settings.effort, applied, initial.effort) {
         EffortShown::Settled(e) => {
-            spans.push(Span::styled(effort_pip(e), straw()));
             spans.push(Span::styled(e.as_wire(), muted()));
         }
         EffortShown::Pending { from, to } => {
-            spans.push(Span::styled(effort_pip(to), dim()));
             spans.push(Span::styled(from.as_wire(), dim()));
-            spans.push(Span::styled(EFFORT_PENDING, rule()));
+            spans.push(Span::styled(EFFORT_PENDING, muted()));
             spans.push(Span::styled(to.as_wire(), muted()));
         }
     }

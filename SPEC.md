@@ -164,9 +164,9 @@ Astra works in long silent stretches where the model, not the tools, is the wait
 - **The model's words come first.** `●` marks only prose: gray for commentary, yolk for the final answer.
 - **The page holds still.** Rows freed when a stretch folds are held as blanks for the next prose to fill, and a scrolled reader keeps their place. The footer offers a jump back to the bottom; no scrollbar is drawn over the transcript.
 - After repeated failures the sun turns red for the user; nothing is sent to the model.
-- **Bottom bar:** show measured context use on the left (click for `/stats`) when no notice, scroll hint or background work takes priority. Keep settings on the right.
+- **Bottom bar:** show measured context use on the left (click for `/stats`) when no notice, scroll hint or background work takes priority. Keep model and effort on the right, e.g. `6.3 Astra high`.
 
-**Never shown: diffs.** Not inline, not on Ctrl+O. Read them in an editor. Also not shown by default: thinking blocks, turn receipts with stats, the default model name, cache figures. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
+**Never shown: diffs.** Not inline, not on Ctrl+O. Read them in an editor. Also not shown by default: thinking blocks, turn receipts with stats and cache figures. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
 
 ### 6.1 Activity is a view of events
 

@@ -1,8 +1,5 @@
 //! Models as a frontend shows them: short names for the composer rule, the `/model` picker's
 //! list and selection, `/model <query>` matching, and each model's own effort levels.
-//!
-//! The default model (gpt-6.3-astra) is never named on the rule: the label appears only when
-//! another model is in use or one is about to take over.
 use crate::controls::{EFFORTS, Shown, shown};
 use crate::format::tokens;
 use chicken_core::models::ModelInfo;
@@ -59,16 +56,22 @@ pub fn applied_note(slug: &str, context_window: u64) -> String {
     format!("now on {} · {}", display_from_slug(slug), context_label(context_window))
 }
 
-/// What the composer rule says about the model: nothing on the default model, its short
-/// name on another, and `from → to` while a switch waits for the next request.
-pub fn label(requested: &str, applied: Option<&str>, initial: &str) -> Option<Shown<String>> {
+/// Compact version-first name for the footer, independent of `/model` aliases.
+fn footer_name(slug: &str) -> String {
+    match slug.strip_prefix("gpt-") {
+        Some(rest) => display_from_slug(rest).replace('-', " "),
+        None => slug.to_owned(),
+    }
+}
+
+/// Always show the active model, including the default. Preserve pending switches.
+pub fn label(requested: &str, applied: Option<&str>, initial: &str) -> Shown<String> {
     match shown(requested, applied, initial) {
-        Shown::Settled(s) if is_default(s) => None,
-        Shown::Settled(s) => Some(Shown::Settled(short_name(s))),
-        Shown::Pending { from, to } => Some(Shown::Pending {
-            from: short_name(from),
-            to: short_name(to),
-        }),
+        Shown::Settled(s) => Shown::Settled(footer_name(s)),
+        Shown::Pending { from, to } => Shown::Pending {
+            from: footer_name(from),
+            to: footer_name(to),
+        },
     }
 }
 
@@ -96,7 +99,8 @@ pub fn resolve<'a>(catalog: &'a [ModelInfo], query: &str) -> Result<&'a ModelInf
     let listed = || catalog.iter().filter(|m| m.listed);
     type Test<'q> = Box<dyn Fn(&ModelInfo) -> bool + 'q>;
     let tries: [Test; 3] = [
-        Box::new(|m| short_name(&m.slug) == q || m.display_name.to_ascii_lowercase() == q),
+        Box::new(|m| short_name(&m.slug) == q || m.display_name.eq_ignore_ascii_case(&q)
+            || footer_name(&m.slug).eq_ignore_ascii_case(&q)),
         Box::new(|m| m.slug.starts_with(&q) || m.slug.strip_prefix("gpt-").is_some_and(|s| s.starts_with(&q))),
         Box::new(|m| short_name(&m.slug).starts_with(&q)),
     ];
@@ -205,23 +209,23 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_never_named() {
+    fn footer_names_the_default_and_pending_models() {
         let d = DEFAULT_MODEL;
-        assert_eq!(label(d, None, d), None);
-        assert_eq!(label(d, Some(d), d), None);
+        assert_eq!(label(d, None, d), Shown::Settled("6.3 Astra".into()));
+        assert_eq!(label(d, Some(d), d), Shown::Settled("6.3 Astra".into()));
         assert_eq!(
             label("gpt-6.2-sol", Some("gpt-6.2-sol"), d),
-            Some(Shown::Settled("sol 6.2".into()))
+            Shown::Settled("6.2 Sol".into())
         );
-        // Picked, not yet sent: `astra → sol 6.2`.
+        // Picked, not yet sent: `6.3 Astra → 6.2 Sol`.
         assert_eq!(
             label("gpt-6.2-sol", None, d),
-            Some(Shown::Pending { from: "astra".into(), to: "sol 6.2".into() })
+            Shown::Pending { from: "6.3 Astra".into(), to: "6.2 Sol".into() }
         );
         // And back.
         assert_eq!(
             label(d, Some("gpt-6.2-sol"), d),
-            Some(Shown::Pending { from: "sol 6.2".into(), to: "astra".into() })
+            Shown::Pending { from: "6.2 Sol".into(), to: "6.3 Astra".into() }
         );
     }
 
@@ -229,17 +233,17 @@ mod tests {
     fn model_is_pending_until_applied() {
         let mut s = Session::new();
         let d = DEFAULT_MODEL;
-        assert!(label("gpt-6.2-sol", s.model.as_deref(), d).is_some_and(|l| matches!(l, Shown::Pending { .. })));
+        assert!(matches!(label("gpt-6.2-sol", s.model.as_deref(), d), Shown::Pending { .. }));
         s.apply(&AgentEvent::ModelApplied { model: "gpt-6.2-sol".into(), context_window: 500_000 });
         assert_eq!(s.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(
             label("gpt-6.2-sol", s.model.as_deref(), d),
-            Some(Shown::Settled("sol 6.2".into()))
+            Shown::Settled("6.2 Sol".into())
         );
         // The first request confirms without a ModelApplied.
         let mut s = Session::new();
         s.confirm_model("gpt-6.2-sol");
-        assert_eq!(label("gpt-6.2-sol", s.model.as_deref(), d), Some(Shown::Settled("sol 6.2".into())));
+        assert_eq!(label("gpt-6.2-sol", s.model.as_deref(), d), Shown::Settled("6.2 Sol".into()));
         // Only the first: a later confirm doesn't overwrite what ModelApplied said.
         s.confirm_model("gpt-6-luna");
         assert_eq!(s.model.as_deref(), Some("gpt-6.2-sol"));
@@ -273,6 +277,7 @@ mod tests {
         assert_eq!(slug("sol 6.1").unwrap(), "gpt-6.1-sol");
         assert_eq!(slug("luna").unwrap(), "gpt-6-luna");
         assert_eq!(slug("astra").unwrap(), "gpt-6.3-astra");
+        assert_eq!(slug("6.3 Astra").unwrap(), "gpt-6.3-astra");
         assert_eq!(slug("GPT-6.2-Sol").unwrap(), "gpt-6.2-sol");
         assert!(slug("sol").unwrap_err().contains("gpt-6.2-sol"));
         assert!(slug("gpt-6.").is_err());

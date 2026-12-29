@@ -4,7 +4,7 @@
 //! Left side shows (by priority): exit confirmation, transient toast (`✓ Copied…`), scroll
 //! return, running background commands (clickable to peek log), or active background chicks
 //! (clickable to open), then context usage (click for stats). `Footer` draws the right side:
-//! `compacting…`, `⚡ fast`, `model`, `◕ effort`.
+//! `compacting…`, `⚡ fast`, `model effort`.
 use super::theme::{accent, chip, dim, green, muted};
 use super::wrap::truncate;
 use super::{Canvas, Component, Cx};
