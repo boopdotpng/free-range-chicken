@@ -11,7 +11,7 @@ use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-struct Assets {
+pub(crate) struct Assets {
     syntaxes: SyntaxSet,
     dark: Theme,
     light: Theme,
@@ -30,7 +30,7 @@ pub fn preload() {
     });
 }
 
-fn load_assets() -> &'static Assets {
+pub(crate) fn load_assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let mut themes = ThemeSet::load_defaults();
         let dark = themes

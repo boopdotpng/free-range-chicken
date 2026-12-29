@@ -324,7 +324,6 @@ impl CodexWireClient {
         event_tx: mpsc::UnboundedSender<WireEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnOutput> {
-        let full_input: Vec<Value> = history.iter().map(|h| h.to_wire_value()).collect();
         // A handoff starts a new history, even when the same model client is reused.
         let mut session = tokio::select! {
             _ = wait_cancelled(cancel_rx.clone()) => return Ok(TurnOutput::cancelled(Vec::new())),
@@ -335,7 +334,7 @@ impl CodexWireClient {
             *session = Some(cfg.session_id.clone());
         }
         match self
-            .try_websocket(creds, cfg, &full_input, event_tx.clone(), cancel_rx.clone())
+            .try_websocket(creds, cfg, history, event_tx.clone(), cancel_rx.clone())
             .await
         {
             Ok(res) => return Ok(res),
@@ -347,6 +346,7 @@ impl CodexWireClient {
             }
         }
 
+        let full_input = history.iter().map(HistoryItem::to_wire_value).collect();
         self.stream_sse(creds, cfg, full_input, event_tx, cancel_rx)
             .await
     }
@@ -406,7 +406,7 @@ impl CodexWireClient {
         &self,
         creds: &AuthCredentials,
         cfg: &RequestConfig,
-        full_input: &[Value],
+        history: &[HistoryItem],
         event_tx: mpsc::UnboundedSender<WireEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> std::result::Result<TurnOutput, WsAttemptError> {
@@ -429,18 +429,21 @@ impl CodexWireClient {
 
         let state = ws_guard.as_mut().unwrap();
         let fp = Self::static_fingerprint(cfg);
-        let (send_input, prev_id) = if state.last_static_fingerprint == fp
+        // Choose the suffix before converting history. Old tool outputs and base64
+        // attachments can dwarf the one new message on a warm connection.
+        let (input, prev_id) = if state.last_static_fingerprint == fp
             && state.last_response_id.is_some()
-            && full_input.len() >= state.last_input_len
+            && history.len() >= state.last_input_len
         {
             (
-                full_input[state.last_input_len..].to_vec(),
+                &history[state.last_input_len..],
                 state.last_response_id.as_deref(),
             )
         } else {
-            (full_input.to_vec(), None)
+            (history, None)
         };
 
+        let send_input = input.iter().map(HistoryItem::to_wire_value).collect();
         let mut body = Self::build_request_body(cfg, send_input, prev_id);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("type".into(), Value::String("response.create".into()));
@@ -521,7 +524,7 @@ impl CodexWireClient {
         let cache_warning = self.check_cache_anomaly(&usage).await;
 
         state.last_response_id = resp_id.clone();
-        state.last_input_len = full_input.len() + items.len();
+        state.last_input_len = history.len() + items.len();
         state.last_static_fingerprint = fp;
 
         let _ = event_tx.send(WireEvent::Completed {
@@ -1222,3 +1225,6 @@ mod tests {
         assert!(events.try_recv().is_err());
     }
 }
+
+#[cfg(test)]
+mod perf;

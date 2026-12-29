@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod perf;
 mod app;
 mod audio;
 mod bridge;

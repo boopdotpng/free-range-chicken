@@ -426,6 +426,7 @@ fn messages_flow_both_ways() {
     // Inbox mail already shown isn't repeated; reports and failures add rows.
     s.apply_wakeup(&Wakeup {
         jobs: vec![],
+        loops: vec![],
         inbox: vec![
             InboxItem::Message {
                 from: "agent-1".into(),
@@ -698,6 +699,7 @@ fn a_job_that_wakes_the_model_gets_one_compact_row() {
     s.apply_wakeup(&Wakeup {
         jobs: vec![job("cargo test --all", Some(0), 8700), job("pytest -x tests/", Some(2), 300)],
         inbox: vec![],
+        loops: vec![],
     });
     assert_eq!(labels(&s), ["B: cargo test finished · 8s", "B: pytest failed · exit 2"]);
 }

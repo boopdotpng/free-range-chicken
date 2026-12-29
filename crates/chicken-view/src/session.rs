@@ -369,6 +369,8 @@ pub struct Session {
     /// The context window of `model`, once a `ModelApplied` reported it.
     pub context_window: Option<u64>,
     pub jobs: Vec<Job>,
+    /// Active recurring wakeup loops on this thread.
+    pub loops: Vec<chicken_core::loops::LoopSnapshot>,
     /// Subagents by the activity ID of the call that started them (UUIDv7, so in start order).
     pub agents: BTreeMap<String, AgentView>,
     /// The last turn stopped at the context ceiling and the user hasn't chosen what to do.
@@ -1010,6 +1012,9 @@ impl Session {
             QuestionRequested { .. } => {
                 self.end_prose(now);
             }
+            LoopsUpdated { loops } => {
+                self.loops = loops.clone();
+            }
             QuestionAnswered { response, .. } => {
                 self.end_prose(now);
                 let pairs = response
@@ -1233,6 +1238,14 @@ impl Session {
             let text = job_row(&job.command, job.exit_code, job.duration_ms);
             let failed = job.exit_code != Some(0);
             self.push(Block::Job { text, failed }, true);
+        }
+        for lp in &wake.loops {
+            let every = chicken_core::loops::format_interval(lp.interval_secs);
+            let text = format!(
+                "loop every {every} · {}",
+                one_line(&lp.prompt, 72)
+            );
+            self.push(Block::Job { text, failed: false }, true);
         }
         for item in &wake.inbox {
             match item {

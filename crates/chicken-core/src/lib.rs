@@ -2,6 +2,7 @@ pub mod auth;
 pub mod broker;
 pub mod engine;
 pub mod handoff;
+pub mod loops;
 pub mod models;
 pub mod patch;
 pub mod profile;

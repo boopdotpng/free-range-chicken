@@ -454,6 +454,44 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             )?;
             globals.set("__chicken_ask", ask_fn)?;
 
+            // __loop(reqJson) -> json
+            let b = broker.clone();
+            let eg = eg_c.clone();
+            let loop_fn = Function::new(
+                ctx.clone(),
+                Async(move |req_json: String| {
+                    let b = b.clone();
+                    let eg = eg.clone();
+                    async move {
+                        guard!(b, eg);
+                        let val: JsonValue =
+                            serde_json::from_str(&req_json).unwrap_or(JsonValue::Null);
+                        let req = crate::broker::LoopRequest {
+                            action: val
+                                .get("action")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            interval: val
+                                .get("interval")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned),
+                            prompt: val
+                                .get("prompt")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned),
+                            max_runs: val.get("max_runs").and_then(JsonValue::as_u64),
+                            id: val.get("id").and_then(JsonValue::as_str).map(str::to_owned),
+                        };
+                        match b.loop_control(req).await {
+                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
+                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+                        }
+                    }
+                }),
+            )?;
+            globals.set("__chicken_loop", loop_fn)?;
+
             // __show(path) -> string
             let b = broker.clone();
             let eg = eg_c.clone();
@@ -725,6 +763,22 @@ globalThis.jobs = async (action, jobId, input) => JSON.parse(__unwrap(await __ch
 globalThis.agent = async (prompt, opts) => __unwrap(await __chicken_agent(String(prompt), JSON.stringify(opts || {})));
 globalThis.message = async (to, text) => __unwrap(await __chicken_message(String(to), String(text)));
 globalThis.ask = async (questions) => JSON.parse(__unwrap(await __chicken_ask(JSON.stringify(questions))));
+globalThis.loop = async (a, b, c, d) => {
+  let req;
+  if (a && typeof a === "object") {
+    req = a;
+  } else if (a === "list" || a === undefined) {
+    req = { action: "list" };
+  } else if (a === "cancel" || a === "stop" || a === "remove") {
+    req = { action: "cancel", id: b ? String(b) : "all" };
+  } else if (a === "add") {
+    req = { action: "add", interval: String(b || ""), prompt: String(c || ""), ...(d || {}) };
+  } else {
+    // Shorthand: loop("5m", "check training", { max_runs: 10 })
+    req = { action: "add", interval: String(a), prompt: String(b || ""), ...(c || {}) };
+  }
+  return JSON.parse(__unwrap(await __chicken_loop(JSON.stringify(req))));
+};
 globalThis.wait = async (opts) => JSON.parse(__unwrap(await __chicken_wait(JSON.stringify(opts || {}))));
 globalThis.sleep = (ms) => __chicken_sleep(Number(ms) || 0);
 {

@@ -1917,3 +1917,40 @@ log(JSON.stringify({
     assert_eq!(v["frozenTime"], true, "{v}");
     assert_eq!(v["killAlreadyExited"], true, "{v}");
 }
+
+#[tokio::test]
+async fn loop_tool_schedules_and_wakes_idle_engine() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        // Turn 1: model sets up a recurring loop via the direct `loop` tool.
+        vec![call(
+            "loop",
+            json!({
+                "action": "add",
+                "interval": "1s",
+                "prompt": "check train.log for loss",
+                "max_runs": 1
+            }),
+        )],
+        vec![text("Scheduled a 1s check.")],
+        // Turn 2: woken automatically when the loop fires.
+        vec![text("Loss is 0.42 and dropping.")],
+    ]);
+    let (mut eng, handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let r1 = eng.run_turn("watch training for me", vec![]).await.unwrap();
+    assert_eq!(r1.final_text, "Scheduled a 1s check.");
+    assert_eq!(handle.list_loops().len(), 1);
+
+    let wake = tokio::time::timeout(Duration::from_secs(3), eng.next_wakeup())
+        .await
+        .expect("loop should wake the idle engine");
+    assert_eq!(wake.loops.len(), 1);
+    assert_eq!(wake.loops[0].prompt, "check train.log for loss");
+    assert!(
+        handle.list_loops().is_empty(),
+        "max_runs: 1 loop should auto-expire after firing"
+    );
+
+    let r2 = eng.run_wakeup_turn(&wake).await.unwrap();
+    assert_eq!(r2.final_text, "Loss is 0.42 and dropping.");
+}

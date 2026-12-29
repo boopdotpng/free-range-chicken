@@ -14,9 +14,10 @@
 //!   while keeping JS state and background jobs alive.
 
 use crate::broker::{
-    AskRequest, EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker,
-    WaitRequest, clip_shell_output, head_tail_clip, truncate_one_line,
+    AskRequest, EngineHooks, JobNotification, JobTable, LoopRequest, SubagentReport,
+    SubagentRequest, ToolBroker, WaitRequest, clip_shell_output, head_tail_clip, truncate_one_line,
 };
+use crate::loops::{LoopFired, LoopSnapshot, LoopTable, format_interval, parse_interval};
 use crate::profile::{self, ToolMode};
 use crate::repl::CodeRepl;
 use crate::session::{ParentLink, SessionStore};
@@ -119,11 +120,12 @@ impl InboxItem {
     }
 }
 
-/// What woke an idle engine: finished background jobs and subagent mail.
+/// What woke an idle engine: finished background jobs, subagent mail, or recurring loops.
 #[derive(Debug, Default)]
 pub struct Wakeup {
     pub jobs: Vec<JobNotification>,
     pub inbox: Vec<InboxItem>,
+    pub loops: Vec<LoopFired>,
 }
 
 impl Wakeup {
@@ -134,6 +136,7 @@ impl Wakeup {
             parts.push(job_notification_text(&self.jobs));
         }
         parts.extend(self.inbox.iter().map(InboxItem::render));
+        parts.extend(self.loops.iter().map(LoopFired::render));
         parts.join("\n\n")
     }
 }
@@ -272,6 +275,9 @@ struct Shared {
     /// True once an interactive frontend is attached and able to answer `ask` prompts.
     has_question_ui: AtomicBool,
     pending_questions: std::sync::Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>,
+    /// Recurring wakeup loops scheduled on this thread (`loop` tool / `/loop`).
+    loops: Arc<LoopTable>,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
 }
 
 struct AgentEntry {
@@ -492,6 +498,34 @@ impl EngineHandle {
             false
         }
     }
+
+    /// Schedule a recurring wakeup loop on this thread.
+    pub fn add_loop(
+        &self,
+        interval: Duration,
+        prompt: String,
+        max_runs: Option<u64>,
+    ) -> LoopSnapshot {
+        let snap = self.shared.loops.add(interval, prompt, max_runs);
+        let _ = self.shared.events_tx.send(AgentEvent::LoopsUpdated {
+            loops: self.shared.loops.list(),
+        });
+        snap
+    }
+
+    /// Cancel one loop by ID, or all loops when `id` is `None` / `Some("all")`.
+    pub fn cancel_loop(&self, id: Option<&str>) -> Vec<String> {
+        let removed = self.shared.loops.cancel(id);
+        let _ = self.shared.events_tx.send(AgentEvent::LoopsUpdated {
+            loops: self.shared.loops.list(),
+        });
+        removed
+    }
+
+    /// Active recurring loops on this thread, ordered by next firing.
+    pub fn list_loops(&self) -> Vec<LoopSnapshot> {
+        self.shared.loops.list()
+    }
 }
 
 pub struct Engine {
@@ -511,6 +545,7 @@ pub struct Engine {
     pending_jobs: Vec<JobNotification>,
     inbox_rx: mpsc::UnboundedReceiver<InboxItem>,
     pending_inbox: Vec<InboxItem>,
+    pending_loops: Vec<LoopFired>,
     /// 0 for the user's own thread, more for subagents.
     depth: u32,
     prompt_cache_key: Option<String>,
@@ -645,6 +680,8 @@ impl Engine {
             fence: fence_cell.clone(),
             has_question_ui: AtomicBool::new(false),
             pending_questions: std::sync::Mutex::default(),
+            loops: Arc::new(LoopTable::default()),
+            events_tx: events_tx.clone(),
         });
 
         let self_name = opts
@@ -696,6 +733,7 @@ impl Engine {
             pending_jobs: Vec::new(),
             inbox_rx,
             pending_inbox: Vec::new(),
+            pending_loops: Vec::new(),
             prompt_cache_key: opts.prompt_cache_key,
             depth: opts.depth,
             has_mcp,
@@ -772,20 +810,38 @@ impl Engine {
         while let Ok(m) = self.inbox_rx.try_recv() {
             self.pending_inbox.push(m);
         }
+        let due_loops = self.shared.loops.take_due();
+        if !due_loops.is_empty() {
+            self.pending_loops.extend(due_loops);
+            self.emit(AgentEvent::LoopsUpdated {
+                loops: self.shared.loops.list(),
+            });
+        }
         Wakeup {
             jobs: self.pending_job_notifications(),
             inbox: std::mem::take(&mut self.pending_inbox),
+            loops: std::mem::take(&mut self.pending_loops),
         }
     }
 
-    /// Waits until a background job finishes or a subagent sends something, then returns all
-    /// of it. An idle frontend selects on this and passes the result to `run_wakeup_turn`, so
-    /// the model wakes up instead of polling. Cancel-safe.
+    /// Waits until a background job finishes, a subagent sends something, or a recurring loop
+    /// fires, then returns all of it. An idle frontend selects on this and passes the result
+    /// to `run_wakeup_turn`, so the model wakes up instead of polling. Cancel-safe.
     pub async fn next_wakeup(&mut self) -> Wakeup {
-        if self.pending_jobs.is_empty() && self.pending_inbox.is_empty() {
+        if self.pending_jobs.is_empty()
+            && self.pending_inbox.is_empty()
+            && self.pending_loops.is_empty()
+        {
+            let loops = self.shared.loops.clone();
             tokio::select! {
                 Some(j) = self.job_rx.recv() => self.pending_jobs.push(j),
                 Some(m) = self.inbox_rx.recv() => self.pending_inbox.push(m),
+                fired = loops.wait_next_due() => {
+                    self.pending_loops.extend(fired);
+                    self.emit(AgentEvent::LoopsUpdated {
+                        loops: self.shared.loops.list(),
+                    });
+                }
                 else => std::future::pending::<()>().await,
             }
         }
@@ -1777,9 +1833,10 @@ impl ToolExec {
             "mcp" => self.mcp(&tc).await,
             "message" => self.message(&tc).await,
             "ask" => self.ask(&tc).await,
+            "loop" => self.loop_tool(&tc).await,
             "code" => self.code(&tc).await,
             other => ToolResult::error(format!(
-                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, mcp, code."
+                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, loop, mcp, code."
             )),
         };
         if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
@@ -1947,6 +2004,36 @@ impl ToolExec {
         };
         match self.broker.ask_user(questions).await {
             Ok(resp) => ToolResult::ok(resp.format_for_model()),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn loop_tool(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let req = LoopRequest {
+            action: args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            interval: args
+                .get("interval")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            prompt: args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            max_runs: args.get("max_runs").and_then(Value::as_u64),
+            id: args.get("id").and_then(Value::as_str).map(str::to_owned),
+        };
+        match self.broker.loop_control(req).await {
+            Ok(v) => ToolResult::ok(
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+            ),
             Err(e) => ToolResult::error(format!("{e:#}")),
         }
     }
@@ -2375,6 +2462,85 @@ impl EngineHooks for Hooks {
             response: resp.clone(),
         });
         Ok(resp)
+    }
+
+    async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| anyhow!("engine is gone"))?;
+        if self.depth > 0 {
+            bail!("loops belong to the main thread; ask the parent to schedule recurring wakeups");
+        }
+        let action = req.action.trim().to_ascii_lowercase();
+        let action = if action.is_empty() {
+            if req.interval.is_some() || req.prompt.is_some() {
+                "add"
+            } else if req.id.is_some() {
+                "cancel"
+            } else {
+                "list"
+            }
+        } else {
+            action.as_str()
+        };
+        match action {
+            "add" => {
+                let raw_interval = req
+                    .interval
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow!("loop add needs an `interval` (e.g. 5m, 1h, 1h20m)"))?;
+                let interval = parse_interval(raw_interval)?;
+                let prompt = req
+                    .prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("loop add needs a `prompt`"))?
+                    .to_owned();
+                let snap = shared.loops.add(interval, prompt, req.max_runs);
+                let _ = self.events_tx.send(AgentEvent::LoopsUpdated {
+                    loops: shared.loops.list(),
+                });
+                Ok(json!({
+                    "id": snap.id,
+                    "every": format_interval(snap.interval_secs),
+                    "interval_secs": snap.interval_secs,
+                    "prompt": snap.prompt,
+                    "remaining": snap.remaining,
+                }))
+            }
+            "list" => {
+                let list: Vec<Value> = shared
+                    .loops
+                    .list()
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "id": l.id,
+                            "every": format_interval(l.interval_secs),
+                            "next_in_secs": l.secs_until_next(),
+                            "fired": l.fired,
+                            "remaining": l.remaining,
+                            "prompt": l.prompt,
+                        })
+                    })
+                    .collect();
+                Ok(json!(list))
+            }
+            "cancel" | "stop" | "remove" => {
+                let removed = shared.loops.cancel(req.id.as_deref());
+                let _ = self.events_tx.send(AgentEvent::LoopsUpdated {
+                    loops: shared.loops.list(),
+                });
+                Ok(json!({
+                    "cancelled": removed,
+                    "active": shared.loops.list().len(),
+                }))
+            }
+            other => bail!("unknown loop action {other:?} (expected add, list, or cancel)"),
+        }
     }
 }
 

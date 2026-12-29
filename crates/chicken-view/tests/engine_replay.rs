@@ -33,6 +33,7 @@ async fn resume_keeps_wakeups_for_the_model_but_only_shows_the_human_copy() {
             log_path: "/tmp/logs/job_13.log".into(),
         }],
         inbox: vec![],
+        loops: vec![],
     };
     // Pasting a notification to ask about it is different from the engine delivering it.
     let pasted = wake.text();

@@ -893,3 +893,32 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", feature = "local-mic")))]
+#[test]
+#[ignore]
+fn perf_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut sink = Sink {
+        shared: Arc::new(Shared {
+            level: AtomicU32::new(0), samples: AtomicU64::new(0),
+            capped: AtomicBool::new(false), error: Mutex::new(None),
+        }),
+        tx, channels: 2, resampler: Resampler::new(48_000, SAMPLE_RATE), mono: vec![],
+    };
+    let stereo = [0.25f32; 960]; // 10 ms buffers, fed without sleeping
+    let mut samples = Vec::with_capacity(60_000);
+    for _ in 0..60_000 {
+        let t = Instant::now();
+        sink.push(std::hint::black_box(&stereo));
+        samples.push(t.elapsed().as_nanos());
+    }
+    drop(sink);
+    let t = Instant::now();
+    let pcm: Vec<i16> = rx.iter().flatten().collect();
+    let saved = finish(&pcm, None, dir.path()).unwrap();
+    println!("PERF stop_600s [{}]", t.elapsed().as_nanos());
+    assert_eq!(saved.duration_ms, 600_000);
+    println!("PERF capture_10ms {samples:?}");
+}

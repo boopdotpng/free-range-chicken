@@ -166,6 +166,7 @@ fn a_user_stop_is_not_a_failure() {
     s.end_turn(None);
     s.apply_wakeup(&Wakeup {
         jobs: vec![],
+        loops: vec![],
         inbox: vec![
             InboxItem::Failed {
                 from: "agent-1".into(),

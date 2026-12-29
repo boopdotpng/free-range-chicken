@@ -618,6 +618,10 @@ pub enum AgentEvent {
         id: String,
         response: QuestionResponse,
     },
+    /// Active recurring loops on this thread changed (added, fired, or cancelled).
+    LoopsUpdated {
+        loops: Vec<crate::loops::LoopSnapshot>,
+    },
     TurnFinished {
         elapsed_ms: u64,
         summary: String,

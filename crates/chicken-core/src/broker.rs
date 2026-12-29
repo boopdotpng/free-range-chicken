@@ -170,8 +170,16 @@ pub struct AskRequest<'a> {
     pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 }
 
-/// Callback interface for `agent()`, `message()`, `wait()`, and `ask()` so the ToolBroker stays
-/// cleanly decoupled from the outer AgentEngine recursion.
+pub struct LoopRequest {
+    pub action: String,
+    pub interval: Option<String>,
+    pub prompt: Option<String>,
+    pub max_runs: Option<u64>,
+    pub id: Option<String>,
+}
+
+/// Callback interface for `agent()`, `message()`, `wait()`, `ask()`, and `loop()` so the
+/// ToolBroker stays cleanly decoupled from the outer AgentEngine recursion.
 #[async_trait::async_trait]
 pub trait EngineHooks: Send + Sync {
     async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport>;
@@ -182,6 +190,8 @@ pub trait EngineHooks: Send + Sync {
     async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value>;
     /// Present structured multiple-choice questions to the interactive user and await their response.
     async fn ask_user(&self, req: AskRequest<'_>) -> Result<QuestionResponse>;
+    /// Add, list, or cancel recurring wakeup loops on the main thread.
+    async fn loop_control(&self, req: LoopRequest) -> Result<Value>;
 }
 
 pub struct ToolBroker {
@@ -1889,6 +1899,16 @@ impl ToolBroker {
                 cancelled: Box::pin(self.cancelled_since(gen0)),
             })
             .await
+    }
+
+    pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
+        let hooks = self
+            .hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("loop hooks not initialized"))?;
+        hooks.loop_control(req).await
     }
 }
 

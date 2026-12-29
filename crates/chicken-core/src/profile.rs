@@ -98,6 +98,7 @@ jobs("list"|"status"|"input"|"close"|"kill", job_id?, input?)
 agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
 message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
 ask(questions) -> {answers, cancelled}          ask the user structured multiple-choice questions (`[{question, header?, multi_select?, options: [{label, description?} | string]}]`; an "Other" free-text choice is added automatically)
+loop("add", interval, prompt, {max_runs}?) | loop("list") | loop("cancel", id?)    recurring wakeup prompt (e.g. loop("5m", "check train.log") or loop("add", "1h20m", "check eval")); wakes you automatically on schedule
 wait({job?, agent?, timeout_ms?}?) -> {event, ...}  suspend without polling until a background job finishes, a subagent finishes/messages, a user steer arrives, or timeout_ms elapses (returns {event:"idle"} if nothing is running)
 show(imagePath)                                 attach an image for you and the user to see
 mcp.servers() -> [{name, jsName, transport, toolCount, protocolVersion}]
@@ -237,6 +238,22 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                     }
                 },
                 "required": ["questions"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "loop",
+            "description": "Schedule, list, or cancel a recurring wakeup prompt on this thread (like a cron job, e.g. every 5m or 1h20m to check a training run). Fires automatically while the thread stays open, waking you with your prompt.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "list", "cancel"], "description": "Default: add when interval/prompt given, cancel when only id given, else list" },
+                    "interval": { "type": "string", "description": "Repeat interval, e.g. 30s, 5m, 1h, 1h20m (for add)" },
+                    "prompt": { "type": "string", "description": "Prompt delivered to you on each wakeup (for add)" },
+                    "max_runs": { "type": "integer", "description": "Optional max number of wakeups before auto-stopping" },
+                    "id": { "type": "string", "description": "Loop ID to cancel, or 'all' (for cancel)" }
+                }
             }
         }),
         code,

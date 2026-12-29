@@ -112,6 +112,7 @@ impl Component for StatusLine {
         }
 
         let jobs = &cx.session.jobs;
+        let loops = &cx.root.loops;
         if let Some(first) = jobs.first() {
             let n = jobs.len();
             let ms = cx.now.saturating_duration_since(first.since).as_millis() as u64;
@@ -123,7 +124,11 @@ impl Component for StatusLine {
                 ),
                 muted(),
             )];
-            if cx.details {
+            if let Some(lp) = loops.first() {
+                let countdown = chicken_core::loops::format_countdown(lp.secs_until_next());
+                let every = chicken_core::loops::format_interval(lp.interval_secs);
+                spans.push(Span::styled(format!(" · ↻ {every} in {countdown}"), dim()));
+            } else if cx.details {
                 for job in jobs {
                     spans.push(Span::styled(
                         format!(" · {}: {}", job.id, one_line(&job.command, 36)),
@@ -133,6 +138,25 @@ impl Component for StatusLine {
             } else if cx.mouse {
                 spans.push(Span::styled(" · click to peek", dim()));
             }
+            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
+            return;
+        }
+
+        if let Some(first) = loops.first() {
+            let countdown = chicken_core::loops::format_countdown(first.secs_until_next());
+            let label = if loops.len() == 1 {
+                format!(
+                    "every {} · next in {countdown}",
+                    chicken_core::loops::format_interval(first.interval_secs)
+                )
+            } else {
+                format!("{} loops · next in {countdown}", loops.len())
+            };
+            let spans = vec![
+                Span::styled("↻ ", accent()),
+                Span::styled(label, muted()),
+                Span::styled(" · /loop stop", dim()),
+            ];
             Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
             return;
         }

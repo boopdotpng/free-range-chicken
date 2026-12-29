@@ -256,16 +256,17 @@ impl App {
         self.dirty = true;
     }
 
-    /// Count of active background tasks (running background commands + running chicks).
+    /// Count of active background tasks (running background commands, running chicks, and active loops).
     fn background_task_count(&self) -> usize {
         let jobs = self.stack[0].session.jobs.len();
+        let loops = self.stack[0].session.loops.len();
         let chicks = self.stack[0]
             .session
             .all_agents()
             .iter()
             .filter(|(_, a)| a.status() == chicken_view::AgentStatus::Running)
             .count();
-        jobs + chicks
+        jobs + loops + chicks
     }
 
     /// Ask to exit: immediate when no background tasks are running, else confirm y/n first.
@@ -280,8 +281,9 @@ impl App {
         }
     }
 
-    /// Cleanly terminate running background commands and chicks when the user confirms exit.
+    /// Cleanly terminate running background commands, chicks, and loops when the user confirms exit.
     async fn shutdown_background(&self) {
+        self.handle.cancel_loop(None);
         self.handle.kill_background_jobs().await;
         for id in self.handle.agents() {
             if self.handle.agent_running(&id) {
@@ -512,7 +514,8 @@ impl App {
             self.quit_until,
             self.toast.as_ref().map(|(_, until)| *until),
             mascot::CUES.get(root.transcript.pose).map(|c| self.intro + *c),
-            (!pane.session.jobs.is_empty()).then(|| now + Duration::from_secs(1)),
+            (!pane.session.jobs.is_empty() || !root.session.loops.is_empty())
+                .then(|| now + Duration::from_secs(1)),
             self.voice.deadline(now),
         ]
         .into_iter()
@@ -708,6 +711,80 @@ impl App {
         }
     }
 
+    /// `/loop [stop|cancel [id] | <interval> <prompt>]`: manage recurring wakeup loops.
+    fn loop_command(&mut self, args: &str, running: bool) -> Next {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            let loops = self.handle.list_loops();
+            if loops.is_empty() {
+                self.note(
+                    "No active loops · /loop 5m check training run · /loop 1h20m check eval",
+                    Tone::Muted,
+                );
+            } else {
+                let mut lines = Vec::new();
+                for l in loops {
+                    let every = chicken_core::loops::format_interval(l.interval_secs);
+                    let next = chicken_core::loops::format_countdown(l.secs_until_next());
+                    lines.push(format!(
+                        "↻ {} · every {every} (next in {next}) · {}",
+                        l.id,
+                        chicken_view::format::one_line(&l.prompt, 72)
+                    ));
+                }
+                self.note(lines.join("\n"), Tone::Muted);
+            }
+            return Next::Stay;
+        }
+
+        let (first, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .map(|(a, b)| (a, b.trim()))
+            .unwrap_or((trimmed, ""));
+        match first.to_ascii_lowercase().as_str() {
+            "stop" | "off" | "cancel" | "clear" => {
+                let id = (!rest.is_empty()).then_some(rest);
+                let removed = self.handle.cancel_loop(id);
+                if removed.is_empty() {
+                    self.show_toast("No matching loops");
+                } else {
+                    let n = removed.len();
+                    self.show_toast(format!(
+                        "Stopped {n} loop{}",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                return Next::Stay;
+            }
+            "list" => return self.loop_command("", running),
+            _ => {}
+        }
+
+        let interval = match chicken_core::loops::parse_interval(first) {
+            Ok(d) => d,
+            Err(e) => {
+                self.note(
+                    format!("! {e} · try /loop 5m check training run or /loop stop"),
+                    Tone::Error,
+                );
+                return Next::Stay;
+            }
+        };
+        let prompt = if rest.is_empty() {
+            "Check on progress and report any updates.".to_owned()
+        } else {
+            rest.to_owned()
+        };
+        let snap = self.handle.add_loop(interval, prompt.clone(), None);
+        let every = chicken_core::loops::format_interval(snap.interval_secs);
+        self.show_toast(format!("↻ Loop {} armed · every {every}", snap.id));
+        // If the user gave a prompt and the thread is idle, run the first check right away too.
+        if !rest.is_empty() && !running {
+            return Next::Send(prompt);
+        }
+        Next::Stay
+    }
+
     /// `/resume` opens a bottom-anchored thread picker for this directory.
     fn resume_command(&mut self) {
         if self.root().is_running() {
@@ -779,6 +856,7 @@ impl App {
                 }
             }
             "/resume" => self.resume_command(),
+            "/loop" => return self.loop_command(args, running),
             "/stats" => self.overlay = Some(Box::new(StatsPanel)),
             "/usage" => self.usage_command(),
             "/theme" => self.theme_command(args),
