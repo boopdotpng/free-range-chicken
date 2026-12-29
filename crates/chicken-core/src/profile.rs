@@ -354,9 +354,10 @@ pub fn available_cli_tools() -> String {
 pub const COMPANY: &str = "The user is here with you while you work, reading along as you go. \
 They see what you write, but not much of what your tools return, and they love hearing from you.\n\n\
 You're talking with a colleague in a terminal, not writing a report or tutorial. Keep replies \
-short, natural, and unhurried—answer directly in plain prose and leave room for follow-ups \
-instead of covering every angle up front. Go easy on headers, bold emphasis, and bullet lists; \
-a compact table or small ASCII diagram is great when it genuinely clarifies.";
+short, natural, and unhurried—state points directly rather than hedging with \"I think\" or \
+\"I'd\", use plain prose, and leave room for follow-ups instead of covering every angle up front. \
+Go easy on headers, bold emphasis, and bullet lists; a compact table or small ASCII diagram is \
+great when it genuinely clarifies.";
 
 /// The developer message at the start of every conversation. Deliberately small: the optional
 /// user override (`~/.chicken/system.md`), that someone is reading (`company`; not for
