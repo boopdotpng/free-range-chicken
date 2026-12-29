@@ -2003,11 +2003,16 @@ pub async fn chat(
         let follow = follow_os_theme.clone();
         tokio::spawn(async move {
             let mut last = initial_light;
+            let poll = if cfg!(target_os = "macos") {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
             // Startup already checked the OS; don't poll again until the first delay.
             loop {
                 tokio::select! {
                     _ = tx.closed() => break, // also stop polling on /new or /resume
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(poll) => {}
                 }
                 if !follow.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;

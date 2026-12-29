@@ -25,6 +25,7 @@ use std::time::Duration;
 pub const OP_MIC: &[u8; 4] = b"MIC\0";
 pub const OP_MIC_LEGACY: &[u8; 4] = b"CHKN";
 pub const OP_CLIP: &[u8; 4] = b"CLIP";
+pub const OP_THEME: &[u8; 4] = b"THME";
 
 /// Cap clipboard image transfers at 32 MiB.
 const MAX_CLIP_BYTES: usize = 32 * 1024 * 1024;
@@ -221,7 +222,27 @@ pub fn fetch_clipboard_image_from(endpoint: &str, dest: &Path) -> Result<PathBuf
     Ok(out_path)
 }
 
-/// Handle one incoming bridge connection (mic streaming or clipboard image transfer).
+/// Ask the local Mac over the active SSH bridge whether macOS is currently in light mode.
+pub fn query_remote_light_mode() -> Option<bool> {
+    let endpoint = discover_endpoint()?;
+    query_remote_light_mode_from(&endpoint)
+}
+
+pub fn query_remote_light_mode_from(endpoint: &str) -> Option<bool> {
+    let mut stream = BridgeStream::connect(endpoint).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    stream.write_all(OP_THEME).ok()?;
+    stream.flush().ok()?;
+    let mut reply = [2u8; 1];
+    stream.read_exact(&mut reply).ok()?;
+    match reply[0] {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Handle one incoming bridge connection (mic streaming, clipboard image, or theme query).
 pub fn handle_connection(mut stream: BridgeStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut op = [0u8; 4];
@@ -231,8 +252,19 @@ pub fn handle_connection(mut stream: BridgeStream) {
     match &op {
         OP_MIC | OP_MIC_LEGACY => audio::serve_mic_stream(stream),
         OP_CLIP => serve_clipboard_stream(stream),
+        OP_THEME => serve_theme_stream(stream),
         _ => {}
     }
+}
+
+fn serve_theme_stream(mut stream: BridgeStream) {
+    let byte = match crate::term::os_light_mode() {
+        Some(true) => 1u8,
+        Some(false) => 0u8,
+        None => 2u8,
+    };
+    let _ = stream.write_all(&[byte]);
+    let _ = stream.flush();
 }
 
 fn serve_clipboard_stream(mut stream: BridgeStream) {
@@ -487,5 +519,22 @@ mod tests {
         server.join().unwrap();
         assert_eq!(saved, dest);
         assert_eq!(std::fs::read(&saved).unwrap(), fake_png);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_query_roundtrips_over_unix_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("theme.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut op = [0u8; 4];
+            s.read_exact(&mut op).unwrap();
+            assert_eq!(&op, OP_THEME);
+            s.write_all(&[1u8]).unwrap();
+        });
+        assert_eq!(query_remote_light_mode_from(sock.to_str().unwrap()), Some(true));
+        server.join().unwrap();
     }
 }

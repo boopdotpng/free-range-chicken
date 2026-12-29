@@ -339,7 +339,11 @@ fn query_terminal_light_mode() -> Option<bool> {
     if out.write_all(b"\x1b[?996n\x1b]11;?\x07").is_err() || out.flush().is_err() {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_millis(80);
+    let is_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some();
+    let timeout_ms: u64 = if is_ssh { 350 } else { 80 };
+    let drain_ms: u64 = if is_ssh { 40 } else { 12 };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = Vec::with_capacity(128);
     let mut stdin = io::stdin();
     let mut tmp = [0u8; 64];
@@ -354,7 +358,9 @@ fn query_terminal_light_mode() -> Option<bool> {
             revents: 0,
         };
         // SAFETY: valid pollfd pointing to stdin fd 0.
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(80) as libc::c_int) };
+        let rc = unsafe {
+            libc::poll(&mut pfd, 1, rem.as_millis().min(timeout_ms as u128) as libc::c_int)
+        };
         if rc <= 0 {
             break;
         }
@@ -366,7 +372,7 @@ fn query_terminal_light_mode() -> Option<bool> {
         if let Some(light) = parse_terminal_theme_reply(&buf) {
             // If the terminal answered both probes already, don't wait for a third.
             // Otherwise drain the other reply so it doesn't leak into `EventStream`.
-            let drain_until = Instant::now() + Duration::from_millis(12);
+            let drain_until = Instant::now() + Duration::from_millis(drain_ms);
             while !both_theme_replies(&buf) && Instant::now() < drain_until {
                 let mut pfd = libc::pollfd {
                     fd: 0,
@@ -443,8 +449,8 @@ fn colorfgbg_is_light() -> Option<bool> {
     Some(bg == 7 || bg >= 10)
 }
 
-/// Check macOS system appearance without forking `defaults` at startup and every 2s.
-/// Returns `Some(false)` in Dark mode, `Some(true)` in Light mode, `None` on non-macOS.
+/// Check macOS system appearance (locally via `NSUserDefaults`, or over `chicken ssh` via the
+/// bridge when running on a remote Linux host).
 pub fn os_light_mode() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
@@ -458,7 +464,11 @@ pub fn os_light_mode() -> Option<bool> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        None
+        if crate::bridge::has_bridge() {
+            crate::bridge::query_remote_light_mode()
+        } else {
+            None
+        }
     }
 }
 
