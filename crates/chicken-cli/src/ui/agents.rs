@@ -72,8 +72,8 @@ pub struct AgentDock {
 }
 
 impl AgentDock {
-    /// Focus the dock, highlighting the first chick when currently on `main`, or the current
-    /// chick when already inside one.
+    /// Focus the dock: from a subagent view, land on `main` (row 0, the first box directly
+    /// below the composer); from `main`, land on the first chick.
     pub fn focus(&mut self, cx: &Cx) {
         let all = cx.root.all_agents();
         if all.is_empty() {
@@ -82,13 +82,7 @@ impl AgentDock {
         }
         self.focused = true;
         self.confirm = None;
-        self.selected = match cx.agent {
-            Some(cur) => all
-                .iter()
-                .position(|(_, a)| a.activity_id == cur.activity_id)
-                .map_or(0, |i| i + 1),
-            None => 1,
-        };
+        self.selected = if cx.agent.is_some() { 0 } else { 1 };
     }
 
     pub fn unfocus(&mut self) {
@@ -198,16 +192,7 @@ impl Component for AgentDock {
                     Span::styled(dot, dot_color),
                     Span::styled("main", name_style),
                 ];
-                let right = if let Some(turn) = &cx.root.turn {
-                    let ms = cx.now.saturating_duration_since(turn.started).as_millis() as u64;
-                    vec![
-                        Span::styled("working", accent()),
-                        Span::styled(took_suffix(ms), dim()),
-                    ]
-                } else {
-                    Vec::new()
-                };
-                (None, left, right)
+                (None, left, Vec::new())
             } else {
                 let (depth, agent) = all[idx - 1];
                 let status = agent.status();
@@ -347,9 +332,10 @@ impl Component for AgentDock {
                 _ => {}
             },
             KeyCode::Char('x') => {
-                if let Some(a) = selected_agent
-                    && a.status() != AgentStatus::Closed
-                {
+                if let Some(a) = selected_agent {
+                    if a.status() == AgentStatus::Closed {
+                        return Outcome::Act(Action::CloseAgent(a.activity_id.clone()));
+                    }
                     self.confirm = Some(a.activity_id.clone());
                 }
             }

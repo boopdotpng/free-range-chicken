@@ -10,5 +10,6 @@ pub mod security;
 pub mod session;
 pub mod testing;
 pub mod types;
+pub mod usage;
 pub mod wire;
 pub mod workspace;

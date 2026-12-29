@@ -14,15 +14,15 @@
 //!   while keeping JS state and background jobs alive.
 
 use crate::broker::{
-    EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker, WaitRequest,
-    clip_shell_output, head_tail_clip, truncate_one_line,
+    AskRequest, EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker,
+    WaitRequest, clip_shell_output, head_tail_clip, truncate_one_line,
 };
 use crate::profile::{self, ToolMode};
 use crate::repl::CodeRepl;
 use crate::session::{ParentLink, SessionStore};
 use crate::types::{
-    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, ReasoningEffort, ReasoningSummaryMode,
-    TokenUsage, UserSource, WireToolCall,
+    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionResponse, ReasoningEffort,
+    ReasoningSummaryMode, TokenUsage, UserSource, WireToolCall, parse_questions_value,
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
 use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER};
@@ -269,6 +269,9 @@ struct Shared {
     inbox_seq: Arc<AtomicU64>,
     wake_notify: Arc<Notify>,
     fence: Arc<std::sync::Mutex<FenceMode>>,
+    /// True once an interactive frontend is attached and able to answer `ask` prompts.
+    has_question_ui: AtomicBool,
+    pending_questions: std::sync::Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>,
 }
 
 struct AgentEntry {
@@ -475,6 +478,20 @@ impl EngineHandle {
             FenceMode::Standard
         };
     }
+
+    /// Tell the engine an interactive UI is listening for `AgentEvent::QuestionRequested`.
+    pub fn enable_question_ui(&self) {
+        self.shared.has_question_ui.store(true, Ordering::SeqCst);
+    }
+
+    /// Deliver the user's answer (or dismissal) to a pending `ask` tool call.
+    pub fn answer_question(&self, id: &str, response: QuestionResponse) -> bool {
+        if let Some(tx) = self.shared.pending_questions.lock().unwrap().remove(id) {
+            tx.send(response).is_ok()
+        } else {
+            false
+        }
+    }
 }
 
 pub struct Engine {
@@ -566,6 +583,7 @@ impl Engine {
                 &mcp,
                 opts.depth == 0,
                 opts.trust_workspace,
+                opts.fence,
             )
             .await
         };
@@ -626,6 +644,8 @@ impl Engine {
             inbox_seq: Arc::new(AtomicU64::new(0)),
             wake_notify: Arc::new(Notify::new()),
             fence: fence_cell.clone(),
+            has_question_ui: AtomicBool::new(false),
+            pending_questions: std::sync::Mutex::default(),
         });
 
         let self_name = opts
@@ -1564,6 +1584,7 @@ impl Engine {
             &self.mcp,
             self.depth == 0,
             self.trust_workspace,
+            self.broker.fence_mode(),
         )
         .await
         {
@@ -1591,12 +1612,19 @@ async fn base_history(
     mcp: &McpManager,
     company: bool,
     trust_workspace: bool,
+    fence: crate::security::FenceMode,
 ) -> Vec<HistoryItem> {
     let workspace = discover_workspace_filtered(cwd, trust_workspace);
     let manifest = mcp.compact_manifest().await;
     let system_override = std::fs::read_to_string(home.join("system.md")).ok();
-    let prompt =
-        profile::developer_prompt(cwd, &workspace, &manifest, system_override.as_deref(), company);
+    let prompt = profile::developer_prompt(
+        cwd,
+        &workspace,
+        &manifest,
+        system_override.as_deref(),
+        company,
+        fence,
+    );
     vec![HistoryItem::Developer { text: prompt }]
 }
 
@@ -1757,9 +1785,10 @@ impl ToolExec {
             "agent" => self.agent(&tc).await,
             "mcp" => self.mcp(&tc).await,
             "message" => self.message(&tc).await,
+            "ask" => self.ask(&tc).await,
             "code" => self.code(&tc).await,
             other => ToolResult::error(format!(
-                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, mcp, code."
+                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, mcp, code."
             )),
         };
         if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
@@ -1912,6 +1941,21 @@ impl ToolExec {
         };
         match self.broker.send_message(to, text.to_string(), false).await {
             Ok(note) => ToolResult::ok(note),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn ask(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let questions = match parse_questions_value(&args) {
+            Ok(q) => q,
+            Err(e) => return ToolResult::error(format!("{e:#}")),
+        };
+        match self.broker.ask_user(questions).await {
+            Ok(resp) => ToolResult::ok(resp.format_for_model()),
             Err(e) => ToolResult::error(format!("{e:#}")),
         }
     }
@@ -2298,6 +2342,48 @@ impl EngineHooks for Hooks {
                 } => return Ok(json!({ "event": "timeout" })),
             }
         }
+    }
+
+    async fn ask_user(&self, req: AskRequest<'_>) -> Result<QuestionResponse> {
+        let AskRequest {
+            questions,
+            mut cancelled,
+        } = req;
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| anyhow!("engine is gone"))?;
+        if self.depth > 0 {
+            bail!("subagents cannot ask the user directly; report your question to the parent instead");
+        }
+        if !shared.has_question_ui.load(Ordering::SeqCst) {
+            bail!(
+                "no interactive user is attached to answer questions right now; proceed with your best judgment or ask in your final message"
+            );
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        shared
+            .pending_questions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), tx);
+        let _ = self.events_tx.send(AgentEvent::QuestionRequested {
+            id: id.clone(),
+            questions,
+        });
+        let resp = tokio::select! {
+            res = rx => res.unwrap_or(QuestionResponse { answers: Vec::new(), cancelled: true }),
+            _ = &mut cancelled => {
+                shared.pending_questions.lock().unwrap().remove(&id);
+                QuestionResponse { answers: Vec::new(), cancelled: true }
+            }
+        };
+        let _ = self.events_tx.send(AgentEvent::QuestionAnswered {
+            id,
+            response: resp.clone(),
+        });
+        Ok(resp)
     }
 }
 

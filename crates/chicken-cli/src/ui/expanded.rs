@@ -1,6 +1,7 @@
-//! Fullscreen image lightbox: opened by clicking any image in the transcript, `/image N`, or
-//! Ctrl+O on an image chip. Click anywhere or press any key to close.
-use super::theme::{dim, ink, muted};
+//! Compact inline-style image viewer: opened by Ctrl+O on an image chip or clicking a
+//! `read image.png view` step. Anchored cleanly inside the transcript area (never hijacks the
+//! whole terminal or hides the composer). Click anywhere or press any key to close.
+use super::theme::{dim, ink, muted, rule};
 use super::wrap;
 use super::{Action, Canvas, Component, Cx, Link, Outcome, Overlay, Placement};
 use crate::images::{self, Graphics, Slot};
@@ -20,26 +21,9 @@ pub struct ExpandedImage {
 
 impl Component for ExpandedImage {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if area.width < 8 || area.height < 6 {
+        if area.width < 10 || area.height < 6 {
             return;
         }
-        Clear.render(area, canvas.buf);
-        let header_w = area.width.saturating_sub(2) as usize;
-        let title = Line::from(wrap::truncate(
-            vec![
-                Span::styled(self.label.clone(), ink()),
-                Span::styled(format!("  {}", self.path.display()), muted()),
-                Span::styled(" · click or press any key to close", dim()),
-            ],
-            header_w,
-        ));
-        title.render(Rect::new(area.x + 1, area.y, area.width - 2, 1), canvas.buf);
-        canvas.links.push(Link {
-            x: area.x + 1,
-            y: area.y,
-            text: self.label.clone(),
-            url: format!("file://{}", self.path.display()),
-        });
         cx.gallery.request(&self.path, None);
         let thumb = cx.gallery.thumb(&self.path);
         let note = match cx.gallery.get(&self.path) {
@@ -47,8 +31,13 @@ impl Component for ExpandedImage {
             _ => "loading…".into(),
         };
         let blank_interior = thumb.is_some() && cx.graphics != Graphics::Halfblocks;
-        let max_cols = area.width.saturating_sub(4);
-        let max_rows = area.height.saturating_sub(3);
+        // Keep the preview comfortably smaller than the terminal so surrounding chat stays visible.
+        let max_cols = ((area.width as usize * 75) / 100)
+            .clamp(24, 104)
+            .min(area.width.saturating_sub(6) as usize) as u16;
+        let max_rows = ((area.height as usize * 70) / 100)
+            .clamp(10, 24)
+            .min(area.height.saturating_sub(4) as usize) as u16;
         let lines = images::framed_with(
             thumb.as_deref(),
             &note,
@@ -57,18 +46,55 @@ impl Component for ExpandedImage {
             0,
             blank_interior,
         );
-        let h = lines.len() as u16;
-        let w = lines.first().map_or(0, |l| l.width()) as u16;
-        let top = area.y + 1 + area.height.saturating_sub(1).saturating_sub(h) / 2;
-        let rect = Rect::new(area.x + area.width.saturating_sub(w) / 2, top, w, h);
-        for (i, line) in lines.into_iter().enumerate() {
-            line.render(Rect::new(rect.x, rect.y + i as u16, w, 1), canvas.buf);
+        let img_h = lines.len() as u16;
+        let img_w = lines.first().map_or(0, |l| l.width()) as u16;
+        let panel_h = (img_h + 3).min(area.height);
+        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+        canvas.overlay_rect = Some(panel);
+        Clear.render(panel, canvas.buf);
+
+        Span::styled("─".repeat(panel.width as usize), rule())
+            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
+
+        let header_w = panel.width.saturating_sub(4) as usize;
+        let title = Line::from(wrap::truncate(
+            vec![
+                Span::styled(self.label.clone(), ink()),
+                Span::styled(format!("  {}", self.path.display()), muted()),
+                Span::styled(" · click or esc to close", dim()),
+            ],
+            header_w,
+        ));
+        title.render(
+            Rect::new(panel.x + 2, panel.y + 1, panel.width.saturating_sub(4), 1),
+            canvas.buf,
+        );
+        canvas.links.push(Link {
+            x: panel.x + 2,
+            y: panel.y + 1,
+            text: self.label.clone(),
+            url: format!("file://{}", self.path.display()),
+        });
+
+        let img_x = panel.x + 2;
+        let img_y = panel.y + 2;
+        let avail_img_h = panel.bottom().saturating_sub(img_y);
+        for (i, line) in lines.into_iter().take(avail_img_h as usize).enumerate() {
+            line.render(
+                Rect::new(img_x, img_y + i as u16, img_w.min(panel.width.saturating_sub(4)), 1),
+                canvas.buf,
+            );
         }
-        if thumb.is_some() && cx.graphics != Graphics::Halfblocks && w > 2 && h > 2 {
+        if thumb.is_some()
+            && cx.graphics != Graphics::Halfblocks
+            && img_w > 2
+            && img_h > 2
+            && img_y + img_h <= panel.bottom()
+        {
             canvas.placements.push(Placement {
                 id: EXPANDED_ID,
                 path: self.path.clone(),
-                rect: Rect::new(rect.x + 1, rect.y + 1, w - 2, h - 2),
+                rect: Rect::new(img_x + 1, img_y + 1, img_w - 2, img_h - 2),
             });
         }
     }
@@ -80,7 +106,7 @@ impl Component for ExpandedImage {
 
 impl Overlay for ExpandedImage {
     fn fullscreen(&self) -> bool {
-        true
+        false
     }
 
     fn click(&mut self, _col: u16, _row: u16) -> Outcome {

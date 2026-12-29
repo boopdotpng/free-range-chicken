@@ -27,30 +27,36 @@ pub struct InlineImage {
     pub ready: bool,
 }
 
-const MD_THUMB_COLS: u16 = 44;
-const MD_THUMB_ROWS: u16 = 10;
+const MD_THUMB_COLS: u16 = 40;
+const MD_THUMB_ROWS: u16 = 9;
 
 #[cfg(test)]
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    render_inner(text, width, None).0
+    render_inner(text, width, None, None, 24).0
 }
 
 pub fn render_with_images(
     text: &str,
     width: usize,
     gallery: &Gallery,
+    expanded_images: &std::collections::HashSet<PathBuf>,
+    screen_height: u16,
 ) -> (Vec<Line<'static>>, Vec<InlineImage>) {
-    render_inner(text, width, Some(gallery))
+    render_inner(text, width, Some(gallery), Some(expanded_images), screen_height)
 }
 
 fn render_inner(
     text: &str,
     width: usize,
     gallery: Option<&Gallery>,
+    expanded_images: Option<&std::collections::HashSet<PathBuf>>,
+    screen_height: u16,
 ) -> (Vec<Line<'static>>, Vec<InlineImage>) {
     let mut md = Md {
         width: width.max(8),
         gallery,
+        expanded_images,
+        screen_height,
         ..Md::default()
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -65,6 +71,8 @@ fn render_inner(
 struct Md<'a> {
     width: usize,
     gallery: Option<&'a Gallery>,
+    expanded_images: Option<&'a std::collections::HashSet<PathBuf>>,
+    screen_height: u16,
     out: Vec<Line<'static>>,
     images: Vec<InlineImage>,
     spans: Vec<Span<'static>>,
@@ -338,27 +346,44 @@ impl<'a> Md<'a> {
                 Some(Slot::Failed(e)) => (None, format!("can't show image: {e}")),
                 _ => (None, "loading…".into()),
             };
+            let is_expanded = self
+                .expanded_images
+                .is_some_and(|set| set.contains(path));
             let block_start = self.out.len();
             let caption = Line::from(wrap::truncate(
                 vec![
                     Span::styled(label.clone(), Style::new().fg(muted())),
-                    Span::styled(" · click to expand", Style::new().fg(dim())),
+                    Span::styled(
+                        if is_expanded {
+                            " · click to shrink"
+                        } else {
+                            " · click to expand"
+                        },
+                        Style::new().fg(dim()),
+                    ),
                 ],
                 self.width,
             ));
             self.out.push(caption);
-            let cols = MD_THUMB_COLS.min(self.width.saturating_sub(4) as u16);
+            let avail_cols = self.width.saturating_sub(4) as u16;
+            let (cols, rows) = if is_expanded {
+                let c = avail_cols.min(110);
+                let r = ((self.screen_height as usize * 60) / 100).clamp(14, 28) as u16;
+                (c, r)
+            } else {
+                (MD_THUMB_COLS.min(avail_cols), MD_THUMB_ROWS)
+            };
             if cols >= 4 {
                 let row_start = self.out.len() + 1; // +1 for top border `╭──╮`
                 let (fit_cols, fit_rows, ready) = match &thumb {
                     Some(t) => {
-                        let (c, r) = images::fit(t.width, t.height, cols, MD_THUMB_ROWS);
+                        let (c, r) = images::fit(t.width, t.height, cols, rows);
                         (c, r, true)
                     }
                     None => (cols, 1, false),
                 };
                 self.out
-                    .extend(images::framed(thumb.as_deref(), &note, cols, MD_THUMB_ROWS, 0));
+                    .extend(images::framed(thumb.as_deref(), &note, cols, rows, 0));
                 let block_rows = self.out.len().saturating_sub(block_start);
                 self.images.push(InlineImage {
                     label,

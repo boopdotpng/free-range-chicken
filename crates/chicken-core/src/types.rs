@@ -608,6 +608,16 @@ pub enum AgentEvent {
         new_session_id: String,
         prev_transcript_path: String,
     },
+    /// The model asked the user one or more structured multiple-choice questions.
+    QuestionRequested {
+        id: String,
+        questions: Vec<QuestionSpec>,
+    },
+    /// The user answered (or skipped) a pending question.
+    QuestionAnswered {
+        id: String,
+        response: QuestionResponse,
+    },
     TurnFinished {
         elapsed_ms: u64,
         summary: String,
@@ -616,6 +626,150 @@ pub enum AgentEvent {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionResponse {
+    pub answers: Vec<QuestionAnswer>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+impl QuestionResponse {
+    /// Compact plain-text summary returned by the direct `ask` tool.
+    pub fn format_for_model(&self) -> String {
+        if self.cancelled {
+            return "The user dismissed the question without answering.".into();
+        }
+        let mut lines = Vec::with_capacity(self.answers.len());
+        for a in &self.answers {
+            let key = a.header.as_deref().unwrap_or(&a.question);
+            let mut vals = a.selected.clone();
+            if let Some(other) = &a.other
+                && !other.trim().is_empty()
+            {
+                vals.push(other.trim().to_owned());
+            }
+            let val = if vals.is_empty() {
+                "(no selection)".to_owned()
+            } else {
+                vals.join(", ")
+            };
+            lines.push(format!("{key}: {val}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Parse flexible JSON (`[{question, header?, multi_select?, options: [string | {label, description?}]}]`)
+/// into validated `QuestionSpec`s.
+pub fn parse_questions_value(val: &serde_json::Value) -> anyhow::Result<Vec<QuestionSpec>> {
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(a) = val.get("questions").and_then(|v| v.as_array()) {
+        a
+    } else if val.is_object() && val.get("question").is_some() {
+        return parse_questions_value(&serde_json::Value::Array(vec![val.clone()]));
+    } else {
+        anyhow::bail!("ask needs a non-empty `questions` array");
+    };
+    if arr.is_empty() {
+        anyhow::bail!("ask needs at least one question");
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let question = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("question #{} is missing a `question` string", idx + 1))?
+            .to_owned();
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let multi_select = item
+            .get("multi_select")
+            .or_else(|| item.get("is_multi_select"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let raw_opts = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("question #{} is missing an `options` array", idx + 1))?;
+        let mut options = Vec::with_capacity(raw_opts.len());
+        for opt in raw_opts {
+            if let Some(s) = opt.as_str() {
+                let label = s.trim();
+                if !label.is_empty() {
+                    options.push(QuestionOption {
+                        label: label.to_owned(),
+                        description: None,
+                    });
+                }
+            } else if let Some(obj) = opt.as_object() {
+                let Some(label) = obj
+                    .get("label")
+                    .or_else(|| obj.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let description = obj
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                options.push(QuestionOption {
+                    label: label.to_owned(),
+                    description,
+                });
+            }
+        }
+        if options.is_empty() {
+            anyhow::bail!("question #{} needs at least one option", idx + 1);
+        }
+        out.push(QuestionSpec {
+            question,
+            header,
+            multi_select,
+            options,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

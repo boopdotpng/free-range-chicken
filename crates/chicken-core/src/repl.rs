@@ -427,6 +427,33 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             )?;
             globals.set("__chicken_wait", wait_fn)?;
 
+            // __ask(questionsJson) -> json
+            let b = broker.clone();
+            let eg = eg_c.clone();
+            let ask_fn = Function::new(
+                ctx.clone(),
+                Async(move |questions_json: String| {
+                    let b = b.clone();
+                    let eg = eg.clone();
+                    async move {
+                        guard!(b, eg);
+                        let val: JsonValue =
+                            serde_json::from_str(&questions_json).unwrap_or(JsonValue::Null);
+                        let qs = match crate::types::parse_questions_value(&val) {
+                            Ok(q) => q,
+                            Err(e) => return Ok(format!("__CHICKEN_ERR__:{e}")),
+                        };
+                        match b.ask_user(qs).await {
+                            Ok(resp) => Ok::<String, rquickjs::Error>(
+                                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+                            ),
+                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+                        }
+                    }
+                }),
+            )?;
+            globals.set("__chicken_ask", ask_fn)?;
+
             // __show(path) -> string
             let b = broker.clone();
             let eg = eg_c.clone();
@@ -671,12 +698,24 @@ globalThis.read = async (path, opts) => __unwrap(await __chicken_read(String(pat
 globalThis.write = async (path, content) => JSON.parse(__unwrap(await __chicken_write(String(path), String(content))));
 globalThis.edit = async (patch) => JSON.parse(__unwrap(await __chicken_edit(String(patch))));
 globalThis.glob = async (pattern, root) => JSON.parse(__unwrap(await __chicken_glob(String(pattern), root ? String(root) : "")));
-globalThis.grep = async (pattern, opts) => JSON.parse(__unwrap(await __chicken_grep(String(pattern), JSON.stringify(opts || {}))));
+globalThis.grep = async (pattern, opts) => {
+  let pat;
+  if (pattern instanceof RegExp) {
+    pat = pattern.ignoreCase ? `(?i)${pattern.source}` : pattern.source;
+  } else {
+    pat = String(pattern);
+  }
+  return JSON.parse(__unwrap(await __chicken_grep(pat, JSON.stringify(opts || {}))));
+};
 globalThis.bash = async (cmd, opts) => {
   const o = opts || {};
   const res = JSON.parse(__unwrap(await __chicken_bash(String(cmd), JSON.stringify(o))));
-  if (!o.nothrow && res.exit !== null && res.exit !== 0) {
-    const err = new Error(`bash exited ${res.exit}: ${(res.stderr || res.stdout || "").slice(0, 600)}`);
+  const failed = !res.job_id && res.exit !== 0;
+  if (!o.nothrow && failed) {
+    const why = res.exit !== null
+      ? `bash exited ${res.exit}`
+      : (res.signal ? `bash killed by signal ${res.signal}` : `bash killed by a signal`);
+    const err = new Error(`${why}: ${(res.stderr || res.stdout || "").slice(0, 600)}`);
     err.result = res;
     throw err;
   }
@@ -685,6 +724,7 @@ globalThis.bash = async (cmd, opts) => {
 globalThis.jobs = async (action, jobId, input) => JSON.parse(__unwrap(await __chicken_jobs(String(action), jobId ? String(jobId) : "", input ? String(input) : "")));
 globalThis.agent = async (prompt, opts) => __unwrap(await __chicken_agent(String(prompt), JSON.stringify(opts || {})));
 globalThis.message = async (to, text) => __unwrap(await __chicken_message(String(to), String(text)));
+globalThis.ask = async (questions) => JSON.parse(__unwrap(await __chicken_ask(JSON.stringify(questions))));
 globalThis.wait = async (opts) => JSON.parse(__unwrap(await __chicken_wait(JSON.stringify(opts || {}))));
 globalThis.sleep = (ms) => __chicken_sleep(Number(ms) || 0);
 {

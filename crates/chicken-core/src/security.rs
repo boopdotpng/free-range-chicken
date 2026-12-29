@@ -134,6 +134,72 @@ pub fn resolve_canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// Precomputed protected-path matcher for fast directory walks (`glob`/`grep`).
+/// Avoids reconstructing and canonicalizing the ~25 protected paths on every file.
+#[derive(Debug, Clone)]
+pub struct ProtectedMatcher {
+    /// Raw and canonical protected roots, computed once per walk.
+    protected: Vec<PathBuf>,
+    /// True when the search root cannot possibly contain any protected path without symlinks.
+    root_disjoint: bool,
+}
+
+impl ProtectedMatcher {
+    pub fn for_root(root: &Path, chicken_home: &Path, mode: FenceMode) -> Self {
+        if mode == FenceMode::Yolo {
+            return Self {
+                protected: Vec::new(),
+                root_disjoint: true,
+            };
+        }
+        let Some(home) = dirs::home_dir() else {
+            return Self {
+                protected: Vec::new(),
+                root_disjoint: true,
+            };
+        };
+        let mut protected = Vec::new();
+        for entry in protected_entries(&home, chicken_home) {
+            let canon = resolve_canonical(&entry.path);
+            protected.push(entry.path);
+            if !protected.contains(&canon) {
+                protected.push(canon);
+            }
+        }
+        let root_canon = resolve_canonical(root);
+        // If no protected path lives inside `root` (and `root` isn't inside any protected path),
+        // non-symlink entries under `root` cannot match any protected path.
+        let overlaps = protected.iter().any(|p| {
+            p.starts_with(root)
+                || p.starts_with(&root_canon)
+                || root.starts_with(p)
+                || root_canon.starts_with(p)
+        });
+        Self {
+            protected,
+            root_disjoint: !overlaps,
+        }
+    }
+
+    /// Fast check for a visited entry during a non-symlink-following walk.
+    pub fn is_protected(&self, path: &Path, is_symlink: bool) -> bool {
+        if self.protected.is_empty() {
+            return false;
+        }
+        if self.root_disjoint && !is_symlink {
+            return false;
+        }
+        if self.protected.iter().any(|p| path == p || path.starts_with(p)) {
+            return true;
+        }
+        if is_symlink {
+            let target = resolve_canonical(path);
+            return self.protected.iter().any(|p| target == *p || target.starts_with(p));
+        }
+        false
+    }
+}
+
 /// True if `path` (after resolving symlinks) lies on or inside any protected credential entry.
 pub fn is_protected_path(path: &Path, chicken_home: &Path, mode: FenceMode) -> bool {
     if mode == FenceMode::Yolo {

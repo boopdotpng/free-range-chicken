@@ -559,6 +559,55 @@ pub fn load_thread_title(home: &Path, session_id: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Cumulative token usage and call count recorded in `telemetry.sqlite` for `session_id`
+/// (including any child subagent sessions). Used to seed `/usage` on `/resume`.
+pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
+    let db = home.join("telemetry.sqlite");
+    if !db.is_file() {
+        return (TokenUsage::default(), 0);
+    }
+    let Ok(conn) = Connection::open(&db) else {
+        return (TokenUsage::default(), 0);
+    };
+    let mut ids = vec![session_id.to_owned()];
+    if let Ok(children) = child_threads(home, session_id) {
+        ids.extend(children.into_iter().map(|c| c.id));
+    }
+    let mut total = TokenUsage::default();
+    let mut calls = 0u64;
+    for id in ids {
+        let Ok((inp, cached, out, reason, n)) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cached_input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(reasoning_tokens), 0),
+                COUNT(*)
+             FROM turn_telemetry
+             WHERE session_id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        ) else {
+            continue;
+        };
+        total.input_tokens = total.input_tokens.saturating_add(inp.max(0) as u64);
+        total.cached_input_tokens = total.cached_input_tokens.saturating_add(cached.max(0) as u64);
+        total.output_tokens = total.output_tokens.saturating_add(out.max(0) as u64);
+        total.reasoning_output_tokens =
+            total.reasoning_output_tokens.saturating_add(reason.max(0) as u64);
+        calls = calls.saturating_add(n.max(0) as u64);
+    }
+    (total, calls)
+}
+
 fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
     let (meta, reader) = read_header(&path.join("events.jsonl"))?;
     if meta.subagent

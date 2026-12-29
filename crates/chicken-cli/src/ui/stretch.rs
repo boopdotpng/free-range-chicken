@@ -99,7 +99,13 @@ pub fn layout(
             if let Some(earlier) = story.earlier {
                 lines.push(earlier_line(&earlier.summary, width));
             }
-            story.beats
+            // Keep the live storyboard focused on actual progress, not transient tool errors
+            // (failed patch hunks, missing-file probes, etc.) that the model recovers from.
+            story
+                .beats
+                .into_iter()
+                .filter(|b| b.ok != Some(false) || b.check)
+                .collect()
         };
         // If the live step will fold into the last completed beat when it finishes (e.g.
         // another read/search during exploration, or another edit), update that beat in place
@@ -357,7 +363,7 @@ fn beat_lines(
     expanded: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let bad = beat.ok == Some(false);
+    let bad = expanded && beat.ok == Some(false);
     let (what, more) = beat_what(beat, session, expanded);
     let color = match beat.kind {
         _ if is_live => ink(),
@@ -384,7 +390,7 @@ fn beat_lines(
         Some(true) if beat.check => {
             end.push(Span::styled("  ✓", green()));
         }
-        Some(false) => {
+        Some(false) if expanded => {
             let reason = beat.reason.as_deref().unwrap_or("failed");
             let times = if beat.failed_count > 1 {
                 format!(" ×{}", beat.failed_count)
@@ -421,7 +427,7 @@ fn beat_lines(
         _ => rows.push(wrap::truncate(end, room)),
     }
     let quiet = Style::new().fg(dim()).add_modifier(Modifier::ITALIC);
-    if let Some(hint) = &beat.error_hint {
+    if expanded && let Some(hint) = &beat.error_hint {
         rows.push(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], room));
     }
     if expanded {

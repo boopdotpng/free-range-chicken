@@ -29,12 +29,14 @@ pub mod markdown;
 pub mod models;
 pub mod picker;
 pub mod preview;
+pub mod question;
 pub mod queue;
 pub mod stats;
 pub mod status;
 pub mod stretch;
 pub mod theme;
 pub mod transcript;
+pub mod usage;
 pub mod wrap;
 
 use crate::images::{Gallery, Graphics};
@@ -166,6 +168,13 @@ pub enum Action {
     CompleteCommand { text: String, run: bool },
     /// The picker chose a model and effort: use both from the next request.
     PickModel(ModelInfo, chicken_core::types::ReasoningEffort),
+    /// The user answered (or skipped) an active `ask` tool question prompt.
+    AnswerQuestion {
+        id: String,
+        response: chicken_core::types::QuestionResponse,
+    },
+    /// Re-fetch Codex subscription usage bars while `/usage` is open.
+    RefreshUsage,
     /// Close the overlay or pop the top pane.
     Back,
 }

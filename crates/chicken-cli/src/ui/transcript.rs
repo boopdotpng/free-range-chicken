@@ -12,7 +12,7 @@ use chicken_view::Block;
 use ratatui::layout::Rect;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Stylize};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,8 @@ struct Cached {
     /// Gallery state for image items, so a finished decode re-lays them out.
     tag: u8,
     expanded: bool,
+    /// Generation of `expanded_images` when this item was laid out.
+    img_gen: u64,
     laid: Laid,
 }
 
@@ -89,10 +91,14 @@ pub struct TranscriptView {
     job_hits: Vec<(u16, String)>,
     /// (screen row, item index) of stretch header rows drawn last frame, for click-to-unfold.
     stretch_hits: Vec<(u16, usize)>,
-    /// (screen rect, label, path) of inline images drawn last frame, for click-to-expand.
-    image_hits: Vec<(Rect, String, PathBuf)>,
+    /// (screen rect, label, path, is_inline_frame) of images drawn last frame.
+    image_hits: Vec<(Rect, String, PathBuf, bool)>,
     /// Stretches toggled open/closed individually (XOR with global `cx.details`).
     toggled: HashSet<usize>,
+    /// Inline transcript images currently expanded in-place (click to toggle, Claude Code style).
+    expanded_images: HashSet<PathBuf>,
+    /// Incremented whenever `expanded_images` changes so image blocks re-layout.
+    img_gen: u64,
 }
 
 impl TranscriptView {
@@ -118,15 +124,40 @@ impl TranscriptView {
             stretch_hits: Vec::new(),
             image_hits: Vec::new(),
             toggled: HashSet::new(),
+            expanded_images: HashSet::new(),
+            img_gen: 0,
         }
     }
 
-    /// The inline image at this screen position, if any (for click-to-expand).
+    /// Toggle an inline transcript image frame expanded/collapsed in place.
+    /// Returns `true` if an inline image frame was hit and toggled.
+    pub fn toggle_image_at(&mut self, col: u16, row: u16) -> bool {
+        let Some(path) = self
+            .image_hits
+            .iter()
+            .find(|(r, _, _, inline)| {
+                *inline && col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+            })
+            .map(|(_, _, path, _)| path.clone())
+        else {
+            return false;
+        };
+        if !self.expanded_images.remove(&path) {
+            self.expanded_images.insert(path);
+        }
+        self.img_gen = self.img_gen.wrapping_add(1);
+        self.folded = true;
+        true
+    }
+
+    /// A non-inline image row (e.g. a `read image.png view` step) at this screen position.
     pub fn image_at(&self, col: u16, row: u16) -> Option<(&str, &Path)> {
         self.image_hits
             .iter()
-            .find(|(r, _, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-            .map(|(_, label, path)| (label.as_str(), path.as_path()))
+            .find(|(r, _, _, inline)| {
+                !*inline && col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+            })
+            .map(|(_, label, path, _)| (label.as_str(), path.as_path()))
     }
 
     /// The subagent whose line is on this screen row, if any.
@@ -207,13 +238,21 @@ impl TranscriptView {
                     || c.tag != tag
                     || c.expanded != expanded
                     || c.laid.volatile
+                    || (!c.laid.images.is_empty() && c.img_gen != self.img_gen)
                     || c.laid
                         .images
                         .iter()
                         .any(|img| cx.gallery.tag(&img.path) != img.tag)
             });
             if stale {
-                let laid = blocks::layout(&item.block, open, self.width, expanded, cx);
+                let laid = blocks::layout(
+                    &item.block,
+                    open,
+                    self.width,
+                    expanded,
+                    &self.expanded_images,
+                    cx,
+                );
                 // The decode may have started (or finished) during layout.
                 let tag = match &item.block {
                     Block::Image(img) => cx.gallery.tag(&img.path),
@@ -223,6 +262,7 @@ impl TranscriptView {
                     rev,
                     tag,
                     expanded,
+                    img_gen: self.img_gen,
                     laid,
                 });
             }
@@ -286,7 +326,11 @@ impl TranscriptView {
             if row > 0 {
                 return;
             }
-            Span::styled("chicken", accent()).bold().render(
+            Line::from(vec![
+                Span::styled("chicken", accent()).bold(),
+                Span::styled(" v0.1", dim()),
+            ])
+            .render(
                 Rect::new(x, y, area.width.saturating_sub(x - area.x), 1),
                 canvas.buf,
             );
@@ -303,12 +347,15 @@ impl TranscriptView {
             return;
         }
         let label = match line {
-            1 => Span::styled("chicken", ink()).bold(),
-            2 => Span::styled(
+            1 => Line::from(vec![
+                Span::styled("chicken", ink()).bold(),
+                Span::styled(" v0.1", dim()),
+            ]),
+            2 => Line::from(Span::styled(
                 format!("{} · {}", cx.model.display_name, cx.settings.effort.as_wire()),
                 muted(),
-            ),
-            3 => Span::styled(cwd.clone(), dim()),
+            )),
+            3 => Line::from(Span::styled(cwd.clone(), dim())),
             _ => return,
         };
         label.render(
@@ -433,6 +480,7 @@ impl Component for TranscriptView {
                         Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                         label.clone(),
                         path.clone(),
+                        false,
                     ));
                 }
                 for (k, img_box) in cached.laid.images.iter().enumerate() {
@@ -498,6 +546,7 @@ impl Component for TranscriptView {
                         Rect::new(x, top_y, w, bot_y - top_y + 1),
                         img_box.label.clone(),
                         img_box.path.clone(),
+                        true,
                     ));
                 }
                 // Place a crisp Retina Kitty/iTerm2 image whenever all interior rows fit on screen.

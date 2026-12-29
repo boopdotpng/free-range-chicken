@@ -59,6 +59,7 @@ pub fn layout(
     open: bool,
     width: usize,
     expanded: bool,
+    expanded_images: &std::collections::HashSet<PathBuf>,
     cx: &Cx,
 ) -> Laid {
     let gallery = cx.gallery;
@@ -67,8 +68,13 @@ pub fn layout(
         Block::User(text) => paper("❯ ", text, width),
         Block::Steer(text) => paper("↳ ", text, width),
         Block::Assistant(text, voice) => {
-            let (md_lines, md_images) =
-                markdown::render_with_images(text, width.saturating_sub(2), gallery);
+            let (md_lines, md_images) = markdown::render_with_images(
+                text,
+                width.saturating_sub(2),
+                gallery,
+                expanded_images,
+                cx.screen_height,
+            );
             laid.images = md_images
                 .into_iter()
                 .map(|img| ImageBox {
@@ -179,6 +185,37 @@ pub fn layout(
             }
             lines
         }
+        Block::Question { pairs, cancelled } => {
+            if *cancelled || pairs.is_empty() {
+                let mut lines = prefixed(
+                    "? ",
+                    "  ",
+                    &[Span::styled("Question skipped", dim())],
+                    width,
+                );
+                if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
+                    first.style = Style::new().fg(dim());
+                }
+                lines
+            } else {
+                let mut out = Vec::new();
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    let marker = if i == 0 { "? " } else { "  " };
+                    let spans = [
+                        Span::styled(format!("{k}: "), muted()),
+                        Span::styled(v.clone(), ink()),
+                    ];
+                    let mut lines = prefixed(marker, "  ", &spans, width);
+                    if i == 0
+                        && let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut())
+                    {
+                        first.style = Style::new().fg(accent());
+                    }
+                    out.extend(lines);
+                }
+                out
+            }
+        }
         Block::Image(img) => {
             laid.link = Some((
                 0,
@@ -186,7 +223,8 @@ pub fn layout(
                 img.label.clone(),
                 format!("file://{}", img.link.display()),
             ));
-            let (lines, img_box) = image(img, width, gallery);
+            let img_expanded = expanded_images.contains(&img.path);
+            let (lines, img_box) = image(img, width, gallery, img_expanded, cx.screen_height);
             if let Some(b) = img_box {
                 laid.images.push(b);
             }
@@ -253,12 +291,26 @@ fn hanging(marker: &str, style: Style, lines: Vec<Line<'static>>) -> Vec<Line<'s
 }
 
 /// `  └ [Image #N]`, then a framed thumbnail indented under it, plus the interior rect for
-/// Retina Kitty/iTerm2 protocol rendering.
-fn image(img: &ImageRef, width: usize, gallery: &Gallery) -> (Vec<Line<'static>>, Option<ImageBox>) {
+/// Retina Kitty/iTerm2 protocol rendering. Clicking toggles inline expansion.
+fn image(
+    img: &ImageRef,
+    width: usize,
+    gallery: &Gallery,
+    expanded: bool,
+    screen_height: u16,
+) -> (Vec<Line<'static>>, Option<ImageBox>) {
     gallery.request(&img.path, img.data_base64.as_deref());
     let mut lines = vec![Line::from(vec![
         Span::styled("  └ ", muted()),
         Span::styled(img.label.clone(), ink()),
+        Span::styled(
+            if expanded {
+                " · click to shrink"
+            } else {
+                " · click to expand"
+            },
+            dim(),
+        ),
     ])];
     let (thumb, note) = match gallery.get(&img.path) {
         Some(Slot::Ready(t)) => (Some(t), String::new()),
@@ -266,18 +318,25 @@ fn image(img: &ImageRef, width: usize, gallery: &Gallery) -> (Vec<Line<'static>>
         _ => (None, "loading…".into()),
     };
     let indent = 4usize;
-    let cols = THUMB_COLS.min(width.saturating_sub(8) as u16);
+    let avail_cols = width.saturating_sub(8) as u16;
+    let (cols, rows) = if expanded {
+        let c = avail_cols.min(110);
+        let r = ((screen_height as usize * 60) / 100).clamp(14, 28) as u16;
+        (c, r)
+    } else {
+        (THUMB_COLS.min(avail_cols), THUMB_ROWS)
+    };
     let mut img_box = None;
     if cols >= 4 {
         let tag = gallery.tag(&img.path);
         let (fit_cols, fit_rows, ready) = match &thumb {
             Some(t) => {
-                let (c, r) = images::fit(t.width, t.height, cols, THUMB_ROWS);
+                let (c, r) = images::fit(t.width, t.height, cols, rows);
                 (c, r, true)
             }
             None => (cols, 1, false),
         };
-        lines.extend(images::framed(thumb.as_deref(), &note, cols, THUMB_ROWS, indent));
+        lines.extend(images::framed(thumb.as_deref(), &note, cols, rows, indent));
         img_box = Some(ImageBox {
             label: img.label.clone(),
             path: img.path.clone(),

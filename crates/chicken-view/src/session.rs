@@ -88,6 +88,8 @@ pub enum Block {
     /// A dim rule across the timeline marking a change of context, e.g. `context compacted ·
     /// 247k → fresh`; `detail` (a path) shows with Ctrl+O.
     Divider { text: String, detail: String },
+    /// A settled user Q&A from the `ask` tool: `(label, answer)` pairs, or `cancelled`.
+    Question { pairs: Vec<(String, String)>, cancelled: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +358,10 @@ pub struct Session {
     pub items: Vec<Item>,
     pub turn: Option<Turn>,
     pub usage: Option<TokenUsage>,
+    /// Cumulative token usage across all model requests in this session.
+    pub total_usage: TokenUsage,
+    /// Number of completed model requests in this session.
+    pub usage_calls: u64,
     pub applied: Option<Applied>,
     /// The model (slug) the last request used, once known: from `ModelApplied`, or for the
     /// first request, from the frontend (`confirm_model`).
@@ -512,6 +518,31 @@ impl Session {
         })
     }
 
+    /// Seed cumulative usage (e.g. from `telemetry.sqlite` when resuming a saved thread).
+    pub fn seed_usage(&mut self, usage: TokenUsage, calls: u64) {
+        self.total_usage = usage;
+        self.usage_calls = calls;
+    }
+
+    /// Cumulative token usage and call count across this session and all of its subagents.
+    pub fn session_usage(&self) -> (TokenUsage, u64) {
+        let mut total = self.total_usage.clone();
+        let mut calls = self.usage_calls;
+        for agent in self.agents.values() {
+            let (u, c) = agent.session.session_usage();
+            total.input_tokens = total.input_tokens.saturating_add(u.input_tokens);
+            total.cached_input_tokens = total
+                .cached_input_tokens
+                .saturating_add(u.cached_input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(u.output_tokens);
+            total.reasoning_output_tokens = total
+                .reasoning_output_tokens
+                .saturating_add(u.reasoning_output_tokens);
+            calls = calls.saturating_add(c);
+        }
+        (total, calls)
+    }
+
     /// Cumulative `(added, removed)` lines across all completed edits in this session and its
     /// subagents, or `None` when nothing has been edited yet.
     pub fn session_diffstat(&self) -> Option<(usize, usize)> {
@@ -626,6 +657,9 @@ impl Session {
                 }
             }
             ToolCallStarted { call_id, name } => {
+                if name == "ask" {
+                    return;
+                }
                 if name == "message" {
                     self.message_args.insert(call_id.clone(), String::new());
                 }
@@ -798,6 +832,23 @@ impl Session {
                     turn.tokens += usage.output_tokens;
                     turn.streamed_bytes = 0;
                 }
+                self.total_usage.input_tokens = self
+                    .total_usage
+                    .input_tokens
+                    .saturating_add(usage.input_tokens);
+                self.total_usage.cached_input_tokens = self
+                    .total_usage
+                    .cached_input_tokens
+                    .saturating_add(usage.cached_input_tokens);
+                self.total_usage.output_tokens = self
+                    .total_usage
+                    .output_tokens
+                    .saturating_add(usage.output_tokens);
+                self.total_usage.reasoning_output_tokens = self
+                    .total_usage
+                    .reasoning_output_tokens
+                    .saturating_add(usage.reasoning_output_tokens);
+                self.usage_calls += 1;
                 self.usage = Some(usage.clone());
                 if let Some(warning) = cache_drop_warning {
                     self.note(format!("↳ {warning}"), Tone::Accent);
@@ -955,6 +1006,38 @@ impl Session {
                     let text = crate::models::applied_note(model, *context_window);
                     self.push(Block::Divider { text, detail: String::new() }, true);
                 }
+            }
+            QuestionRequested { .. } => {
+                self.end_prose(now);
+            }
+            QuestionAnswered { response, .. } => {
+                self.end_prose(now);
+                let pairs = response
+                    .answers
+                    .iter()
+                    .map(|a| {
+                        let key = a.header.as_deref().unwrap_or(&a.question).to_owned();
+                        let mut vals = a.selected.clone();
+                        if let Some(other) = &a.other
+                            && !other.trim().is_empty()
+                        {
+                            vals.push(other.trim().to_owned());
+                        }
+                        let val = if vals.is_empty() {
+                            "—".into()
+                        } else {
+                            vals.join(", ")
+                        };
+                        (clean(&key), clean(&val))
+                    })
+                    .collect();
+                self.push(
+                    Block::Question {
+                        pairs,
+                        cancelled: response.cancelled,
+                    },
+                    true,
+                );
             }
             HandoffTriggered { .. } => {
                 self.usage = None;
@@ -1199,6 +1282,26 @@ impl Session {
         }
     }
 
+    /// Remove a closed subagent (and any descendants) from the live UI dock/tree.
+    pub fn remove_agent(&mut self, activity_id: &str) -> bool {
+        fn remove_in(map: &mut BTreeMap<String, AgentView>, id: &str) -> bool {
+            if map.remove(id).is_some() {
+                return true;
+            }
+            for agent in map.values_mut() {
+                if remove_in(&mut agent.session.agents, id) {
+                    return true;
+                }
+            }
+            false
+        }
+        let removed = remove_in(&mut self.agents, activity_id);
+        if removed {
+            self.rev += 1;
+        }
+        removed
+    }
+
     /// A subagent at any depth, to change.
     pub fn find_agent_mut(&mut self, activity_id: &str) -> Option<&mut AgentView> {
         if self.agents.contains_key(activity_id) {
@@ -1295,6 +1398,7 @@ impl Session {
         let now = Instant::now();
         let mut images = 0;
         let mut pending_calls = HashMap::new();
+        let mut ask_calls: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in history {
             match item {
                 HistoryItem::User {
@@ -1335,6 +1439,10 @@ impl Session {
                 HistoryItem::ToolCall {
                     call_id, name, arguments, ..
                 } => {
+                    if name == "ask" {
+                        ask_calls.insert(call_id.as_str());
+                        continue;
+                    }
                     let (kind, targets) = activity::from_call(name, arguments);
                     let mut step = Step::new(None, name, now);
                     step.base = kind;
@@ -1360,6 +1468,35 @@ impl Session {
                     pending_calls.insert(call_id, self.add_step(step));
                 }
                 HistoryItem::ToolOutput { call_id, output, .. } => {
+                    if ask_calls.remove(call_id.as_str()) {
+                        self.close_stretch(now);
+                        let trimmed = output.trim();
+                        if trimmed.starts_with("The user dismissed") {
+                            self.push(
+                                Block::Question {
+                                    pairs: Vec::new(),
+                                    cancelled: true,
+                                },
+                                true,
+                            );
+                        } else if !trimmed.starts_with("Error:") {
+                            let pairs = trimmed
+                                .lines()
+                                .filter_map(|l| l.split_once(": "))
+                                .map(|(k, v)| (clean(k), clean(v)))
+                                .collect::<Vec<_>>();
+                            if !pairs.is_empty() {
+                                self.push(
+                                    Block::Question {
+                                        pairs,
+                                        cancelled: false,
+                                    },
+                                    true,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let Some(at) = pending_calls.remove(call_id) else { continue };
                     let step = self.step(at);
                     let (header, body) = output.split_once('\n').unwrap_or((output, ""));

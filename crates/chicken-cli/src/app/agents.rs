@@ -63,8 +63,14 @@ impl App {
             }
             Action::CloseAgent(id) => {
                 self.handle.close_agent(&id);
-                self.stack[0].session.mark_closed(&id);
-                self.refresh_agent_title();
+                if self.stack.last().and_then(|p| p.agent.as_deref()) == Some(id.as_str()) {
+                    self.select_main();
+                }
+                self.agent_panes.remove(&id);
+                self.stack[0].session.remove_agent(&id);
+                if self.stack[0].session.all_agents().is_empty() {
+                    self.dock.unfocus();
+                }
             }
             Action::OpenThread(session_id) => {
                 if self.stack[0].session.is_running() {

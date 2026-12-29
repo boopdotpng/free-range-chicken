@@ -1,7 +1,7 @@
 use crate::patch::{FileDelta, apply_patch_serialized, lock_paths, patch_paths};
 use crate::security::{self, FenceMode};
 use crate::session::SessionStore;
-use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
+use crate::types::{ActivityCategory, AgentEvent, ImageAttachment, QuestionResponse, QuestionSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -26,6 +27,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BashResult {
     pub exit: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
@@ -161,8 +164,14 @@ pub struct WaitRequest<'a> {
     pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 }
 
-/// Callback interface for `agent()`, `message()`, and `wait()` so the ToolBroker stays cleanly
-/// decoupled from the outer AgentEngine recursion.
+pub struct AskRequest<'a> {
+    pub questions: Vec<QuestionSpec>,
+    /// Resolves when the caller is interrupted.
+    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+}
+
+/// Callback interface for `agent()`, `message()`, `wait()`, and `ask()` so the ToolBroker stays
+/// cleanly decoupled from the outer AgentEngine recursion.
 #[async_trait::async_trait]
 pub trait EngineHooks: Send + Sync {
     async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport>;
@@ -171,6 +180,8 @@ pub trait EngineHooks: Send + Sync {
     /// Suspend until a background job finishes, a subagent finishes/messages, a user steer arrives,
     /// `timeout_ms` elapses, or the turn is cancelled.
     async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value>;
+    /// Present structured multiple-choice questions to the interactive user and await their response.
+    async fn ask_user(&self, req: AskRequest<'_>) -> Result<QuestionResponse>;
 }
 
 pub struct ToolBroker {
@@ -297,7 +308,7 @@ impl ToolBroker {
         self
     }
 
-    fn fence_mode(&self) -> FenceMode {
+    pub(crate) fn fence_mode(&self) -> FenceMode {
         *self.fence.lock().unwrap()
     }
 
@@ -576,20 +587,56 @@ impl ToolBroker {
             });
         }
 
-        let content = fs::read_to_string(abs)
-            .with_context(|| format!("failed reading UTF-8 text from '{}'", display))?;
-        let lines: Vec<&str> = content.lines().collect();
-        let total = lines.len();
         let s = start_line.unwrap_or(1).max(1);
         if end_line.is_some_and(|end| end < s) {
             bail!("end line must be at least the start line ({s})");
         }
-        let default_end = if raw {
-            total
-        } else {
-            total.min(s.saturating_add(1999))
+
+        // For raw full-file reads (JS `read(p)` without range), preserve exact bytes directly.
+        if raw && start_line.is_none() && end_line.is_none() {
+            let content = fs::read_to_string(abs)
+                .with_context(|| format!("failed reading UTF-8 text from '{}'", display))?;
+            return Ok(ReadResult {
+                text: content,
+                image: None,
+                was_duplicate: false,
+            });
+        }
+
+        // Stream line-by-line so ranged reads of huge files don't allocate a `Vec` of every line.
+        let want_end = match end_line {
+            Some(end) => end,
+            None if raw => usize::MAX,
+            None => s.saturating_add(1999),
         };
-        let e = end_line.unwrap_or(default_end).min(total);
+        let file = fs::File::open(abs)
+            .with_context(|| format!("failed opening '{}'", display))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut buf = String::new();
+        let mut total = 0usize;
+        let mut collected: Vec<String> = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_line(&mut buf)
+                .with_context(|| format!("failed reading UTF-8 text from '{}'", display))?;
+            if n == 0 {
+                break;
+            }
+            total += 1;
+            if total >= s && total <= want_end {
+                if raw {
+                    collected.push(buf.clone());
+                } else {
+                    let trimmed = buf
+                        .strip_suffix('\n')
+                        .unwrap_or(&buf);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    collected.push(trimmed.to_owned());
+                }
+            }
+        }
+        let e = want_end.min(total);
 
         let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -621,17 +668,8 @@ impl ToolBroker {
         }
 
         if raw {
-            // Exact bytes, so `write(p, await read(p))` is a no-op: line endings, a trailing
-            // newline and blank last lines all survive. A range keeps its lines' own endings.
-            let slice = if start_line.is_none() && end_line.is_none() {
-                content.clone()
-            } else if total == 0 || s > total {
-                String::new()
-            } else {
-                content.split_inclusive('\n').skip(s - 1).take(e + 1 - s).collect()
-            };
             return Ok(ReadResult {
-                text: slice,
+                text: collected.concat(),
                 image: None,
                 was_duplicate: false,
             });
@@ -639,8 +677,8 @@ impl ToolBroker {
 
         let mut out = format!("=== {display} (lines {s}-{e} of {total}) ===\n");
         if total > 0 && s <= total {
-            for idx in s..=e {
-                let l = lines[idx - 1];
+            for (offset, l) in collected.iter().enumerate() {
+                let idx = s + offset;
                 out.push_str(&format!("{idx:>5}| {l}\n"));
             }
         }
@@ -819,33 +857,78 @@ impl ToolBroker {
         let fence = self.fence_mode();
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             security::check_path(&base, &chicken_home, fence)?;
-            let matcher = GlobBuilder::new(&pat)
-                .literal_separator(false)
-                .build()?
-                .compile_matcher();
-            let mut out = Vec::new();
-            for entry in WalkBuilder::new(&base).hidden(false).build().flatten() {
-                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    continue;
-                }
-                if security::is_protected_path(entry.path(), &chicken_home, fence) {
-                    continue;
-                }
-                let rel = rel_display(&cwd, entry.path());
-                if matcher.is_match(&rel)
-                    || entry
-                        .path()
-                        .file_name()
-                        .map(|n| matcher.is_match(n))
-                        .unwrap_or(false)
-                {
-                    out.push(rel);
-                    if out.len() >= 5000 {
-                        break;
-                    }
-                }
+            if !base.exists() {
+                bail!("path not found: {}", base.display());
             }
+            let matcher = Arc::new(
+                GlobBuilder::new(&pat)
+                    .literal_separator(false)
+                    .build()?
+                    .compile_matcher(),
+            );
+            let protected = Arc::new(security::ProtectedMatcher::for_root(
+                &base,
+                &chicken_home,
+                fence,
+            ));
+            let wants_hidden = pat.starts_with('.') || pat.contains("/.");
+            let has_sep = pat.contains('/');
+            let base = Arc::new(base);
+            let cwd = Arc::new(cwd);
+            let found = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let count = Arc::new(AtomicUsize::new(0));
+            const MAX_GLOB_HITS: usize = 5000;
+
+            WalkBuilder::new(base.as_ref())
+                .hidden(!wants_hidden)
+                .build_parallel()
+                .run(|| {
+                    let matcher = matcher.clone();
+                    let protected = protected.clone();
+                    let base = base.clone();
+                    let cwd = cwd.clone();
+                    let found = found.clone();
+                    let count = count.clone();
+                    Box::new(move |entry| {
+                        use ignore::WalkState;
+                        if count.load(Ordering::Relaxed) >= MAX_GLOB_HITS {
+                            return WalkState::Quit;
+                        }
+                        let Ok(entry) = entry else {
+                            return WalkState::Continue;
+                        };
+                        let Some(ft) = entry.file_type() else {
+                            return WalkState::Continue;
+                        };
+                        if !ft.is_file() {
+                            return WalkState::Continue;
+                        }
+                        let path = entry.path();
+                        let rel_base = rel_display(&base, path);
+                        let rel_cwd = rel_display(&cwd, path);
+                        let matched = matcher.is_match(&rel_base)
+                            || matcher.is_match(&rel_cwd)
+                            || (!has_sep
+                                && path
+                                    .file_name()
+                                    .map(|n| matcher.is_match(n))
+                                    .unwrap_or(false));
+                        if !matched {
+                            return WalkState::Continue;
+                        }
+                        if protected.is_protected(path, ft.is_symlink()) {
+                            return WalkState::Continue;
+                        }
+                        if count.fetch_add(1, Ordering::Relaxed) >= MAX_GLOB_HITS {
+                            return WalkState::Quit;
+                        }
+                        found.lock().unwrap().push(rel_cwd);
+                        WalkState::Continue
+                    })
+                });
+            let mut out = std::mem::take(&mut *found.lock().unwrap());
             out.sort();
+            out.truncate(MAX_GLOB_HITS);
             Ok(out)
         })
         .await?;
@@ -897,54 +980,134 @@ impl ToolBroker {
         let chicken_home = self.chicken_home.clone();
         let fence = self.fence_mode();
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            use grep_regex::RegexMatcher;
+            use grep_searcher::sinks::UTF8;
+            use grep_searcher::{BinaryDetection, SearcherBuilder};
+
             security::check_path(&base, &chicken_home, fence)?;
-            let re = RegexBuilder::new(&pat).build()?;
+            if !base.exists() {
+                bail!("path not found: {}", base.display());
+            }
+            let re = Arc::new(RegexBuilder::new(&pat).build()?);
+            let matcher = Arc::new(RegexMatcher::new(&pat)?);
+            let glob_has_sep = glob_s.as_ref().is_some_and(|g| g.contains('/'));
             let gmatch = match glob_s {
-                Some(g) => Some(
+                Some(g) => Some(Arc::new(
                     GlobBuilder::new(&g)
                         .literal_separator(false)
                         .build()?
                         .compile_matcher(),
-                ),
+                )),
                 None => None,
             };
-            let mut hits = Vec::new();
-            for entry in WalkBuilder::new(&base).build().flatten() {
-                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    continue;
-                }
-                if security::is_protected_path(entry.path(), &chicken_home, fence) {
-                    continue;
-                }
-                let rel = rel_display(&cwd, entry.path());
-                if let Some(gm) = &gmatch {
-                    if !gm.is_match(&rel)
-                        && !entry
-                            .path()
-                            .file_name()
-                            .map(|n| gm.is_match(n))
-                            .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                }
-                let Ok(text) = fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        hits.push(json!({
-                            "file": rel,
-                            "line": i + 1,
-                            "text": line.chars().take(300).collect::<String>()
-                        }));
-                        if hits.len() >= limit {
-                            return Ok(hits);
+            let protected = Arc::new(security::ProtectedMatcher::for_root(
+                &base,
+                &chicken_home,
+                fence,
+            ));
+            let base = Arc::new(base);
+            let cwd = Arc::new(cwd);
+            let hits = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let count = Arc::new(AtomicUsize::new(0));
+            let quit = Arc::new(AtomicBool::new(false));
+
+            WalkBuilder::new(base.as_ref())
+                .build_parallel()
+                .run(|| {
+                    let re = re.clone();
+                    let matcher = matcher.clone();
+                    let gmatch = gmatch.clone();
+                    let protected = protected.clone();
+                    let base = base.clone();
+                    let cwd = cwd.clone();
+                    let hits = hits.clone();
+                    let count = count.clone();
+                    let quit = quit.clone();
+                    let mut searcher = SearcherBuilder::new()
+                        .binary_detection(BinaryDetection::quit(b'\x00'))
+                        .line_number(true)
+                        .build();
+                    Box::new(move |entry| {
+                        use ignore::WalkState;
+                        if quit.load(Ordering::Relaxed) {
+                            return WalkState::Quit;
                         }
-                    }
-                }
-            }
-            Ok(hits)
+                        let Ok(entry) = entry else {
+                            return WalkState::Continue;
+                        };
+                        let Some(ft) = entry.file_type() else {
+                            return WalkState::Continue;
+                        };
+                        if !ft.is_file() {
+                            return WalkState::Continue;
+                        }
+                        let path = entry.path();
+                        let rel = rel_display(&cwd, path);
+                        if let Some(gm) = &gmatch {
+                            let rel_base = rel_display(&base, path);
+                            let matched = gm.is_match(&rel_base)
+                                || gm.is_match(&rel)
+                                || (!glob_has_sep
+                                    && path
+                                        .file_name()
+                                        .map(|n| gm.is_match(n))
+                                        .unwrap_or(false));
+                            if !matched {
+                                return WalkState::Continue;
+                            }
+                        }
+                        if protected.is_protected(path, ft.is_symlink()) {
+                            return WalkState::Continue;
+                        }
+                        let mut file_hits = Vec::new();
+                        let _ = searcher.search_path(
+                            matcher.as_ref(),
+                            path,
+                            UTF8(|line_num, line| {
+                                if quit.load(Ordering::Relaxed) {
+                                    return Ok(false);
+                                }
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                let snippet = if let Some(m) = re.find(trimmed) {
+                                    snippet_around_match(trimmed, m.start(), m.end(), 300)
+                                } else {
+                                    trimmed.chars().take(300).collect()
+                                };
+                                file_hits.push(json!({
+                                    "file": rel,
+                                    "line": line_num,
+                                    "text": snippet
+                                }));
+                                if count.fetch_add(1, Ordering::Relaxed) + 1 >= limit {
+                                    quit.store(true, Ordering::Relaxed);
+                                    return Ok(false);
+                                }
+                                Ok(true)
+                            }),
+                        );
+                        if !file_hits.is_empty() {
+                            hits.lock().unwrap().extend(file_hits);
+                        }
+                        if quit.load(Ordering::Relaxed) {
+                            WalkState::Quit
+                        } else {
+                            WalkState::Continue
+                        }
+                    })
+                });
+            let mut out = std::mem::take(&mut *hits.lock().unwrap());
+            out.sort_by(|a, b| {
+                let fa = a["file"].as_str().unwrap_or("");
+                let fb = b["file"].as_str().unwrap_or("");
+                fa.cmp(fb).then_with(|| {
+                    a["line"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&b["line"].as_u64().unwrap_or(0))
+                })
+            });
+            out.truncate(limit);
+            Ok(out)
         })
         .await?;
 
@@ -1000,15 +1163,18 @@ impl ToolBroker {
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
         let shell = crate::profile::resolve_shell();
         let mode = self.fence_mode();
+        let already_fenced = std::env::var_os("CHICKEN_SANDBOX_ACTIVE").is_some();
+        let mut applied_fence = false;
         let mut cmd = {
             #[cfg(target_os = "macos")]
             {
-                if mode == FenceMode::Standard {
+                if mode == FenceMode::Standard && !already_fenced {
                     let user_home = dirs::home_dir()
                         .ok_or_else(|| anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
                     let profile = security::seatbelt_profile(&user_home, &self.chicken_home);
                     let mut c = Command::new("/usr/bin/sandbox-exec");
                     c.args(["-p", &profile, &shell, "-c", command]);
+                    applied_fence = true;
                     c
                 } else {
                     let mut c = Command::new(&shell);
@@ -1019,12 +1185,14 @@ impl ToolBroker {
             #[cfg(target_os = "linux")]
             {
                 if mode == FenceMode::Standard
+                    && !already_fenced
                     && let Some(bwrap) = security::find_bwrap()
                     && let Some(user_home) = dirs::home_dir()
                 {
                     let mut c = Command::new(bwrap);
                     c.args(security::bwrap_args(&user_home, &self.chicken_home));
                     c.args(["--", &shell, "-c", command]);
+                    applied_fence = true;
                     c
                 } else {
                     let mut c = Command::new(&shell);
@@ -1039,6 +1207,9 @@ impl ToolBroker {
                 c
             }
         };
+        if applied_fence {
+            cmd.env("CHICKEN_SANDBOX_ACTIVE", "1");
+        }
         cmd.current_dir(&dir)
             // Own process group so interrupt/kill takes down the whole tree, not just the shell.
             .process_group(0)
@@ -1181,14 +1352,20 @@ impl ToolBroker {
                 let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
                 let err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
                 let exit = status.code();
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(not(unix))]
+                let signal: Option<i32> = None;
                 let combined = format!(
-                    "$ {command}\n[exit={:?} | {duration_ms}ms]\n--- stdout ---\n{out_str}\n--- stderr ---\n{err_str}\n",
-                    exit
+                    "$ {command}\n[exit={:?} signal={:?} | {duration_ms}ms]\n--- stdout ---\n{out_str}\n--- stderr ---\n{err_str}\n",
+                    exit, signal
                 );
                 let log_path = self.session.lock().await.save_log("bash", &combined);
                 let ok = exit == Some(0);
                 let settled = if ok {
                     format!("Ran `{short_cmd}`")
+                } else if let Some(sig) = signal {
+                    format!("`{short_cmd}` killed by signal {sig}")
                 } else {
                     format!("`{short_cmd}` exited {}", exit.unwrap_or(-1))
                 };
@@ -1203,6 +1380,7 @@ impl ToolBroker {
                 );
                 Ok(BashResult {
                     exit,
+                    signal,
                     stdout: out_str,
                     stderr: err_str,
                     duration_ms,
@@ -1343,6 +1521,7 @@ impl ToolBroker {
                 );
                 Ok(BashResult {
                     exit: None,
+                    signal: None,
                     stdout: partial_out,
                     stderr: partial_err,
                     duration_ms,
@@ -1394,7 +1573,7 @@ impl ToolBroker {
                         "job_id": j.id,
                         "running": done.is_none(),
                         "exit": done.and_then(|d| d.0),
-                        "elapsed_ms": j.started.elapsed().as_millis() as u64,
+                        "elapsed_ms": done.map(|d| d.1).unwrap_or_else(|| j.started.elapsed().as_millis() as u64),
                         "tail": clip_shell_output(&o, &e, 4000),
                         "log": j.log_path.display().to_string()
                     }))
@@ -1411,15 +1590,36 @@ impl ToolBroker {
                     s.flush().await?;
                     Ok(json!({ "ok": true, "bytes_written": data.len() }))
                 }
+                "close" => {
+                    let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
+                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    let was_open = j.stdin.lock().await.take().is_some();
+                    Ok(json!({ "ok": true, "closed": id, "was_open": was_open }))
+                }
                 "kill" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
                     let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    let done = *j.done.lock().await;
+                    if let Some((exit, _)) = done {
+                        return Ok(json!({
+                            "ok": false,
+                            "killed": false,
+                            "already_exited": true,
+                            "exit": exit
+                        }));
+                    }
                     if let Some(tx) = j.kill_tx.lock().await.take() {
                         let _ = tx.send(());
+                        Ok(json!({ "ok": true, "killed": id }))
+                    } else {
+                        Ok(json!({
+                            "ok": false,
+                            "killed": false,
+                            "already_exited": true
+                        }))
                     }
-                    Ok(json!({ "ok": true, "killed": id }))
                 }
-                other => bail!("unknown jobs action '{other}' (expected list|status|input|kill)"),
+                other => bail!("unknown jobs action '{other}' (expected list|status|input|close|kill)"),
             }
         }
         .await;
@@ -1663,6 +1863,22 @@ impl ToolBroker {
             from_code_mode,
         );
         res
+    }
+
+    pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<QuestionResponse> {
+        let hooks = self
+            .hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("question hooks not initialized"))?;
+        let gen0 = self.cancel_gen();
+        hooks
+            .ask_user(AskRequest {
+                questions,
+                cancelled: Box::pin(self.cancelled_since(gen0)),
+            })
+            .await
     }
 }
 
@@ -1917,6 +2133,46 @@ fn strip_ansi_and_ctrl(s: &str) -> String {
         } else if !c.is_control() {
             out.push(c);
         }
+    }
+    out
+}
+
+/// Extract a snippet of at most `max_chars` characters from `line`, centered around the byte
+/// range `[match_start, match_end)` when the line is longer than `max_chars`, so matches near
+/// the end of long NDJSON or minified lines are always visible.
+fn snippet_around_match(line: &str, match_start: usize, match_end: usize, max_chars: usize) -> String {
+    let total_chars = line.chars().count();
+    if total_chars <= max_chars {
+        return line.to_owned();
+    }
+    let char_offsets: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
+    let m_start_c = char_offsets.partition_point(|&b| b < match_start);
+    let m_end_c = char_offsets.partition_point(|&b| b < match_end).max(m_start_c);
+    let m_len_c = m_end_c - m_start_c;
+
+    let half_ctx = max_chars.saturating_sub(m_len_c) / 2;
+    let mut start_c = m_start_c.saturating_sub(half_ctx);
+    let mut end_c = (start_c + max_chars).min(total_chars);
+    if end_c == total_chars {
+        start_c = total_chars.saturating_sub(max_chars);
+    }
+    if m_end_c > end_c {
+        end_c = m_end_c.min(total_chars);
+        start_c = end_c.saturating_sub(max_chars);
+    }
+    let start_b = char_offsets[start_c];
+    let end_b = if end_c < total_chars {
+        char_offsets[end_c]
+    } else {
+        line.len()
+    };
+    let mut out = String::with_capacity(end_b - start_b + 6);
+    if start_c > 0 {
+        out.push('…');
+    }
+    out.push_str(&line[start_b..end_b]);
+    if end_c < total_chars {
+        out.push('…');
     }
     out
 }

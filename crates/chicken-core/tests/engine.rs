@@ -1676,3 +1676,244 @@ async fn python_syntax_check_is_isolated_from_repo_modules() {
         "python3 -I must not import repo-local ast.py or py_compile.py"
     );
 }
+
+#[tokio::test]
+async fn ask_direct_tool_delivers_question_and_returns_answer() {
+    use chicken_core::types::{QuestionAnswer, QuestionResponse};
+
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![call(
+            "ask",
+            json!({
+                "questions": [{
+                    "header": "Storage",
+                    "question": "Where should sessions live?",
+                    "options": [
+                        {"label": "SQLite", "description": "Single local file"},
+                        {"label": "JSONL", "description": "Append-only text"}
+                    ]
+                }]
+            }),
+        )],
+        vec![text("Using SQLite.")],
+    ]);
+    let (mut eng, handle, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    handle.enable_question_ui();
+
+    let h = handle.clone();
+    let responder = tokio::spawn(async move {
+        let mut saw_answered = false;
+        while let Some(e) = ev.recv().await {
+            match e {
+                AgentEvent::QuestionRequested { id, questions } => {
+                    assert_eq!(questions.len(), 1);
+                    assert_eq!(questions[0].header.as_deref(), Some("Storage"));
+                    assert_eq!(questions[0].options.len(), 2);
+                    assert!(h.answer_question(
+                        &id,
+                        QuestionResponse {
+                            answers: vec![QuestionAnswer {
+                                header: Some("Storage".into()),
+                                question: questions[0].question.clone(),
+                                selected: vec!["SQLite".into()],
+                                other: None,
+                            }],
+                            cancelled: false,
+                        },
+                    ));
+                }
+                AgentEvent::QuestionAnswered { response, .. } => {
+                    assert!(!response.cancelled);
+                    saw_answered = true;
+                }
+                AgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        saw_answered
+    });
+
+    let report = eng.run_turn("set up storage", vec![]).await.unwrap();
+    assert!(responder.await.unwrap());
+    assert_eq!(report.final_text, "Using SQLite.");
+    let outs = tool_outputs(eng.history());
+    assert_eq!(outs, vec!["Storage: SQLite"]);
+    assert_paired(eng.history());
+}
+
+#[tokio::test]
+async fn ask_in_code_repl_returns_structured_answers() {
+    use chicken_core::types::{QuestionAnswer, QuestionResponse};
+
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![code(
+            r#"const res = await ask([{ header: "Auth", question: "Pick auth", options: ["OAuth", "API key"] }]);
+log(JSON.stringify(res));"#,
+        )],
+        vec![text("Got it.")],
+    ]);
+    let (mut eng, handle, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    handle.enable_question_ui();
+
+    let h = handle.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(e) = ev.recv().await {
+            if let AgentEvent::QuestionRequested { id, questions } = e {
+                h.answer_question(
+                    &id,
+                    QuestionResponse {
+                        answers: vec![QuestionAnswer {
+                            header: Some("Auth".into()),
+                            question: questions[0].question.clone(),
+                            selected: vec!["OAuth".into()],
+                            other: None,
+                        }],
+                        cancelled: false,
+                    },
+                );
+            } else if matches!(e, AgentEvent::TurnFinished { .. }) {
+                break;
+            }
+        }
+    });
+
+    let report = eng.run_turn("configure auth", vec![]).await.unwrap();
+    responder.await.unwrap();
+    assert_eq!(report.final_text, "Got it.");
+    let outs = tool_outputs(eng.history());
+    assert!(
+        outs[0].contains("\"selected\":[\"OAuth\"]") && outs[0].contains("\"cancelled\":false"),
+        "unexpected REPL ask output: {}",
+        outs[0]
+    );
+}
+
+#[tokio::test]
+async fn ask_fails_fast_when_headless_and_on_cancel() {
+    let (_d, dir) = tmp();
+    // 1. Headless (enable_question_ui NOT called) fails immediately with a factual message.
+    let model = ScriptedModel::new(vec![
+        vec![call(
+            "ask",
+            json!({
+                "questions": [{
+                    "question": "Pick one",
+                    "options": ["A", "B"]
+                }]
+            }),
+        )],
+        vec![text("Proceeding with default.")],
+    ]);
+    let (mut eng, _handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let report = eng.run_turn("headless", vec![]).await.unwrap();
+    assert_eq!(report.final_text, "Proceeding with default.");
+    let outs = tool_outputs(eng.history());
+    assert!(
+        outs[0].contains("no interactive user is attached"),
+        "unexpected headless ask output: {}",
+        outs[0]
+    );
+
+    // 2. Active interactive ask interrupted by Esc cancels cleanly without hanging.
+    let (_d2, dir2) = tmp();
+    let model2 = ScriptedModel::new(vec![vec![call(
+        "ask",
+        json!({
+            "questions": [{
+                "question": "Continue?",
+                "options": ["Yes", "No"]
+            }]
+        }),
+    )]]);
+    let (mut eng2, handle2, mut ev2) = engine(&dir2, &model2, ToolMode::Hybrid).await;
+    handle2.enable_question_ui();
+    let h2 = handle2.clone();
+    let canceller = tokio::spawn(async move {
+        while let Some(e) = ev2.recv().await {
+            if matches!(e, AgentEvent::QuestionRequested { .. }) {
+                h2.cancel();
+            } else if matches!(e, AgentEvent::TurnFinished { .. }) {
+                break;
+            }
+        }
+    });
+    let report2 = eng2.run_turn("ask then cancel", vec![]).await.unwrap();
+    canceller.await.unwrap();
+    assert!(report2.cancelled);
+    assert!(
+        user_texts(eng2.history())
+            .iter()
+            .any(|t| t == "[The user interrupted this turn.]"),
+        "interrupted turn must append the interrupt notice for the model"
+    );
+    assert_paired(eng2.history());
+}
+
+#[tokio::test]
+async fn js_search_and_job_instruments_are_honest() {
+    let (_d, dir) = tmp();
+    std::fs::create_dir_all(dir.join("pkg/src")).unwrap();
+    std::fs::write(dir.join("pkg/src/lib.rs"), "pub fn duck() {}\n").unwrap();
+    std::fs::write(dir.join("pkg/.secret.rs"), "hidden\n").unwrap();
+    let long_line = format!("{}GOLDEN_EGG_TAIL\n", "x".repeat(500));
+    std::fs::write(dir.join("long.ndjson"), &long_line).unwrap();
+
+    let model = ScriptedModel::new(vec![
+        vec![code(
+            r#"
+const g1 = await grep(/duck/i, { path: "pkg" });
+const g2 = await grep("GOLDEN_EGG_TAIL", { path: "long.ndjson" });
+const files = await glob("src/*.rs", "pkg");
+let missingGrepErr = "";
+try { await grep("x", { path: "does-not-exist" }); } catch (e) { missingGrepErr = e.message; }
+let missingGlobErr = "";
+try { await glob("*.rs", "does-not-exist"); } catch (e) { missingGlobErr = e.message; }
+let sigErr = "";
+try { await bash("kill -9 $$"); } catch (e) { sigErr = e.message; }
+const wc = await bash("wc -c", { stdin: true, timeout_ms: 40 });
+await jobs("input", wc.job_id, "cluck\n");
+const closed = await jobs("close", wc.job_id);
+await wait({ job: wc.job_id, timeout_ms: 2000 });
+const st1 = await jobs("status", wc.job_id);
+await sleep(60);
+const st2 = await jobs("status", wc.job_id);
+const killDone = await jobs("kill", wc.job_id);
+log(JSON.stringify({
+  g1_len: g1.length,
+  g2_has_match: g2.length === 1 && g2[0].text.includes("GOLDEN_EGG_TAIL"),
+  files,
+  missingGrep: missingGrepErr.includes("not found"),
+  missingGlob: missingGlobErr.includes("not found"),
+  sigThrew: sigErr.includes("signal"),
+  closedOk: closed.ok && closed.was_open,
+  wcTail: st1.tail.trim(),
+  wcExit: st1.exit,
+  frozenTime: st1.elapsed_ms === st2.elapsed_ms,
+  killAlreadyExited: killDone.ok === false && killDone.already_exited === true,
+}));
+"#,
+        )],
+        vec![text("All checks passed.")],
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let report = eng.run_turn("check instruments", vec![]).await.unwrap();
+    assert_eq!(report.final_text, "All checks passed.");
+    let out = &tool_outputs(eng.history())[0];
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON log from JS, got {e}:\n{out}");
+    });
+    assert_eq!(v["g1_len"], 1, "{v}");
+    assert_eq!(v["g2_has_match"], true, "{v}");
+    assert_eq!(v["files"], json!(["pkg/src/lib.rs"]), "{v}");
+    assert_eq!(v["missingGrep"], true, "{v}");
+    assert_eq!(v["missingGlob"], true, "{v}");
+    assert_eq!(v["sigThrew"], true, "{v}");
+    assert_eq!(v["closedOk"], true, "{v}");
+    assert!(v["wcTail"].as_str().unwrap().contains('6'), "{v}");
+    assert_eq!(v["wcExit"], 0, "{v}");
+    assert_eq!(v["frozenTime"], true, "{v}");
+    assert_eq!(v["killAlreadyExited"], true, "{v}");
+}

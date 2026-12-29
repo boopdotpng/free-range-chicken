@@ -64,6 +64,18 @@ fn labels(s: &Session) -> Vec<String> {
             Block::Message { from, text } => format!("M {from}: {text}"),
             Block::Image(i) => format!("I: {}", i.label),
             Block::Divider { text, .. } => format!("D: {text}"),
+            Block::Question { pairs, cancelled } => {
+                if *cancelled {
+                    "Q: skipped".to_owned()
+                } else {
+                    let s = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Q: {s}")
+                }
+            }
         })
         .collect()
 }

@@ -92,11 +92,12 @@ write(path, content) -> {path, bytes, lines}    creates parent directories
 edit(patch) -> [{path, action, added, removed, syntax_warning?}]   same patch format as the edit tool, atomic
 glob(pattern, root?) -> string[]                gitignore-aware
 grep(regex, {path, glob, limit}?) -> [{file, line, text}]
-bash(cmd, {cwd, timeout_ms, nothrow, stdin}?) -> {exit, stdout, stderr, duration_ms, log, job_id?}
-    throws on non-zero exit unless nothrow:true; stdin:true opens a writable stdin pipe for jobs("input", ...); still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; its result arrives when it exits, waking you even if your turn has ended)
-jobs("list"|"status"|"input"|"kill", job_id?, input?)
+bash(cmd, {cwd, timeout_ms, nothrow, stdin}?) -> {exit, signal?, stdout, stderr, duration_ms, log, job_id?}
+    throws on non-zero exit or signal unless nothrow:true; stdin:true opens a writable stdin pipe for jobs("input", ...) and jobs("close", ...); still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; its result arrives when it exits, waking you even if your turn has ended)
+jobs("list"|"status"|"input"|"close"|"kill", job_id?, input?)
 agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
 message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
+ask(questions) -> {answers, cancelled}          ask the user structured multiple-choice questions (`[{question, header?, multi_select?, options: [{label, description?} | string]}]`; an "Other" free-text choice is added automatically)
 wait({job?, agent?, timeout_ms?}?) -> {event, ...}  suspend without polling until a background job finishes, a subagent finishes/messages, a user steer arrives, or timeout_ms elapses (returns {event:"idle"} if nothing is running)
 show(imagePath)                                 attach an image for you and the user to see
 mcp.servers() -> [{name, jsName, transport, toolCount, protocolVersion}]
@@ -202,6 +203,42 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                 "required": ["to", "text"]
             }
         }),
+        json!({
+            "type": "function",
+            "name": "ask",
+            "description": "Ask the user one or more quick multiple-choice questions and wait for their answers. An \"Other\" free-text option is added automatically to every question.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "The question to display" },
+                                "header": { "type": "string", "description": "Optional short 1-2 word label (e.g. Storage, Auth)" },
+                                "multi_select": { "type": "boolean", "description": "true to allow selecting multiple options (default false)" },
+                                "options": {
+                                    "type": "array",
+                                    "description": "2-5 clear choices (do not include an Other option; the UI adds one)",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "description": { "type": "string" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }
+        }),
         code,
     ];
     if has_mcp {
@@ -244,6 +281,94 @@ pub fn resolve_shell() -> String {
     "/bin/sh".to_owned()
 }
 
+/// Curated allowlist of high-value executables worth surfacing in `<environment>`.
+/// Deliberately omits ubiquitous POSIX tools (`cat`, `sed`, `awk`, …) and human-oriented
+/// interactive viewers (`bat`, `fzf`, `btop`, `eza`).
+const NOTABLE_TOOLS: &[&str] = &[
+    "rg", "fd", "ast-grep",
+    "jq", "yq", "duckdb", "sqlite3", "xsv",
+    "uv", "uvx", "python3", "pipx",
+    "node", "bun", "deno", "pnpm", "yarn", "npm",
+    "cargo", "rustc", "go", "zig", "swift", "ruby", "java",
+    "just", "make", "cmake", "ninja",
+    "ffmpeg", "ffprobe", "magick", "convert", "sox",
+    "pandoc", "pdftotext", "tesseract",
+    "docker", "podman", "kubectl", "gh",
+    "hyperfine", "perf", "samply", "flamegraph",
+    "curl", "wget", "rsync", "tree", "tmux",
+];
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Detect installed executables from [`NOTABLE_TOOLS`] via `PATH` without spawning processes.
+pub fn available_cli_tools() -> String {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return String::new();
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    let mut found = Vec::new();
+    for name in NOTABLE_TOOLS {
+        if dirs.iter().any(|d| is_executable_file(&d.join(name))) {
+            found.push(*name);
+        }
+    }
+    found.join(", ")
+}
+
+/// Read the current git branch (or short detached commit hash) directly from `.git/HEAD`
+/// without spawning `git`.
+fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let head_path = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            // Worktree or submodule: `.git` is `gitdir: <path>`.
+            let raw = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                std::path::PathBuf::from(gitdir)
+            } else {
+                dir.join(gitdir)
+            };
+            resolved.join("HEAD")
+        } else {
+            cur = dir.parent();
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let head = head.trim();
+        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+            return Some(branch.to_owned());
+        }
+        if let Some(ref_name) = head.strip_prefix("ref: ") {
+            return Some(ref_name.to_owned());
+        }
+        if head.len() >= 7 {
+            return Some(head[..7].to_owned());
+        }
+        return None;
+    }
+    None
+}
+
 /// The one line about manner, and it is a fact, not an instruction: Astra goes silent for dozens
 /// of calls because nothing tells it anyone is there. When and how to speak is left to it.
 pub const COMPANY: &str = "The user is here with you while you work, reading along as you go. \
@@ -259,6 +384,7 @@ pub fn developer_prompt(
     mcp_manifest: &str,
     system_override: Option<&str>,
     company: bool,
+    fence: crate::security::FenceMode,
 ) -> String {
     let mut out = String::new();
     if let Some(sys) = system_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -271,13 +397,26 @@ pub fn developer_prompt(
         out.push_str("\n\n");
     }
 
+    let fence_label = if fence.is_yolo() { "yolo" } else { "standard" };
+    let git_line = detect_git_branch(cwd)
+        .map(|b| format!("git: {b}\n"))
+        .unwrap_or_default();
+    let tools = available_cli_tools();
+    let tools_line = if tools.is_empty() {
+        String::new()
+    } else {
+        format!("notable_tools: {tools}\n")
+    };
     out.push_str(&format!(
-        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n</environment>\n",
+        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n{}{}credential_fence: {}\n</environment>\n",
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         chrono::Local::now().format("%Y-%m-%d"),
         resolve_shell(),
+        git_line,
+        tools_line,
+        fence_label,
     ));
 
     for (path, text) in &workspace.instruction_files {

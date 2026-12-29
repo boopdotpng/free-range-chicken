@@ -24,6 +24,8 @@ dirs = "6"
 eventsource-stream = "0.2.3"
 futures-util = "0.3"
 globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 hex = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

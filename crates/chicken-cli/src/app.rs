@@ -27,10 +27,12 @@ use crate::ui::jobs::JobLog;
 use crate::ui::models::ModelList;
 use crate::ui::picker::ResumeOverlay;
 use crate::ui::preview::ImagePreview;
+use crate::ui::question::QuestionPrompt;
 use crate::ui::queue::QueueLines;
 use crate::ui::stats::StatsPanel;
 use crate::ui::status::StatusLine;
 use crate::ui::transcript::TranscriptView;
+use crate::ui::usage::{UsageFetch, UsagePanel};
 use crate::ui::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use anyhow::Result;
 use chicken_core::engine::{Engine, EngineHandle, TurnReport, Wakeup};
@@ -148,6 +150,8 @@ pub struct App {
     agent_panes: HashMap<String, Pane>,
     /// Persistent subagent dock underneath the prompt (`main` + every chick).
     dock: AgentDock,
+    /// Active interactive question prompt from the `ask` tool (replaces composer while open).
+    question: Option<QuestionPrompt>,
     overlay: Option<Box<dyn Overlay>>,
     gallery: Gallery,
     handle: EngineHandle,
@@ -196,6 +200,10 @@ pub struct App {
     title_requested: bool,
     /// Delivers generated titles from the background `gpt-6-luna` task.
     title_tx: mpsc::UnboundedSender<String>,
+    /// Shared live subscription usage fetch state for `/usage`.
+    account_usage: Arc<Mutex<UsageFetch>>,
+    /// Signals a redraw when a background `/usage` fetch completes.
+    usage_tx: mpsc::UnboundedSender<()>,
     /// Whether live macOS appearance polling should auto-switch light/dark theme.
     follow_os_theme: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -301,6 +309,7 @@ impl App {
             term,
             stack,
             dock,
+            question,
             overlay,
             gallery,
             details,
@@ -364,8 +373,14 @@ impl App {
             };
             let mut queue = QueueLines;
             // Above composer: queued steers and `/` menu (0 rows when inactive).
-            // Below composer: status/footer bar, then the persistent subagent dock (0 rows if none).
-            let mut bottom: [&mut dyn Component; 5] = [&mut queue, menu, composer, status, dock];
+            // While an `ask` question is active, it cleanly takes the composer's slot.
+            // Below composer/question: status/footer bar, then the persistent subagent dock.
+            let mut bottom: Vec<&mut dyn Component> = if let Some(q) = question.as_mut() {
+                vec![q, status, dock]
+            } else {
+                vec![&mut queue, menu, composer, status, dock]
+            };
+            let status_idx = bottom.len() - 2;
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
             let used = heights.iter().sum::<u16>().min(area.height);
             let main = Rect::new(area.x, area.y, area.width, area.height - used);
@@ -380,7 +395,7 @@ impl App {
             let mut y = main.bottom();
             for (idx, (c, h)) in bottom.iter_mut().zip(&heights).enumerate() {
                 let h = (*h).min(area.bottom() - y);
-                if idx == 3 && h > 0 {
+                if idx == status_idx && h > 0 {
                     bottom_row = Some(y);
                     // Reserve the badge before laying out status, even on a narrow terminal.
                     footer.render(Rect::new(area.x, y, area.width, 1), canvas, &cx);
@@ -526,6 +541,21 @@ impl App {
         if let AgentEvent::ModelRequestStarted { .. } = &ev {
             let slug = self.handle.model().slug;
             self.root().confirm_model(&slug);
+        }
+        match &ev {
+            AgentEvent::QuestionRequested { id, questions } => {
+                self.dock.focused = false;
+                self.question = Some(QuestionPrompt::new(id.clone(), questions.clone()));
+                if !self.focused {
+                    let _ = self.term.notify("chicken has a question for you");
+                }
+            }
+            AgentEvent::QuestionAnswered { id, .. } => {
+                if self.question.as_ref().is_some_and(|q| q.id == *id) {
+                    self.question = None;
+                }
+            }
+            _ => {}
         }
         self.root().apply(&ev);
         self.dirty = true;
@@ -684,6 +714,31 @@ impl App {
         }
     }
 
+    /// `/usage` opens the usage & subscription limits panel and triggers a fresh live fetch.
+    fn usage_command(&mut self) {
+        self.refresh_account_usage();
+        self.overlay = Some(Box::new(UsagePanel::new(self.account_usage.clone())));
+    }
+
+    fn refresh_account_usage(&mut self) {
+        if !self.persist {
+            *self.account_usage.lock().unwrap() = UsageFetch::Demo;
+            return;
+        }
+        *self.account_usage.lock().unwrap() = UsageFetch::Loading;
+        let slot = self.account_usage.clone();
+        let http = self.http.clone();
+        let tx = self.usage_tx.clone();
+        tokio::spawn(async move {
+            let next = match chicken_core::usage::fetch_account_usage(&http).await {
+                Ok(u) => UsageFetch::Ready(u),
+                Err(e) => UsageFetch::Failed(format!("{e:#}")),
+            };
+            *slot.lock().unwrap() = next;
+            let _ = tx.send(());
+        });
+    }
+
     /// A known slash command, at any time. `/compact` and `/new` need the engine between turns.
     fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
         let running = self.root().is_running();
@@ -706,6 +761,7 @@ impl App {
             }
             "/resume" => self.resume_command(),
             "/stats" => self.overlay = Some(Box::new(StatsPanel)),
+            "/usage" => self.usage_command(),
             "/theme" => self.theme_command(args),
             "/copy" => self.copy_command(args),
             "/voice" => self.toggle_recording(),
@@ -981,6 +1037,11 @@ impl App {
                     self.show_toast(format!("Effort: {}", clamped.as_wire()));
                 }
             }
+            Action::AnswerQuestion { id, response } => {
+                self.question = None;
+                self.handle.answer_question(&id, response);
+            }
+            Action::RefreshUsage => self.refresh_account_usage(),
             Action::Back => {
                 if self.overlay.take().is_none() && self.stack.len() > 1 {
                     self.select_main();
@@ -1017,6 +1078,13 @@ impl App {
             Event::Paste(s) => {
                 self.quit_until = None;
                 self.selection = None;
+                if self.overlay.is_none()
+                    && let Some(q) = &mut self.question
+                    && q.paste(&s)
+                {
+                    self.dirty = true;
+                    return Next::Stay;
+                }
                 self.paste(&s);
                 return Next::Stay;
             }
@@ -1095,6 +1163,14 @@ impl App {
                                 }
                             }
                         }
+                        // Click on an active `ask` question card.
+                        if let Some(q) = &mut self.question {
+                            match q.click(m.column, m.row) {
+                                Outcome::Act(a) => return self.act(a),
+                                Outcome::Handled => return Next::Stay,
+                                Outcome::Ignored => {}
+                            }
+                        }
                         // Click on the persistent subagent dock below the prompt.
                         match self.dock.click(m.row) {
                             Outcome::Act(a) => return self.act(a),
@@ -1141,6 +1217,9 @@ impl App {
                         if let Some(id) = self.pane().transcript.job_at(m.row) {
                             let id = id.to_owned();
                             return self.act(Action::OpenJob(Some(id)));
+                        }
+                        if self.pane().transcript.toggle_image_at(m.column, m.row) {
+                            return Next::Stay;
                         }
                         if let Some((label, path)) =
                             self.pane().transcript.image_at(m.column, m.row)
@@ -1277,6 +1356,7 @@ impl App {
             term,
             stack,
             dock,
+            question,
             overlay,
             gallery,
             details,
@@ -1311,6 +1391,7 @@ impl App {
         };
         match overlay {
             Some(o) => o.key(key, &cx),
+            None if question.is_some() => question.as_mut().unwrap().key(key, &cx),
             None if dock.focused => dock.key(key, &cx),
             None => {
                 pane.menu.draft.clone_from(&pane.composer.model.draft.text);
@@ -1616,6 +1697,7 @@ pub async fn chat(
     }
     let (loaded_tx, mut loaded) = mpsc::unbounded_channel();
     let (title_tx, mut titles) = mpsc::unbounded_channel();
+    let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
     let cwd = std::env::current_dir()?;
     let sid = engine.session_id().await;
     let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
@@ -1625,15 +1707,28 @@ pub async fn chat(
         root.transcript.pose = 0;
     }
     let restored = root.session.restore(engine.history());
+    if !opts.demo {
+        let (prior_usage, prior_calls) = chicken_core::session::load_session_usage(&opts.home, &sid);
+        if prior_calls > 0 {
+            root.session.seed_usage(prior_usage, prior_calls);
+        }
+    }
     root.composer.model.skip_images(restored);
     root.composer
         .model
         .skip_audio(voice::restored_audio(engine.history()));
+    handle.enable_question_ui();
+    let account_usage = Arc::new(Mutex::new(if opts.demo {
+        UsageFetch::Demo
+    } else {
+        UsageFetch::Loading
+    }));
     let mut app = App {
         term,
         stack: vec![root],
         agent_panes: HashMap::new(),
         dock: AgentDock::default(),
+        question: None,
         overlay: None,
         gallery: Gallery::new(loaded_tx),
         handle,
@@ -1664,6 +1759,8 @@ pub async fn chat(
         thread_title: saved_title,
         title_requested: false,
         title_tx,
+        account_usage,
+        usage_tx,
         follow_os_theme,
     };
     crate::ui::highlight::preload();
@@ -1701,6 +1798,9 @@ pub async fn chat(
                     Some(msg) = loaded.recv() => app.loaded(msg),
                     Some(title) = titles.recv() => {
                         app.thread_title = Some(title);
+                        app.dirty = true;
+                    }
+                    Some(()) = usage_rx.recv() => {
                         app.dirty = true;
                     }
                     Some(light) = theme_rx.recv() => {
@@ -1762,11 +1862,11 @@ pub async fn chat(
         let result = match start {
             Start::User(prompt, images, audio) => {
                 let run = engine.run_turn_media(&prompt, images, audio);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut usage_rx, &mut theme_rx).await?
             }
             Start::Wake(wake) => {
                 let run = engine.run_wakeup_turn(&wake);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut usage_rx, &mut theme_rx).await?
             }
         };
         let Some(result) = result else { return Ok(Exit::Quit) };
@@ -1785,6 +1885,7 @@ async fn drive(
     events: &mut mpsc::UnboundedReceiver<AgentEvent>,
     loaded: &mut mpsc::UnboundedReceiver<Loaded>,
     titles: &mut mpsc::UnboundedReceiver<String>,
+    usage_rx: &mut mpsc::UnboundedReceiver<()>,
     theme_rx: &mut mpsc::UnboundedReceiver<bool>,
 ) -> Result<Option<Result<TurnReport>>> {
     let result = loop {
@@ -1827,6 +1928,9 @@ async fn drive(
             Some(msg) = loaded.recv() => app.loaded(msg),
             Some(title) = titles.recv() => {
                 app.thread_title = Some(title);
+                app.dirty = true;
+            }
+            Some(()) = usage_rx.recv() => {
                 app.dirty = true;
             }
             Some(light) = theme_rx.recv() => {
