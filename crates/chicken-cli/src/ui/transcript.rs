@@ -3,7 +3,7 @@
 //! items that changed and draws the rows on screen.
 use super::blocks::{self, Laid};
 use super::theme::{accent, blend, dim, ink, muted};
-use super::{Canvas, Component, Cx, Link, Placement, live, stretch};
+use super::{Canvas, Component, Cx, Link, Placement, live};
 use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
 use chicken_view::activity::{StepKind, command_line};
@@ -53,11 +53,29 @@ fn fade_in(buf: &mut Buffer, rows: &[Rect], cx: &Cx) {
     }
 }
 
+/// True when item `i` is an intermediate `Voice::Aside` progress update that has been
+/// superseded by a final `Voice::Answer` in the same turn, so the settled default view reads
+/// cleanly as `(prompt)` → `(final response)`. Always visible live while working and under `Ctrl+O`.
+fn superseded_aside(items: &[chicken_view::Item], i: usize) -> bool {
+    if !matches!(items[i].block, Block::Assistant(_, chicken_view::Voice::Aside)) {
+        return false;
+    }
+    for it in &items[i + 1..] {
+        match it.block {
+            Block::Assistant(_, chicken_view::Voice::Answer) => return true,
+            Block::User(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 struct Cached {
     rev: u64,
     /// Gallery state for image items, so a finished decode re-lays them out.
     tag: u8,
     expanded: bool,
+    streaming: bool,
     /// Generation of `expanded_images` when this item was laid out.
     img_gen: u64,
     laid: Laid,
@@ -67,7 +85,6 @@ pub struct TranscriptView {
     cache: Vec<Option<Cached>>,
     width: usize,
     details: bool,
-    focus: bool,
     light: bool,
     /// Rows scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
@@ -108,7 +125,6 @@ impl TranscriptView {
             cache: Vec::new(),
             width: 0,
             details: false,
-            focus: false,
             light: super::theme::is_light(),
             scroll: 0,
             rows: None,
@@ -224,19 +240,30 @@ impl TranscriptView {
         self.cache.resize_with(items.len(), || None);
         let mut total = 0;
         for (i, item) in items.iter().enumerate() {
+            if !cx.details && superseded_aside(items, i) {
+                self.cache[i] = None;
+                continue;
+            }
             let tag = match &item.block {
                 Block::Image(img) => cx.gallery.tag(&img.path),
                 _ => 0,
             };
             let expanded = cx.details ^ self.toggled.contains(&i);
-            // The open block also depends on the current turn. Only its header
-            // changes on a pure animation tick, and that's painted separately below.
-            let open = cx.session.open_stretch() == Some(i);
-            let rev = if open { cx.session.rev() } else { item.rev };
+            let streaming = cx.session.is_running()
+                && cx.session.prose_rev().is_some()
+                && i + 1 == items.len()
+                && matches!(item.block, Block::Assistant(..));
+            let open = cx.session.open_stretch() == Some(i) || streaming;
+            let rev = if cx.session.open_stretch() == Some(i) {
+                cx.session.rev()
+            } else {
+                item.rev
+            };
             let stale = self.cache[i].as_ref().is_none_or(|c| {
                 c.rev != rev
                     || c.tag != tag
                     || c.expanded != expanded
+                    || c.streaming != streaming
                     || c.laid.volatile
                     || (!c.laid.images.is_empty() && c.img_gen != self.img_gen)
                     || c.laid
@@ -262,6 +289,7 @@ impl TranscriptView {
                     rev,
                     tag,
                     expanded,
+                    streaming,
                     img_gen: self.img_gen,
                     laid,
                 });
@@ -369,18 +397,13 @@ impl Component for TranscriptView {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
         let width = area.width.saturating_sub(2 * TRANSCRIPT_MARGIN) as usize;
         let light = super::theme::is_light();
-        if width != self.width
-            || cx.details != self.details
-            || cx.focus != self.focus
-            || light != self.light
-        {
+        if width != self.width || cx.details != self.details || light != self.light {
             self.width = width;
             if cx.details != self.details {
                 // Global Ctrl+O resets individual per-stretch overrides so all match.
                 self.toggled.clear();
             }
             self.details = cx.details;
-            self.focus = cx.focus;
             self.light = light;
             self.cache.clear();
             self.rows = None;
@@ -510,19 +533,7 @@ impl Component for TranscriptView {
                         .set_style(Rect::new(area.x, sy, area.width, 1), line.style);
                 }
                 let rect = Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1);
-                if li < cached.laid.receipt_rows
-                    && let Block::Stretch(st) = &item.block
-                    && !st.live()
-                    && let Some(glow) = stretch::glow(st, cx)
-                {
-                    let mut line = line.clone();
-                    for span in &mut line.spans {
-                        span.style.fg = span.style.fg.map(|c| stretch::warm(c, glow));
-                    }
-                    line.render(rect, canvas.buf);
-                } else {
-                    line.render(rect, canvas.buf);
-                }
+                line.render(rect, canvas.buf);
                 if fading == Some(i) && matches!(item.block, Block::Assistant(..)) {
                     prose_rows.push(rect);
                     end_shown = li + 1 == cached.laid.lines.len();
@@ -583,7 +594,6 @@ impl Component for TranscriptView {
                     cx.session,
                     open_stretch,
                     trouble,
-                    cx.focus,
                     width,
                     cx.now,
                     cx.reduced_motion,
@@ -624,7 +634,7 @@ mod tests {
         // With the bullet and indent, the last `t` in `context` lands in column 92.
         let message = HistoryItem::AssistantMessage {
             id: None,
-            phase: None,
+            phase: Some("final_answer".into()),
             text: "Yes. The footer already tracks context but hides it until 75%. I’d put a quiet `18% context` on the left.".into(),
         };
         let mut session = chicken_view::Session::new();
@@ -645,7 +655,6 @@ mod tests {
             gallery: &gallery,
             graphics: Graphics::Halfblocks,
             details: false,
-            focus: false,
             yolo: false,
             dock_focused: false,
             quit_armed: None,
@@ -706,5 +715,71 @@ mod tests {
         t.folded = true;
         let rows = t.steady(95, 5, true);
         assert_eq!(top(rows, &t), before);
+    }
+
+    #[test]
+    fn intermediate_progress_updates_collapse_once_final_answer_arrives() {
+        use chicken_core::types::AgentEvent;
+        let now = Instant::now();
+        let mut s = chicken_view::Session::new();
+        s.push_user("Fix the bug", vec![]);
+        s.begin_turn(now);
+        s.apply_at(
+            &AgentEvent::TextDone {
+                phase: Some("commentary".into()),
+                full: "Checking files.".into(),
+            },
+            now,
+        );
+        s.apply_at(
+            &AgentEvent::ToolCallStarted {
+                call_id: "c1".into(),
+                name: "read".into(),
+            },
+            now,
+        );
+        // While working (no final answer yet), progress updates remain visible.
+        assert!(!superseded_aside(&s.items, 1));
+
+        // Once the final answer arrives, earlier progress updates collapse in default view.
+        s.apply_at(
+            &AgentEvent::TextDone {
+                phase: Some("final_answer".into()),
+                full: "All fixed.".into(),
+            },
+            now,
+        );
+        assert!(superseded_aside(&s.items, 1));
+        assert!(!superseded_aside(&s.items, 3));
+
+        // An interrupted turn with no final answer keeps its progress update even after a later turn.
+        let mut s2 = chicken_view::Session::new();
+        s2.push_user("First", vec![]);
+        s2.begin_turn(now);
+        s2.apply_at(
+            &AgentEvent::TextDone {
+                phase: Some("commentary".into()),
+                full: "Halfway there.".into(),
+            },
+            now,
+        );
+        s2.apply_at(
+            &AgentEvent::TurnFinished {
+                elapsed_ms: 1000,
+                summary: String::new(),
+                cancelled: true,
+            },
+            now,
+        );
+        s2.push_user("Second", vec![]);
+        s2.begin_turn(now);
+        s2.apply_at(
+            &AgentEvent::TextDone {
+                phase: Some("final_answer".into()),
+                full: "Done.".into(),
+            },
+            now,
+        );
+        assert!(!superseded_aside(&s2.items, 1));
     }
 }

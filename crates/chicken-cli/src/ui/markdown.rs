@@ -43,6 +43,64 @@ pub fn render_with_images(
     render_inner(text, width, Some(gallery), Some(expanded_images), screen_height)
 }
 
+/// Auto-close trailing unclosed `**bold**` or `` `code` `` spans for live streaming blocks so
+/// slow token streams glide smoothly without flashing raw markdown punctuation.
+pub fn close_open_spans(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut in_fence = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+    }
+    if in_fence {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let tail = text.rsplit_once("\n\n").map_or(text, |(_, rest)| rest);
+    let mut in_code = false;
+    let mut in_bold = false;
+    let mut bold_start = 0usize;
+    let mut code_start = 0usize;
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                in_code = !in_code;
+                if in_code {
+                    code_start = i + 1;
+                }
+                i += 1;
+            }
+            _ if in_code => i += 1,
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'*' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                in_bold = !in_bold;
+                if in_bold {
+                    bold_start = i + 2;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut suffix = String::new();
+    if in_code && code_start < tail.len() {
+        suffix.push('`');
+    }
+    if in_bold && bold_start < tail.len() && !tail[bold_start..].trim().is_empty() {
+        suffix.push_str("**");
+    }
+    if suffix.is_empty() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        let mut owned = String::with_capacity(text.len() + suffix.len());
+        owned.push_str(text);
+        owned.push_str(&suffix);
+        std::borrow::Cow::Owned(owned)
+    }
+}
+
 fn render_inner(
     text: &str,
     width: usize,
@@ -718,5 +776,19 @@ mod tests {
             plain(&lines),
             ["See the docs (https://x.dev/d) or https://y.dev."]
         );
+    }
+
+    #[test]
+    fn closes_trailing_open_bold_and_code_spans_for_live_streaming() {
+        assert_eq!(close_open_spans("plain text"), "plain text");
+        assert_eq!(close_open_spans("see **bold text"), "see **bold text**");
+        assert_eq!(close_open_spans("run `cargo test"), "run `cargo test`");
+        assert_eq!(
+            close_open_spans("```rust\nlet x = `raw"),
+            "```rust\nlet x = `raw"
+        );
+        // Once closed, raw markers disappear completely when rendered.
+        let rendered = plain(&render(&close_open_spans("see **bold text"), 80));
+        assert_eq!(rendered, ["see bold text"]);
     }
 }

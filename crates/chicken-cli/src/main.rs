@@ -53,9 +53,6 @@ struct Cli {
     /// Include tool result previews.
     #[arg(short, long, global = true)]
     verbose: bool,
-    /// Start in focus mode (pure chat view, hiding tool activity and receipts).
-    #[arg(long, global = true)]
-    focus: bool,
     /// Disable local credential fence (allows reading/writing protected credential paths).
     #[arg(long, global = true)]
     yolo: bool,
@@ -295,7 +292,6 @@ async fn main() -> Result<ExitCode> {
         let (mut handle, mut events) = (handle, events);
         let mut is_resumed = cli.resume.is_some();
         loop {
-            let focus = cli.focus || (!cli.demo && settings::load(&home).focus.unwrap_or(false));
             let chat_opts = app::ChatOptions {
                 catalog: catalog.clone(),
                 home: home.clone(),
@@ -303,7 +299,6 @@ async fn main() -> Result<ExitCode> {
                 demo: cli.demo,
                 resumed: is_resumed,
                 verbose: cli.verbose,
-                focus,
             };
             // Carried into a new or resumed thread.
             let (model_now, effort_now, yolo_now) = (handle.model(), handle.settings().effort, handle.yolo());

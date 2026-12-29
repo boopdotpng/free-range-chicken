@@ -233,7 +233,6 @@ async fn stream_latency() {
         demo: true,
         resumed: false,
         verbose: false,
-        focus: false,
     };
     let (mut engine, handle, events) = Engine::new(opts).await.unwrap();
     crate::app::chat(&mut engine, handle, events, chat)

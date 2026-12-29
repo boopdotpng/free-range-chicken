@@ -44,8 +44,8 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         spans.push(Span::styled("yolo", failed()));
         spans.push(Span::styled(" · ", rule()));
     }
-    if cx.focus {
-        spans.push(Span::styled("focus", dim()));
+    if cx.details {
+        spans.push(Span::styled("details", dim()));
         spans.push(Span::styled(" · ", rule()));
     }
     let applied_fast = cx.session.applied.map(|a| a.fast);

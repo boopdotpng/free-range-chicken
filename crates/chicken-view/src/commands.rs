@@ -16,9 +16,9 @@ impl Command {
     }
 
     /// Enter in the menu runs it at once even though it takes arguments: alone is the usual
-    /// use (`/model` opens the picker, `/copy` copies the last reply, `/fast`, `/focus`, `/theme` toggle).
+    /// use (`/model` opens the picker, `/copy` copies the last reply, `/fast`, `/theme` toggle).
     pub fn runs_alone(&self) -> bool {
-        matches!(self.name, "/model" | "/copy" | "/fast" | "/focus" | "/loop" | "/theme" | "/yolo")
+        matches!(self.name, "/model" | "/copy" | "/fast" | "/loop" | "/theme" | "/yolo")
     }
 }
 
@@ -46,7 +46,6 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "/compact", args: "", about: "compact context now while keeping JS state" },
     Command { name: "/copy", args: "[N]", about: "copy the last reply (or the Nth last) as Markdown" },
     Command { name: "/fast", args: "on|off", about: "fast mode, billed higher; alone, toggle it" },
-    Command { name: "/focus", args: "on|off", about: "pure chat view, hiding tool activity and receipts" },
     Command { name: "/kill", args: "", about: "stop background commands" },
     Command { name: "/loop", args: "<time> <prompt> | stop", about: "repeat a prompt every 5m, 1h, 1h20m…" },
     Command { name: "/model", args: "", about: "pick model and effort" },
@@ -93,8 +92,8 @@ mod tests {
 
     #[test]
     fn filters_by_prefix_then_substring() {
-        assert_eq!(names("/f"), vec!["/fast", "/focus"]);
-        assert_eq!(names("/c"), vec!["/compact", "/copy", "/focus", "/voice"]);
+        assert_eq!(names("/f"), vec!["/fast"]);
+        assert_eq!(names("/c"), vec!["/compact", "/copy", "/voice"]);
         assert_eq!(names("/ST"), vec!["/stats", "/fast"]);
         assert_eq!(names("/kill"), vec!["/kill"]);
         assert!(names("/zzz").is_empty());

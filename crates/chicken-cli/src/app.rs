@@ -163,7 +163,6 @@ pub struct App {
     cwd: PathBuf,
     attachments: PathBuf,
     details: bool,
-    focus: bool,
     quit_until: Option<(char, Instant)>,
     /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
     quit_confirm: bool,
@@ -234,7 +233,6 @@ pub struct ChatOptions {
     pub demo: bool,
     pub resumed: bool,
     pub verbose: bool,
-    pub focus: bool,
 }
 
 impl App {
@@ -337,7 +335,6 @@ impl App {
             overlay,
             gallery,
             details,
-            focus,
             reduced_motion,
             mouse,
             stash,
@@ -384,7 +381,6 @@ impl App {
                 gallery,
                 graphics,
                 details: *details,
-                focus: *focus,
                 yolo,
                 dock_focused: dock.focused,
                 quit_armed,
@@ -689,7 +685,6 @@ impl App {
                 &crate::settings::Saved {
                     model: Some(self.handle.model().slug),
                     effort: Some(self.handle.settings().effort),
-                    focus: Some(self.focus),
                 },
             );
         }
@@ -910,7 +905,6 @@ impl App {
         match name {
             "/btw" => self.btw_command(args),
             "/fast" => self.fast_command(args),
-            "/focus" => self.focus_command(args),
             "/yolo" => self.yolo_command(args),
             "/model" => self.model_command(),
             "/new" => {
@@ -1083,25 +1077,6 @@ impl App {
                 Tone::Muted,
             ),
         }
-    }
-
-    /// `/focus` toggles focus mode (zero receipts, pure chat + live `Working`); `/focus on|off`.
-    fn focus_command(&mut self, arg: &str) {
-        let next = match arg.trim().to_ascii_lowercase().as_str() {
-            "" => !self.focus,
-            "on" => true,
-            "off" => false,
-            _ => {
-                self.note(
-                    format!("Unknown “{arg}” · /focus, /focus on or /focus off"),
-                    Tone::Muted,
-                );
-                return;
-            }
-        };
-        self.focus = next;
-        self.remember();
-        self.show_toast(if next { "Focus mode on" } else { "Focus mode off" });
     }
 
     /// `/yolo` toggles the local credential fence mid-session; `/yolo on|off`.
@@ -1740,7 +1715,6 @@ impl App {
             overlay,
             gallery,
             details,
-            focus,
             reduced_motion,
             mouse,
             stash,
@@ -1757,7 +1731,6 @@ impl App {
             gallery,
             graphics: term.graphics(),
             details: *details,
-            focus: *focus,
             yolo,
             dock_focused: dock.focused,
             quit_armed: None,
@@ -2138,7 +2111,6 @@ pub async fn chat(
         attachments: session_attachments(&sid),
         cwd,
         details: opts.verbose,
-        focus: opts.focus,
         quit_until: None,
         quit_confirm: false,
         reduced_motion,

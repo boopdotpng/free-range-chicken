@@ -5,6 +5,8 @@ use std::time::Duration;
 
 /// A phase label stays at least this long, so sub-second reasoning doesn't flicker.
 pub const PHASE_HOLD: Duration = Duration::from_millis(300);
+/// Bytes within this long count as streaming: the frontier's light sweep runs only then.
+pub const STREAMING_WINDOW: Duration = Duration::from_millis(400);
 /// Consecutive failed steps before the stretch is flagged as in trouble.
 pub const TROUBLE_STREAK: usize = 3;
 /// Between the parts of a settled stretch's summary.

@@ -62,10 +62,8 @@ pub struct Cx<'a> {
     pub model: &'a ModelInfo,
     pub gallery: &'a Gallery,
     pub graphics: Graphics,
-    /// Ctrl+O: every step of each stretch, and job commands.
+    /// Ctrl+O: every step of each stretch, intermediate progress updates, and job commands.
     pub details: bool,
-    /// `/focus`: hide tool storylines and settled receipts, leaving pure conversation + live `Working`.
-    pub focus: bool,
     /// `--yolo` / `/yolo`: local sandbox and internet fence disabled.
     pub yolo: bool,
     /// Keyboard focus is currently in the subagent dock below the composer.

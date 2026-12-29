@@ -186,6 +186,8 @@ pub struct Turn {
     pub tokens: u64,
     /// Streamed bytes of the current model call, as a live estimate.
     pub streamed_bytes: usize,
+    /// When the model last streamed anything (prose, tool input, a reasoning summary).
+    pub last_byte: Option<Instant>,
 }
 
 impl Turn {
@@ -197,6 +199,7 @@ impl Turn {
             shown_since: now,
             tokens: 0,
             streamed_bytes: 0,
+            last_byte: None,
         }
     }
 
@@ -229,6 +232,12 @@ impl Turn {
 
     pub fn streamed_tokens(&self) -> u64 {
         self.tokens + self.streamed_bytes as u64 / 4
+    }
+
+    /// Whether bytes are arriving right now, as opposed to waiting on the server.
+    pub fn streaming(&self, now: Instant) -> bool {
+        self.last_byte
+            .is_some_and(|t| now.saturating_duration_since(t) < crate::tuning::STREAMING_WINDOW)
     }
 }
 
@@ -699,7 +708,7 @@ impl Session {
                 }
             }
             TextDelta { delta, phase } => {
-                self.count(delta.len());
+                self.count(delta.len(), now);
                 self.voice = Voice::from_phase(phase.as_deref());
                 if let Some(chunk) = self.text_chunks.push(delta, now) {
                     self.append_text(&chunk, now);
@@ -717,10 +726,10 @@ impl Session {
                 }
             }
             // Reasoning summaries aren't shown; they only feed the live token estimate.
-            ReasoningSummaryDelta { delta, .. } => self.count(delta.len()),
+            ReasoningSummaryDelta { delta, .. } => self.count(delta.len(), now),
             ReasoningSummaryDone { .. } => {}
             ToolInputDelta { call_id, delta } => {
-                self.count(delta.len());
+                self.count(delta.len(), now);
                 if let Some(args) = self.message_args.get_mut(call_id) {
                     args.push_str(delta);
                 }
@@ -1545,6 +1554,9 @@ impl Session {
                         UserSource::Human
                     };
                     let Some(block) = restored_input(source, text) else { continue };
+                    if matches!(block, Block::User(_)) {
+                        self.promote_final_answer();
+                    }
                     self.close_stretch(now);
                     self.push(block, true);
                     for image in imgs {
@@ -1704,6 +1716,7 @@ impl Session {
             }
         }
         self.close_stretch(now);
+        self.promote_final_answer();
         self.rev += 1;
         images
     }
@@ -1760,9 +1773,10 @@ impl Session {
         }
     }
 
-    fn count(&mut self, bytes: usize) {
+    fn count(&mut self, bytes: usize, now: Instant) {
         if let Some(turn) = &mut self.turn {
             turn.streamed_bytes += bytes;
+            turn.last_byte = Some(now);
         }
     }
 
@@ -1840,6 +1854,29 @@ impl Session {
     }
 
     /// End of turn: close the stretch; steps still open finished (or were interrupted).
+    fn promote_final_answer(&mut self) {
+        let mut target = None;
+        for (i, item) in self.items.iter().enumerate().rev() {
+            match &item.block {
+                Block::Assistant(_, Voice::Aside) => {
+                    target = Some(i);
+                    break;
+                }
+                Block::Assistant(_, Voice::Answer)
+                | Block::Stretch(_)
+                | Block::User(_)
+                | Block::Steer(_) => break,
+                _ => {}
+            }
+        }
+        if let Some(i) = target {
+            if let Block::Assistant(_, voice) = &mut self.items[i].block {
+                *voice = Voice::Answer;
+            }
+            self.touch(i);
+        }
+    }
+
     fn settle(&mut self, interrupted: bool, now: Instant) {
         self.end_prose(now);
         if let Some(i) = self.stretch
@@ -1855,6 +1892,9 @@ impl Session {
             }
         }
         self.close_stretch(now);
+        if !interrupted {
+            self.promote_final_answer();
+        }
         self.calls.clear();
         self.code_steps.clear();
         self.activities.clear();

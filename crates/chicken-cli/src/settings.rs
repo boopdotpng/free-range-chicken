@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 pub struct Saved {
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
-    pub focus: Option<bool>,
 }
 
 fn path(home: &Path) -> PathBuf {
@@ -28,7 +27,6 @@ pub fn load(home: &Path) -> Saved {
             .as_str()
             .and_then(ReasoningEffort::from_str_loose)
             .filter(ReasoningEffort::is_api_level),
-        focus: v["focus"].as_bool(),
     }
 }
 
@@ -44,9 +42,6 @@ pub fn save(home: &Path, saved: &Saved) {
     }
     if let Some(e) = saved.effort {
         v["effort"] = json!(e.as_wire());
-    }
-    if let Some(f) = saved.focus {
-        v["focus"] = json!(f);
     }
     let _ = std::fs::create_dir_all(home);
     if let Ok(s) = serde_json::to_string_pretty(&v) {
@@ -66,7 +61,6 @@ mod tests {
         let saved = Saved {
             model: Some("gpt-6.2-sol".into()),
             effort: Some(ReasoningEffort::Xhigh),
-            focus: Some(true),
         };
         save(dir.path(), &saved);
         assert_eq!(load(dir.path()), saved);

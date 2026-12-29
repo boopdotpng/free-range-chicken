@@ -68,8 +68,13 @@ pub fn layout(
         Block::User(text) => paper("❯ ", text, width),
         Block::Steer(text) => paper("↳ ", text, width),
         Block::Assistant(text, voice) => {
+            let shown = if open {
+                markdown::close_open_spans(text)
+            } else {
+                std::borrow::Cow::Borrowed(text.as_str())
+            };
             let (md_lines, md_images) = markdown::render_with_images(
-                text,
+                &shown,
                 width.saturating_sub(2),
                 gallery,
                 expanded_images,
@@ -98,22 +103,11 @@ pub fn layout(
             hanging("● ", Style::new().fg(dot), md_lines)
         }
         Block::Stretch(st) => {
-            let s = stretch::layout(
-                st,
-                cx.session,
-                open,
-                width,
-                expanded,
-                cx.focus,
-                cx.now,
-                cx.reduced_motion,
-            );
+            let s = stretch::layout(st, cx.session, width, expanded);
             laid.trouble = s.trouble;
-            laid.volatile = s.pulsing;
             laid.agents = s.agents;
             laid.jobs = s.jobs;
             laid.image_rows = s.image_rows;
-            laid.receipt_rows = s.receipt_rows;
             s.lines
         }
         Block::Status { text, failed } => {
@@ -167,9 +161,6 @@ pub fn layout(
             prefixed("", "", &[Span::styled(text.clone(), color)], width)
         }
         Block::Divider { text, detail } => {
-            if cx.focus && !cx.details {
-                return laid;
-            }
             let dim = Style::new().fg(super::theme::dim());
             let mut lines = prefixed("── ", "   ", &[Span::styled(text.clone(), dim)], width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {

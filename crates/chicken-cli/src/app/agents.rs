@@ -101,7 +101,6 @@ impl App {
             gallery: &self.gallery,
             graphics: self.term.graphics(),
             details: self.details,
-            focus: self.focus,
             yolo: self.handle.yolo(),
             dock_focused: true,
             quit_armed: None,
