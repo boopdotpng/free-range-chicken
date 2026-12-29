@@ -758,9 +758,84 @@ pub fn describe_command(command: &str) -> (StepKind, String, String) {
         }
     }
     match best.map(|(_, k, t, s)| (k, t, s)).or(fallback) {
-        Some((kind, target, seg)) => (kind, target, tidy_segment(seg)),
+        Some((kind, target, seg)) => {
+            let shown = display_command(inner);
+            (kind, target, if shown.is_empty() { tidy_segment(seg) } else { shown })
+        }
         None => (StepKind::Run, String::new(), one_line(command, 200)),
     }
+}
+
+/// A compound command as a person would read it: every segment that does something, in
+/// order and with its connector, minus leading `cd`/`export` setup, env assignments, `2>&1`
+/// and trailing `| tail` / `| head`. Astra chains reads, searches and checks into one call,
+/// so showing only the headline segment would hide most of what ran.
+fn display_command(inner: &str) -> String {
+    let base = inner.as_ptr() as usize;
+    let mut out = String::new();
+    let mut prev_end = 0;
+    let mut leading = true;
+    for seg in split_segments(inner) {
+        let start = seg.as_ptr() as usize - base;
+        let sep = inner[prev_end..start].trim();
+        prev_end = start + seg.len();
+        if leading && is_setup_segment(seg) {
+            continue;
+        }
+        leading = false;
+        let shown = display_segment(seg);
+        if shown.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(match sep {
+                "&&" => " && ",
+                "||" => " || ",
+                _ => "; ",
+            });
+        }
+        out.push_str(&shown);
+    }
+    out
+}
+
+/// `cd repo`, `export X=1`, `set -e`, `d=$(mktemp -d)`: setup before the real work.
+fn is_setup_segment(seg: &str) -> bool {
+    let words: Vec<&str> = shell_words(seg).into_iter().skip_while(|w| is_env_assign(w)).collect();
+    match words.first() {
+        None => true,
+        Some(w) => matches!(*w, "cd" | "pushd" | "export" | "set" | "unset" | "source" | "." | ":"),
+    }
+}
+
+/// One segment without what only shapes the model's view of the output.
+fn display_segment(seg: &str) -> String {
+    let mut stages = split_pipes(seg);
+    while stages.len() > 1 {
+        let last_words = strip_shell_keywords(shell_words(stages.last().expect("non-empty")));
+        if !matches!(last_words.first().copied(), Some("head" | "tail" | "cat")) {
+            break;
+        }
+        stages.pop();
+    }
+    stages
+        .into_iter()
+        .enumerate()
+        .map(|(i, st)| {
+            let mut words = shell_words(st);
+            if i == 0 {
+                let assigns = words.iter().take_while(|w| is_env_assign(w)).count();
+                // A bare assignment is a command of its own; keep it.
+                if assigns < words.len() {
+                    words.drain(..assigns);
+                }
+            }
+            words.retain(|w| !matches!(*w, "2>&1" | "2>/dev/null"));
+            words.join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Display form of an activity target for a step of this kind.
@@ -1317,6 +1392,19 @@ mod tests {
         );
         assert_eq!(d("cat log.json | jq .errors | head -3"), "cat log.json | jq .errors");
         assert_eq!(d("python3 - <<'PY'\nimport os\nprint(1)\nPY"), "python3 - <<'PY'");
+        // Every segment that does something stays, with its connector.
+        assert_eq!(
+            d("ls -la; git status --short; rg -n -i 'carton'"),
+            "ls -la; git status --short; rg -n -i 'carton'"
+        );
+        assert_eq!(
+            d("cd crates/x; export FOO=1; cargo test --lib && git diff --check 2>&1 | tail -3"),
+            "cargo test --lib && git diff --check"
+        );
+        assert_eq!(
+            d("for f in src/*; do echo \"--- $f\"; cat \"$f\"; done; bash tests/run.sh"),
+            "for f in src/*; do echo \"--- $f\"; cat \"$f\"; done; bash tests/run.sh"
+        );
         assert!(is_check("cargo test") && is_check("pytest") && is_check("run-tests.sh"));
         assert!(!is_check("latest.json") && !is_check("git status"));
     }
