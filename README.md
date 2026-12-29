@@ -9,7 +9,7 @@ This is my attempt at fixing it. We treat your models like free range chickens o
 
 `chicken` is aimed entirely to solve all the terrible things about GPT 6.3 Astra. OpenAI thankfully allows you to use their model outside of codex, and we can finetune this harness specifically for that model's behaviors. If you read codex's system prompts and instructions for 6.3 Astra, you'll see how OpenAI tried to work around the model's laziness, poor discipline, and uncommunicative behavior purely by adding thousands of lines of system prompts telling the model to not do so. 
 
-**Backend first.** The fullscreen terminal client is an early prototype. [FINDINGS.md](FINDINGS.md) covers the audits, Astra behaviors and renderer experiments. [SPEC.md](SPEC.md) defines the target behavior and how we’ll test it.
+**Backend first.** The fullscreen terminal client is an early prototype. [Harness design](docs/design.md) pairs the audit findings with the decisions they informed and the tests we use to check them.
 
 ## try it
 
@@ -31,10 +31,10 @@ Thread files live under `~/.chicken/sessions/<id>/` (or `$CHICKEN_HOME/sessions/
 - Facts, not instructions: the model is told its environment, project instructions (`AGENTS.md`/`CLAUDE.md`) and tool docs, never how to work. One of those facts is that you are there, reading along, and like hearing from it. No built-in web search, plugins, skills or bundled MCP servers. Project-configured MCP tools load on demand.
 - No mandatory Code Mode. The default is `read`, `bash`, `edit`, `agent`, `message`, `handoff` (plus `mcp` when configured) and persistent JavaScript `code` for bulk work.
 - No adaptive reasoning. You choose the effort; `high` is the default.
-- Automatic compaction keeps long sessions running: the server's own compaction is prepared in the background and swapped in instantly, with the user's words carried verbatim and the full transcript on disk. No built-in memory. Any model in the account's catalog can be picked (`/model`); context limits follow the model. Diagnostics stay local.
+- [Automatic compaction](docs/design.md#context-and-handoff) prepares a summary in the background. Chicken carries the original request and recent messages forward, with links to the full text on disk. No built-in memory. Pick any model in the account's catalog with `/model`; context limits follow the model. Diagnostics stay local.
 
 ## claude code did a lot of things right
 
 Three reads look like one line that changes from “Reading 3 files…” to “Read 3 files.” The reads actually start while the model is still generating. You can type through the whole thing without the prompt jumping around.
 
-That’s [what we want to borrow](FINDINGS.md#claude-codes-renderer-what-to-yoink): a scrollable fullscreen transcript, stable Markdown, grouped activity you can expand, and a composer that stays responsive. A steer should reach the current task, a follow-up should wait, and stopping the foreground shouldn’t kill detached work.
+That’s [what we want to borrow](docs/design.md#terminal-and-steering): a scrollable fullscreen transcript, stable Markdown, grouped activity you can expand, and a composer that stays responsive. A steer should reach the current task, a follow-up should wait, and stopping the foreground shouldn’t kill detached work.

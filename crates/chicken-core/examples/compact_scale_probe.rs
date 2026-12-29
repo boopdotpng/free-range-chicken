@@ -20,7 +20,7 @@ use std::time::Instant;
 
 fn collect_repo_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for top in ["SPEC.md", "FINDINGS.md", "README.md", "Cargo.lock"] {
+    for top in ["docs/design.md", "README.md", "Cargo.lock"] {
         let p = root.join(top);
         if p.is_file() {
             files.push(p);
