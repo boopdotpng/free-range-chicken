@@ -376,27 +376,28 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                 }
             }
             Outcome::Writing => {
-                spans.push(Span::styled(format!("{:<7} ", "writing"), ACCENT));
-                let kind_noun = match step.kind() {
+                // Reserve "writing" for final prose; tool-argument streaming uses the step's verb.
+                let verb = match step.kind() {
+                    StepKind::Edit => "edit",
                     StepKind::Read => "read",
                     StepKind::Search => "search",
-                    StepKind::Edit => "edit",
                     StepKind::Run if step.tool == "code" => "js",
-                    StepKind::Run => "command",
+                    StepKind::Run => "run",
                     StepKind::Agent => "chick",
                     StepKind::Message => "message",
                     StepKind::Mcp => "mcp",
                     StepKind::Wait | StepKind::Other => "call",
                 };
+                spans.push(Span::styled(format!("{verb:<7} "), ACCENT));
                 if let Some(target) = &step.preview_target {
-                    let target = if step.kind() == StepKind::Message {
+                    let shown = if step.kind() == StepKind::Message {
                         tuning::chick_name(target)
                     } else {
                         target.clone()
                     };
-                    spans.push(Span::styled(format!("{kind_noun} → {target}"), INK));
-                } else {
-                    spans.push(Span::styled(kind_noun, MUTED));
+                    spans.push(Span::styled(shown, INK));
+                } else if step.kind() == StepKind::Run && step.tool != "code" {
+                    spans.push(Span::styled("command", MUTED));
                 }
             }
             _ => {

@@ -227,17 +227,25 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
         .map(|w| format!("{program} {}", w.trim_matches(['\'', '"'])))
         .unwrap_or_default();
     let file_arg = || {
-        words[1..]
-            .iter()
-            .find(|w| {
-                let t = w.trim_matches(['\'', '"']);
-                !t.is_empty()
-                    && !t.starts_with('-')
-                    && !t.starts_with('>')
-                    && !t.starts_with('<')
-                    && (t.contains('.') || t.contains('/'))
-            })
-            .map(|w| file_name(w.trim_matches(['\'', '"'])))
+        let mut iter = words[1..].iter();
+        while let Some(w) = iter.next() {
+            let t = w.trim_matches(['\'', '"']);
+            if matches!(t, "-c" | "-e" | "-m" | "--eval" | "-C") {
+                let _ = iter.next();
+                continue;
+            }
+            if !t.is_empty()
+                && !t.starts_with('-')
+                && !t.starts_with('>')
+                && !t.starts_with('<')
+                && !t.contains(char::is_whitespace)
+                && !t.chars().all(|c| c == '.')
+                && (t.contains('.') || t.contains('/'))
+            {
+                return Some(file_name(t));
+            }
+        }
+        None
     };
     let is_boiler = BOILERPLATE.contains(&program.as_str());
     if SEARCHERS.contains(&program.as_str()) || SEARCHERS.contains(&two.as_str()) {
@@ -256,14 +264,21 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
     {
         return Some((StepKind::Run, f, false));
     }
-    if SUBCOMMANDS.contains(&program.as_str())
-        && let Some(sub) = words
-            .iter()
-            .skip(1)
-            .map(|w| w.trim_matches(['\'', '"']))
-            .find(|w| !w.starts_with('-') && !w.is_empty())
-    {
-        return Some((StepKind::Run, format!("{program} {sub}"), false));
+    if SUBCOMMANDS.contains(&program.as_str()) {
+        let mut iter = words.iter().skip(1);
+        while let Some(w) = iter.next() {
+            let sub = w.trim_matches(['\'', '"']);
+            if matches!(
+                sub,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--manifest-path" | "-p" | "--package"
+            ) {
+                let _ = iter.next();
+                continue;
+            }
+            if !sub.starts_with('-') && !sub.is_empty() && !sub.contains('/') {
+                return Some((StepKind::Run, format!("{program} {sub}"), false));
+            }
+        }
     }
     Some((StepKind::Run, program, is_boiler))
 }
