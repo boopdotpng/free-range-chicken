@@ -158,14 +158,15 @@ await handoff(note)                        // explicit context rollover
 
 Astra works in long silent stretches where the model, not the tools, is the wait ([measurements](FINDINGS.md#astras-working-rhythm)). The unit of activity display is therefore a **stretch**: everything between two assistant messages.
 
-- **Live:** one heading (a verb kept for the whole turn, and the turn's clock), then a storyline of rail, verb and target. Related steps fold into one row, older rows roll up into `earlier`, and the last row says what is happening now, with up to three lines of live output. Searches show their pattern and commands show the part that matters, without `cd` preambles or `| tail`.
+- **Live:** one heading (a pulsing sun and a clock kept for the whole turn), then a storyline of rail, verb and target. Related steps fold into one row, older rows roll up into `earlier`, and the last row names the current step with up to three lines of live output. Between steps the sun and clock keep going without a placeholder row or phase label. Searches show their pattern and commands show the part that matters, without `cd` preambles or `| tail`.
 - **Settled:** a quiet one-line receipt, by name and in order of consequence: files edited with `+N −M`, how commands ended (still-failing ones first), then what was looked at. Only checks (tests, builds, lints) earn a `✓`. A search with no matches is not a failure.
 - **Unfolded** (click, or Ctrl+O): every step in the same columns, with full commands.
 - **The model's words come first.** `●` marks only prose: gray for commentary, yolk for the final answer.
 - **The page holds still.** Rows freed when a stretch folds are held as blanks for the next prose to fill, and a scrolled reader keeps their place.
-- After repeated failures the heading turns red for the user; nothing is sent to the model.
+- After repeated failures the sun turns red for the user; nothing is sent to the model.
+- **Bottom bar:** show measured context use on the left (click for `/stats`) when no notice, scroll hint or background work takes priority. Keep settings on the right.
 
-**Never shown: diffs.** Not inline, not on Ctrl+O. Read them in an editor. Also not shown by default: thinking blocks, turn receipts with stats, the model name, context and cache figures below 75%. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
+**Never shown: diffs.** Not inline, not on Ctrl+O. Read them in an editor. Also not shown by default: thinking blocks, turn receipts with stats, the default model name, cache figures. Kept from Claude Code: the anchored composer, the visible queue, image paste and preview, smooth scrolling, sentence-chunked streaming and Markdown. Labels and thresholds live in one module so they can be tuned after real use. Where this section conflicts with §6.1–6.3 below, this section wins.
 
 ### 6.1 Activity is a view of events
 

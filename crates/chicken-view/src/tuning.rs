@@ -30,20 +30,6 @@ pub fn spinner(elapsed: Duration) -> char {
 /// many fonts.
 pub const JOB_GLYPH: char = '~';
 
-/// What the chicken is up to: one per turn, kept from Enter to the last step so the live line
-/// never relabels itself. The honest phase (`thinking`, `running …`) is always shown beside it.
-const TURN_VERBS: [&str; 10] = [
-    "Foraging…", "Pecking…", "Scratching…", "Roaming…", "Rustling…", "Nesting…", "Strutting…",
-    "Ruffling…", "Clucking…", "Wandering…",
-];
-
-pub fn turn_verb(turn: usize) -> &'static str {
-    TURN_VERBS[turn % TURN_VERBS.len()]
-}
-
-/// A live header once steps keep failing.
-pub const TROUBLE_VERB: &str = "Struggling…";
-
 /// Newly committed prose warms up to full ink over this long.
 pub const INK_FADE: Duration = Duration::from_millis(420);
 /// A finished stretch's receipt glows, then cools to its resting color.
@@ -115,7 +101,7 @@ pub fn doing(kind: StepKind) -> &'static str {
 /// Leads each queued message above the composer.
 pub const QUEUE_GLYPH: char = '↳';
 /// Marks a queued message that waits for its own turn rather than joining this one.
-pub const QUEUE_NEXT_TURN: &str = "next turn · ";
+pub const QUEUE_NEXT_TURN: &str = "After this reply · ";
 /// Queued messages listed before `+N more`.
 pub const QUEUE_ROWS: usize = 4;
 /// Between the effort the last request used and the one the next will use.

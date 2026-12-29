@@ -1,6 +1,6 @@
 //! Right-aligned status badge on the 1-row bottom bar directly underneath the composer's
 //! bottom rule (matching Claude Code's placement, inset 2 cols so rounded corners never clip):
-//! context once >= 75%, `compacting…`, `⚡ fast` in yolk when on, pending model transitions,
+//! `compacting…`, `⚡ fast` in yolk when on, pending model transitions,
 //! and the effort dial (`◕ high`), or the quit prompt.
 use super::status::BOTTOM_INSET;
 use super::theme::{accent, dim, muted, rule, straw};
@@ -13,9 +13,6 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
-
-/// Show context use from here on.
-const CONTEXT_SHOWN_FROM: f64 = 0.75;
 
 #[derive(Default)]
 pub struct Footer {
@@ -42,16 +39,9 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         return vec![Span::styled("Press Ctrl+C again to quit", accent())];
     }
     let mut spans = Vec::new();
-    if let Some(u) = &cx.session.usage {
-        let window = cx.session.context_window.unwrap_or(cx.model.context_window).max(1);
-        let used = (u.input_tokens + u.output_tokens) as f64 / window as f64;
-        if used >= CONTEXT_SHOWN_FROM {
-            let color = if used >= 0.9 { accent() } else { muted() };
-            spans.push(Span::styled(format!("{:.0}% context", used * 100.), color));
-            spans.push(Span::styled(" · ", rule()));
-        }
-    }
-    if cx.session.compacting {
+    if cx.session.compacting
+        || cx.session.turn.as_ref().is_some_and(|t| t.shown == chicken_view::Phase::Compacting)
+    {
         spans.push(Span::styled(COMPACTING, dim()));
         spans.push(Span::styled(" · ", rule()));
     }

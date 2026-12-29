@@ -36,7 +36,7 @@ pub struct Laid {
     pub lines: Vec<Line<'static>>,
     /// (row, column, label, url) of a label to hyperlink.
     pub link: Option<(usize, usize, String, String)>,
-    /// A streak of failures overrides the live header's animation.
+    /// A streak of failures turns the sun red.
     pub trouble: bool,
     /// Child rows have independent clocks and heartbeats.
     pub volatile: bool,
@@ -52,7 +52,7 @@ pub struct Laid {
     pub images: Vec<ImageBox>,
 }
 
-/// `open`: this block is the session's open stretch, which shows the model's current phase.
+/// `open`: this block is the session's open stretch, which shows the current step.
 /// `expanded`: show full per-step breakdown for this block (global Ctrl+O or per-stretch click).
 pub fn layout(
     block: &Block,

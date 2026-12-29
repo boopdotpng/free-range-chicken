@@ -119,8 +119,6 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub started: Instant,
-    /// The live line's label for this whole turn.
-    pub verb: &'static str,
     phase: Phase,
     /// The phase on display and since when: changes are held for `PHASE_HOLD` so
     /// sub-second bursts don't flicker.
@@ -133,10 +131,9 @@ pub struct Turn {
 }
 
 impl Turn {
-    fn new(now: Instant, verb: &'static str) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             started: now,
-            verb,
             phase: Phase::Waiting,
             shown: Phase::Waiting,
             shown_since: now,
@@ -347,7 +344,6 @@ pub struct Session {
     /// Messages typed during the turn and not yet sent (the frontend pushes; events clear).
     pub queue: crate::controls::Queue,
     rev: u64,
-    turns: usize,
     text: Option<usize>,
     voice: Voice,
     /// The newest prose, oldest first, all in the last assistant block.
@@ -516,8 +512,7 @@ impl Session {
                     self.push(Block::Assistant(clean(full), self.voice), true);
                 }
             }
-            // Reasoning summaries aren't shown (the now-line says `thinking`); they only feed
-            // the live token estimate.
+            // Reasoning summaries aren't shown; they only feed the live token estimate.
             ReasoningSummaryDelta { delta, .. } => self.count(delta.len()),
             ReasoningSummaryDone { .. } => {}
             ToolInputDelta { call_id, delta } => {
@@ -863,7 +858,6 @@ impl Session {
                 );
                 self.note(text, Tone::Accent);
             }
-            // Rendered properly by the UI polish pass; until then compaction is silent.
             CompactionStarted { background } => self.compacting = *background,
             Compacted {
                 prev_transcript_path,
@@ -872,6 +866,7 @@ impl Session {
                 ..
             } => {
                 self.compacting = false;
+                self.usage = None;
                 self.end_prose(now);
                 let mut text = format!(
                     "context compacted · {} → fresh",
@@ -898,6 +893,7 @@ impl Session {
                 }
             }
             HandoffTriggered { .. } => {
+                self.usage = None;
                 self.end_prose(now);
                 self.note("Continued in a fresh thread", Tone::Muted);
             }
@@ -1185,8 +1181,7 @@ impl Session {
     pub fn begin_turn(&mut self, now: Instant) {
         self.rev += 1;
         self.context_full = false;
-        self.turn = Some(Turn::new(now, tuning::turn_verb(std::process::id() as usize + self.turns)));
-        self.turns += 1;
+        self.turn = Some(Turn::new(now));
     }
 
     pub fn push_user(&mut self, text: &str, images: Vec<ImageRef>) {

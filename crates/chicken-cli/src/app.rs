@@ -93,7 +93,7 @@ impl Pane {
             transcript: TranscriptView::new(banner),
             composer: ComposerView::default(),
             menu: CommandMenu::default(),
-            status: StatusLine,
+            status: StatusLine::default(),
             footer: Footer::default(),
             preview: ImagePreview::default(),
             agent: None,
@@ -339,7 +339,7 @@ impl App {
             };
             let mut queue = QueueLines;
             // Above composer: queued steers and `/` menu (0 rows when inactive).
-            // Below composer: unified 1-row bottom bar (status/jobs left, effort/fast/context right).
+            // Below composer: one row for status/context on the left and settings on the right.
             let mut bottom: [&mut dyn Component; 4] = [&mut queue, menu, composer, status];
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
             let used = heights.iter().sum::<u16>().min(area.height);
@@ -354,13 +354,15 @@ impl App {
                 let h = (*h).min(area.bottom() - y);
                 if idx == 3 && h > 0 {
                     bottom_row = Some(y);
+                    // Reserve the badge before laying out status, even on a narrow terminal.
+                    footer.render(Rect::new(area.x, y, area.width, 1), canvas, &cx);
+                    footer_cols = footer.hit_cols;
+                    let width = footer_cols.map_or(area.width, |(x, _)| x - area.x);
+                    c.render(Rect::new(area.x, y, width, h), canvas, &cx);
+                } else {
+                    c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
                 }
-                c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
                 y += h;
-            }
-            if let Some(br) = bottom_row {
-                footer.render(Rect::new(area.x, br, area.width, 1), canvas, &cx);
-                footer_cols = footer.hit_cols;
             }
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
             if let Some(o) = overlay {
@@ -737,23 +739,8 @@ impl App {
         let text = composer.expand(&raw);
         let has_images = !composer.images_in(&raw).is_empty();
         let has_audio = !composer.audio_in(&raw).is_empty();
-        if later {
-            self.root().queue.push(QueueKind::NextTurn, text);
-            self.followups.push_back(raw);
-        } else if has_images {
-            // Steers are text-only; keep the images by sending this as the next turn.
-            self.note(
-                format!("↳ Images can't join a running turn · next turn: {text}"),
-                Tone::Accent,
-            );
-            self.root().queue.push(QueueKind::NextTurn, text);
-            self.followups.push_back(raw);
-        } else if has_audio {
-            // Same rule for voice notes: held for the next turn.
-            self.note(
-                format!("↳ Audio can't join a running turn · next turn: {text}"),
-                Tone::Accent,
-            );
+        // Keep attachments and their text together. The queue shows when they'll be sent.
+        if later || has_images || has_audio {
             self.root().queue.push(QueueKind::NextTurn, text);
             self.followups.push_back(raw);
         } else if self.handle.steer(&text) {
@@ -1026,6 +1013,12 @@ impl App {
                                 && m.column < x1
                             {
                                 self.cycle_effort();
+                                return Next::Stay;
+                            }
+                            if let Some(cols) = &self.pane().status.context_cols
+                                && cols.contains(&m.column)
+                            {
+                                self.overlay = Some(Box::new(StatsPanel));
                                 return Next::Stay;
                             }
                             if self.pane().transcript.scroll > 0 {

@@ -10,8 +10,8 @@ use chicken_view::activity::{StepKind, classify_command};
 use chicken_view::format::{took, took_suffix};
 use chicken_view::stretch::{Beat, Step};
 use chicken_view::tuning::{self, FAILED_GLYPH, STORYLINE_BEATS};
-use chicken_view::{AgentStatus, Ink, Outcome, Session, Stretch, Turn};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use chicken_view::{AgentStatus, Ink, Outcome, Session, Stretch};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -59,7 +59,7 @@ pub fn layout(
     } else {
         receipt(st, session, width, now)
     };
-    let turn = session.turn.as_ref().filter(|_| live && open);
+    let current = st.current().filter(|_| live && open && session.turn.is_some());
     let mut image_rows = Vec::new();
     if live || expanded {
         let beats = if expanded {
@@ -79,11 +79,11 @@ pub fn layout(
                     .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
                 image_rows.push((lines.len(), label, path.clone()));
             }
-            let tail = turn.is_none() && i == last;
+            let tail = current.is_none() && i == last;
             lines.extend(beat_lines(beat, session, tail, expanded, width));
         }
-        if let Some(turn) = turn {
-            lines.extend(now_lines(st, turn, trouble, width));
+        if let Some(step) = current {
+            lines.extend(now_lines(st, step, trouble, width));
         }
     }
     let kids = children(st, session, width, now, reduced_motion);
@@ -148,22 +148,10 @@ pub fn warm(color: Color, glow: f64) -> Color {
     blend(color, sunlight(), glow * 0.8)
 }
 
-/// The live heading: `✷ Foraging… 34s`. One moving thing and one clock, which counts the whole
-/// turn and so never jumps back between steps.
+/// Keep the same sun and clock when the first step arrives.
 pub fn header(st: &Stretch, trouble: bool, cx: &Cx) -> Line<'static> {
-    let turn = cx.session.turn.as_ref();
-    let since = turn.map_or(st.started, |t| t.started);
-    let mut spans = if trouble {
-        vec![
-            Span::styled("● ", failed()),
-            Span::styled(tuning::TROUBLE_VERB, ink()).bold(),
-        ]
-    } else {
-        let verb = turn.map_or(tuning::turn_verb(0), |t| t.verb);
-        live::heading(verb, cx.now.saturating_duration_since(since), cx.reduced_motion)
-    };
-    spans.push(live::clock(since, cx.now));
-    Line::from(spans)
+    let since = cx.session.turn.as_ref().map_or(st.started, |t| t.started);
+    live::heading(since, cx.now, cx.reduced_motion, trouble)
 }
 
 fn earlier_line(summary: &str, width: usize) -> Line<'static> {
@@ -335,52 +323,48 @@ fn drafting(step: &Step) -> &'static str {
 
 /// The bottom live row (`└`) of an open stretch, plus up to 3 dim rolling output lines while a
 /// foreground command runs.
-fn now_lines(st: &Stretch, turn: &Turn, trouble: bool, width: usize) -> Vec<Line<'static>> {
+fn now_lines(st: &Stretch, step: &Step, trouble: bool, width: usize) -> Vec<Line<'static>> {
     let mut spans = vec![Span::styled("  └ ", accent())];
     let mut tail_lines: Vec<Line<'static>> = Vec::new();
-    if let Some(step) = st.current() {
-        let running = step.outcome == Outcome::Running;
-        let verb = if running { tuning::doing(step.kind()) } else { drafting(step) };
-        spans.push(Span::styled(format!("{verb:<VERB$}"), accent()));
-        let command = step.command.as_ref().filter(|_| step.kind() == StepKind::Run);
-        let what = command
-            .or(step.whats().last().filter(|t| !t.is_empty()))
-            .or(step.preview_target.as_ref());
-        match what {
-            Some(t) => {
-                let t = match step.kind() {
-                    StepKind::Agent | StepKind::Message => tuning::chick_name(t),
-                    StepKind::Search => quoted(t),
-                    _ => t.clone(),
-                };
-                spans.push(Span::styled(t, ink()));
-            }
-            None => spans.push(Span::styled("…", muted())),
+    let running = step.outcome == Outcome::Running;
+    let verb = if running { tuning::doing(step.kind()) } else { drafting(step) };
+    spans.push(Span::styled(format!("{verb:<VERB$}"), accent()));
+    let command = step.command.as_ref().filter(|_| step.kind() == StepKind::Run);
+    let what = command
+        .or(step.whats().last().filter(|t| !t.is_empty()))
+        .or(step.preview_target.as_ref());
+    match what {
+        Some(t) => {
+            let t = match step.kind() {
+                StepKind::Agent | StepKind::Message => tuning::chick_name(t),
+                StepKind::Search => quoted(t),
+                _ => t.clone(),
+            };
+            spans.push(Span::styled(t, ink()));
         }
-        if running {
-            let others = st.steps.iter().filter(|s| s.outcome == Outcome::Running).count() - 1;
-            if others > 0 {
-                spans.push(Span::styled(format!(" +{others}"), dim()));
-            }
-            for line in step.live_tail.iter().take(3) {
-                let row = vec![
-                    Span::raw(" ".repeat(RAIL + VERB)),
-                    Span::styled(line.clone(), dim()),
-                ];
-                tail_lines.push(Line::from(wrap::truncate(row, width)));
-            }
-        } else if let Some((add, del)) = step.live_diffstat {
-            // Edits and heredocs: watch the line counts climb.
-            if add > 0 {
-                spans.push(Span::styled(format!("  +{add}"), green()));
-            }
-            if del > 0 {
-                let gap = if add > 0 { " " } else { "  " };
-                spans.push(Span::styled(format!("{gap}−{del}"), failed()));
-            }
+        None => spans.push(Span::styled("…", muted())),
+    }
+    if running {
+        let others = st.steps.iter().filter(|s| s.outcome == Outcome::Running).count() - 1;
+        if others > 0 {
+            spans.push(Span::styled(format!(" +{others}"), dim()));
         }
-    } else {
-        spans.push(Span::styled(live::phase(turn), muted()));
+        for line in step.live_tail.iter().take(3) {
+            let row = vec![
+                Span::raw(" ".repeat(RAIL + VERB)),
+                Span::styled(line.clone(), dim()),
+            ];
+            tail_lines.push(Line::from(wrap::truncate(row, width)));
+        }
+    } else if let Some((add, del)) = step.live_diffstat {
+        // Edits and heredocs: watch the line counts climb.
+        if add > 0 {
+            spans.push(Span::styled(format!("  +{add}"), green()));
+        }
+        if del > 0 {
+            let gap = if add > 0 { " " } else { "  " };
+            spans.push(Span::styled(format!("{gap}−{del}"), failed()));
+        }
     }
     if trouble {
         spans.push(Span::styled("   ↵ steer · esc stop", dim()));
@@ -498,6 +482,22 @@ mod tests {
         st.steps[3].error_hint = Some("error: something went wrong in a long-winded way".into());
         st.ended = Some(now);
         st
+    }
+
+    #[test]
+    fn the_last_step_keeps_its_row_between_calls() {
+        let now = Instant::now();
+        let mut session = Session::new();
+        session.begin_turn(now);
+        let mut st = Stretch::new(now);
+        let mut step = Step::new(None, "read", now);
+        step.outcome = Outcome::Running;
+        step.targets.push("eggs.sh".into());
+        st.steps.push(step);
+        let rows = |st: &Stretch| text(&layout(st, &session, true, 80, false, now, true).lines);
+        assert_eq!(rows(&st), ["", "  └ reading   eggs.sh"]);
+        st.steps[0].finish(Outcome::Ok, now);
+        assert_eq!(rows(&st), ["", "  └ read      eggs.sh"]);
     }
 
     #[test]

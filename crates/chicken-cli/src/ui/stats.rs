@@ -16,6 +16,15 @@ pub struct StatsPanel;
 
 const BAR_CELLS: usize = 20;
 
+/// Shared with the bottom bar: don't round a small conversation down to zero.
+pub(super) fn context_percent(ratio: f64) -> String {
+    if ratio > 0.0 && ratio < 0.01 {
+        "<1%".to_owned()
+    } else {
+        format!("{:.0}%", ratio * 100.0)
+    }
+}
+
 impl Component for StatsPanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
         if area.width < 32 || area.height < 8 {
@@ -46,7 +55,7 @@ impl Component for StatsPanel {
             .max(1);
         let context_line = match &cx.session.usage {
             Some(u) => {
-                let used = u.input_tokens + u.output_tokens;
+                let used = u.input_tokens.saturating_add(u.output_tokens);
                 let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
                 let filled = ((ratio * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
                 let empty = BAR_CELLS - filled;
@@ -63,10 +72,10 @@ impl Component for StatsPanel {
                     Span::styled("▱".repeat(empty), rule()),
                     Span::styled(
                         format!(
-                            "  {} / {} ({:.0}%)",
+                            "  {} / {} ({})",
                             tokens(used),
                             tokens(window),
-                            ratio * 100.0
+                            context_percent(ratio)
                         ),
                         ink(),
                     ),

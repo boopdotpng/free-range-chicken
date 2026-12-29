@@ -194,7 +194,7 @@ impl TranscriptView {
                 _ => 0,
             };
             let expanded = cx.details ^ self.toggled.contains(&i);
-            // The open block also depends on turn phases between steps. Only its header
+            // The open block also depends on the current turn. Only its header
             // changes on a pure animation tick, and that's painted separately below.
             let open = cx.session.open_stretch() == Some(i);
             let rev = if open { cx.session.rev() } else { item.rev };
@@ -340,10 +340,7 @@ impl Component for TranscriptView {
         self.image_hits.clear();
         let height = area.height as usize;
         let banner = self.banner_rows(area);
-        // Inline the phase right below the latest block whenever a turn is running
-        // with no stretch open, so it morphs in place into `✦ Working…` instead
-        // of jumping from the composer up to the top of the screen. When idle with
-        // background commands running, show a calm inline `✦ Waiting on <cmd>…`.
+        // Keep the turn's sun and clock inline until a stretch takes over the same row.
         let inline_turn = cx
             .session
             .turn
@@ -511,7 +508,7 @@ impl Component for TranscriptView {
                 put(&mut v, &mut y);
             }
             if let Some(sy) = put(&mut v, &mut y) {
-                live::inline(turn, cx.now, cx.reduced_motion).render(
+                live::heading(turn.started, cx.now, cx.reduced_motion, false).render(
                     Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                     canvas.buf,
                 );
