@@ -1659,7 +1659,7 @@ impl ToolExec {
                 let clipped = r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES;
                 let mut out = match (&r.job_id, r.exit) {
                     (Some(job), _) => format!(
-                        "Still running after {:.1}s, so it continues in the background as {job}. Its result will arrive when it exits.\n",
+                        "Still running after {:.1}s, so it continues in the background as {job}. Its result will arrive when it exits (waking you even if your turn has ended).\n",
                         r.duration_ms as f64 / 1000.0
                     ),
                     (None, Some(code)) => {

@@ -95,7 +95,7 @@ edit(patch) -> [{path, action, added, removed, syntax_warning?}]   same patch fo
 glob(pattern, root?) -> string[]                gitignore-aware
 grep(regex, {path, glob, limit}?) -> [{file, line, text}]
 bash(cmd, {cwd, timeout_ms, nothrow}?) -> {exit, stdout, stderr, duration_ms, log, job_id?}
-    throws on non-zero exit unless nothrow:true; still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; you are told when it exits)
+    throws on non-zero exit unless nothrow:true; still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; its result arrives when it exits, waking you even if your turn has ended)
 jobs("list"|"status"|"input"|"kill", job_id?, input?)
 agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
 message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
@@ -147,7 +147,7 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "bash",
-            "description": "Run a shell command in the project directory, with full access to the machine. Returns the exit code and output. A command still running after timeout_ms (default 10000) keeps running in the background, and its result arrives automatically when it exits.",
+            "description": "Run a shell command in the project directory, with full access to the machine. Returns the exit code and output. A command still running after timeout_ms (default 10000) keeps running in the background; its result arrives automatically when it exits, waking you even if your turn has ended.",
             "strict": false,
             "parameters": {
                 "type": "object",
@@ -179,7 +179,7 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                 "properties": {
                     "prompt": { "type": "string" },
                     "fork": { "type": "boolean", "description": "true (default): start from a copy of this conversation. false: start from only the prompt." },
-                    "background": { "type": "boolean", "description": "Return its name at once instead of waiting; its report arrives when it finishes" }
+                    "background": { "type": "boolean", "description": "Return its name at once instead of waiting; its report arrives when it finishes, waking you even if your turn has ended" }
                 },
                 "required": ["prompt"]
             }
