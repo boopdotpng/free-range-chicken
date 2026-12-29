@@ -41,6 +41,10 @@ impl Default for CompactAt {
     }
 }
 
+/// The Responses API's own length control for assistant text. `low` keeps commentary and
+/// answers short without adding prose rules to the prompt.
+pub const TEXT_VERBOSITY: &str = "low";
+
 /// Largest tool output sent back to the model; the full text goes to a log file.
 pub const TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 /// Shell output budget inside a `bash` tool result.

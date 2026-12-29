@@ -297,7 +297,7 @@ impl CodexWireClient {
         );
         let cache_key = clamp_64(&cfg.session_id);
         map.insert("prompt_cache_key".into(), Value::String(cache_key));
-        map.insert("text".into(), serde_json::json!({ "verbosity": "medium" }));
+        map.insert("text".into(), serde_json::json!({ "verbosity": crate::profile::TEXT_VERBOSITY }));
 
         Value::Object(map)
     }
