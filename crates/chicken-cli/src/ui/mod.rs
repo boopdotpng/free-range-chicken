@@ -99,6 +99,8 @@ pub struct Canvas<'a> {
     pub links: Vec<Link>,
     pub placements: Vec<Placement>,
     pub cursor: Option<(u16, u16)>,
+    /// Screen rectangle occupied by an active bottom-anchored overlay, so clicks outside dismiss it.
+    pub overlay_rect: Option<Rect>,
 }
 
 impl<'a> Canvas<'a> {
@@ -108,6 +110,7 @@ impl<'a> Canvas<'a> {
             links: Vec::new(),
             placements: Vec::new(),
             cursor: None,
+            overlay_rect: None,
         }
     }
 }

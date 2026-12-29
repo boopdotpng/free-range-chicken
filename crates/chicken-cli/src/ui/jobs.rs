@@ -117,6 +117,7 @@ impl Component for JobLog {
         let max_log_rows = area.height.saturating_sub(6).min(12) as usize;
         let panel_h = (max_log_rows as u16 + 6).min(area.height);
         let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+        canvas.overlay_rect = Some(panel);
         Clear.render(panel, canvas.buf);
 
         let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);

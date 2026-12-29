@@ -59,6 +59,7 @@ impl Component for ModelList {
         // Bottom-anchored compact panel: rule + title + blank + models + blank + effort + hint
         let panel_h = (list_rows as u16 + 6).min(area.height);
         let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+        canvas.overlay_rect = Some(panel);
         Clear.render(panel, canvas.buf);
 
         let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);

@@ -420,8 +420,12 @@ impl Session {
                     step.written += delta.len();
                     if step.preview_target.is_none()
                         && let Some(buf) = peeked
+                        && let Some((kind, target)) = activity::peek_input(&step.tool, &buf)
                     {
-                        step.preview_target = activity::peek_input_target(&step.tool, &buf);
+                        if let Some(k) = kind {
+                            step.base = k;
+                        }
+                        step.preview_target = Some(target);
                     }
                     self.touch(at.0);
                 }

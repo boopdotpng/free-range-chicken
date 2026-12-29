@@ -168,6 +168,8 @@ pub struct App {
     status_row: Option<u16>,
     /// The screen row of the jobs line last frame (clicked to peek at the log tail).
     jobs_row: Option<u16>,
+    /// Screen rectangle of the active bottom-anchored overlay (clicks outside dismiss it).
+    overlay_rect: Option<Rect>,
     /// Active mouse-drag text selection (highlighted on screen and copied on release).
     selection: Option<Selection>,
     /// Brief notice shown right above the composer rule (e.g. `✓ Copied 30 lines`).
@@ -310,6 +312,7 @@ impl App {
         let mouse = *mouse;
         let mut status_row = None;
         let mut jobs_row = None;
+        let mut overlay_rect = None;
         term.draw(gallery, |area, canvas: &mut Canvas| {
             let cx = Cx {
                 now,
@@ -358,6 +361,7 @@ impl App {
                 canvas.placements.clear();
                 canvas.cursor = None;
                 o.render(rect, canvas, &cx);
+                overlay_rect = canvas.overlay_rect;
             }
             if let Some(sel) = selection
                 && sel.anchor != sel.focus
@@ -367,6 +371,7 @@ impl App {
         })?;
         self.status_row = status_row;
         self.jobs_row = jobs_row;
+        self.overlay_rect = overlay_rect;
         self.sync_terminal_chrome();
         Ok(())
     }
@@ -944,10 +949,24 @@ impl App {
                         // Plain click (no drag): overlay first, then transcript / chrome targets.
                         self.dirty = true;
                         if let Some(o) = &mut self.overlay {
-                            return match o.click(m.column, m.row) {
-                                Outcome::Act(a) => self.act(a),
-                                Outcome::Handled | Outcome::Ignored => Next::Stay,
-                            };
+                            match o.click(m.column, m.row) {
+                                Outcome::Act(a) => return self.act(a),
+                                Outcome::Handled => return Next::Stay,
+                                Outcome::Ignored => {
+                                    // Clicking outside a bottom-anchored overlay (including clicking
+                                    // the jobs line again) cleanly dismisses it.
+                                    let inside = self.overlay_rect.is_some_and(|r| {
+                                        m.column >= r.x
+                                            && m.column < r.right()
+                                            && m.row >= r.y
+                                            && m.row < r.bottom()
+                                    });
+                                    if !o.fullscreen() && !inside {
+                                        return self.act(Action::Back);
+                                    }
+                                    return Next::Stay;
+                                }
+                            }
                         }
                         // `↑ Scrolled · click to return`.
                         if self.status_row == Some(m.row) && self.pane().transcript.scroll > 0 {
@@ -1373,6 +1392,7 @@ pub async fn chat(
         mouse,
         status_row: None,
         jobs_row: None,
+        overlay_rect: None,
         selection: None,
         toast: None,
         http: opts.http,

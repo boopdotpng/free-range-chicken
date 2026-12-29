@@ -55,10 +55,10 @@ impl StepKind {
 const SEARCHERS: [&str; 6] = ["rg", "grep", "ag", "fd", "find", "git grep"];
 /// Programs that read files or list directories.
 const READERS: [&str; 8] = ["cat", "head", "tail", "sed", "wc", "nl", "ls", "tree"];
-/// Shell preamble commands skipped when looking for the substantive command in a compound line.
-const BOILERPLATE: [&str; 12] = [
+/// Shell preamble / control commands skipped when looking for the substantive command.
+const BOILERPLATE: [&str; 19] = [
     "cd", "pwd", "export", "set", "unset", "local", "echo", "printf", "sleep", "mktemp", "mkdir",
-    "true",
+    "true", "false", "date", "which", "break", "continue", "[", "[[",
 ];
 /// Runners whose first file argument names what runs: `python x.py` shows `x.py`.
 const RUNNERS: [&str; 12] = [
@@ -208,13 +208,62 @@ fn strip_shell_keywords(mut words: Vec<&str>) -> Vec<&str> {
     words
 }
 
+/// Extract a file target written by shell redirection (`> file`, `>> file`, `>$d/file`,
+/// or `tee file`), ignoring `/dev/null` and fd duplications like `2>&1`.
+fn redirect_write_target(words: &[&str], program: &str) -> Option<String> {
+    let clean_target = |raw: &str| -> Option<String> {
+        let t = raw.trim_matches(['\'', '"']);
+        if t.is_empty()
+            || t.starts_with('&')
+            || t == "/dev/null"
+            || t.starts_with('-')
+            || t.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        let name = file_name(t);
+        (!name.is_empty() && !name.chars().all(|c| c == '.')).then_some(name)
+    };
+    if program == "tee" {
+        return words[1..].iter().find_map(|w| clean_target(w));
+    }
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if matches!(w, ">" | ">>" | "1>" | "1>>") {
+            if let Some(next) = words.get(i + 1)
+                && let Some(name) = clean_target(next)
+            {
+                return Some(name);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = w
+            .strip_prefix(">>")
+            .or_else(|| w.strip_prefix("1>>"))
+            .or_else(|| w.strip_prefix('>'))
+            .or_else(|| w.strip_prefix("1>"))
+            && let Some(name) = clean_target(rest)
+        {
+            return Some(name);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Classify a single shell segment. Returns `(kind, target, is_boilerplate)`.
 fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
     // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`).
     let primary = seg.split(" | ").next().unwrap_or(seg);
     let words = strip_shell_keywords(shell_words(primary));
     let &raw_prog = words.first()?;
-    if matches!(raw_prog, "done" | "fi" | "esac" | "{" | "}" | ")") || raw_prog.starts_with('#') {
+    if matches!(
+        raw_prog,
+        "done" | "fi" | "esac" | "{" | "}" | ")" | "[[" | "[" | "test" | "break" | "continue"
+    ) || raw_prog.starts_with('#')
+    {
         return None;
     }
     // Skip shell function definitions like `t(){ ...`.
@@ -226,6 +275,12 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
         .get(1)
         .map(|w| format!("{program} {}", w.trim_matches(['\'', '"'])))
         .unwrap_or_default();
+    // Heredoc / redirect file creation (`cat > pair.py <<'PY'`, `tee foo.py`) is an edit, not a read.
+    if matches!(program.as_str(), "cat" | "tee" | "printf" | "echo")
+        && let Some(target) = redirect_write_target(&words, &program)
+    {
+        return Some((StepKind::Edit, target, false));
+    }
     let file_arg = || {
         let mut iter = words[1..].iter();
         while let Some(w) = iter.next() {
@@ -298,11 +353,16 @@ pub fn classify_command(command: &str) -> (StepKind, String) {
             fallback.get_or_insert((kind, target));
             continue;
         }
-        // Prefer an actual Run over Read/Search if a compound command does both
-        // (e.g. `ls; cargo test`), otherwise keep the first substantive command.
+        // Prefer Edit or Run over Read/Search if a compound command does both
+        // (e.g. `ls; cat > pair.py <<'PY'` or `ls; cargo test`).
         match &best {
             None => best = Some((kind, target)),
-            Some((StepKind::Read | StepKind::Search, _)) if kind == StepKind::Run => {
+            Some((StepKind::Read | StepKind::Search, _))
+                if matches!(kind, StepKind::Run | StepKind::Edit) =>
+            {
+                best = Some((kind, target));
+            }
+            Some((StepKind::Run, _)) if kind == StepKind::Edit => {
                 best = Some((kind, target));
             }
             _ => {}
@@ -358,14 +418,53 @@ fn json_str_field(partial: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Peek at a human-readable target while a tool call's arguments are still streaming in.
-/// Returns `None` until enough of the argument is complete to avoid noisy partial strings.
-pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
+/// Extract the first complete line (or full value if single-line) of a JSON string field
+/// while it is still streaming. Lets `bash` heredocs like `cat > pair.py <<'PY'\n...` surface
+/// `edit pair.py` within milliseconds instead of waiting for 9 KB of file contents to finish.
+fn json_str_first_line(partial: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = partial.find(&needle)?;
+    let rest = &partial[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                match bytes[i + 1] {
+                    b'n' => return Some(out),
+                    b't' => out.push('\t'),
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    other => out.push(other as char),
+                }
+                i += 2;
+            }
+            b'"' => return Some(out),
+            _ => {
+                let ch = rest[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Peek at a human-readable `(optional refined StepKind, target)` while a tool call's arguments
+/// are still streaming in. Returns `None` until enough of the argument is complete to avoid
+/// noisy partial strings.
+pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String)> {
     match tool {
         "read" | "view" | "view_image" => {
             let p = json_str_field(partial, "path")?;
             let name = file_name(&p);
-            (!name.is_empty()).then_some(name)
+            (!name.is_empty()).then_some((None, name))
         }
         "edit" | "apply_patch" | "patch" | "write" => {
             // Freeform patch: look for a complete `*** Update/Add/Delete File: <path>\n` line.
@@ -377,7 +476,7 @@ pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
                     if partial.contains(&format!("{line}\n")) {
                         let name = file_name(path);
                         if !name.is_empty() {
-                            return Some(name);
+                            return Some((None, name));
                         }
                     }
                 }
@@ -385,26 +484,35 @@ pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
             json_str_field(partial, "path")
                 .map(|p| file_name(&p))
                 .filter(|s| !s.is_empty())
+                .map(|s| (None, s))
         }
         "bash" | "shell" | "exec" => {
-            let cmd = json_str_field(partial, "command")?;
-            let (_, target) = classify_command(&cmd);
-            (!target.is_empty()).then_some(target)
+            let cmd = json_str_first_line(partial, "command")?;
+            let (kind, target) = classify_command(&cmd);
+            (!target.is_empty()).then_some((Some(kind), target))
         }
-        "message" => json_str_field(partial, "to").filter(|s| !s.is_empty()),
+        "message" => json_str_field(partial, "to")
+            .filter(|s| !s.is_empty())
+            .map(|s| (None, s)),
         "mcp" => {
             let s = json_str_field(partial, "server")?;
-            match json_str_field(partial, "tool") {
-                Some(t) => Some(format!("{s} {t}")),
-                None => Some(s),
-            }
+            let target = match json_str_field(partial, "tool") {
+                Some(t) => format!("{s} {t}"),
+                None => s,
+            };
+            Some((None, target))
         }
         "code" | "js" => {
             let hint = code_preview(partial);
-            (!hint.is_empty()).then_some(hint)
+            (!hint.is_empty()).then_some((None, hint))
         }
         _ => None,
     }
+}
+
+/// Peek at just the target string while arguments stream in.
+pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
+    peek_input(tool, partial).map(|(_, target)| target)
 }
 
 /// Short readable hint for a QuickJS `code` block when it has no nested file targets.
@@ -600,6 +708,29 @@ mod tests {
         assert_eq!(
             peek_input_target("bash", r#"{"command":"cd repo && cargo test -p x"}"#),
             Some("cargo test".into())
+        );
+        // Multiline bash heredoc peeks the first line immediately before the closing quote arrives.
+        assert_eq!(
+            peek_input(
+                "bash",
+                r#"{"command":"mkdir -p harness-bench; cd harness-bench; cat > pair.py <<'PY'\n#!/usr/bin/env python3"#,
+            ),
+            Some((Some(StepKind::Edit), "pair.py".into()))
+        );
+        assert_eq!(
+            classify_command("cd /tmp/x; cat >> try.py <<'PY'\nhello\nPY"),
+            (StepKind::Edit, "try.py".into())
+        );
+        assert_eq!(
+            classify_command("d=/tmp/x; cat >$d/cap.py <<'PY'\nimport sys\nPY"),
+            (StepKind::Edit, "cap.py".into())
+        );
+        // Polling loops with `[[` skip shell test builtins and value-taking git flags.
+        assert_eq!(
+            classify_command(
+                "cd run; for i in {1..15}; do [[ -f B/change.patch ]] && break; sleep 4; done; date; git -C B/work diff --stat"
+            ),
+            (StepKind::Run, "git diff".into())
         );
     }
 
