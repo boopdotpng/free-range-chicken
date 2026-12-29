@@ -94,7 +94,7 @@ pub fn layout(
     } else if live {
         let story = st.storyline(STORYLINE_BEATS);
         if let Some(earlier) = story.earlier {
-            lines.push(earlier_line(earlier.steps, &earlier.summary, width));
+            lines.push(earlier_line(&earlier.summary, width));
         }
         let has_now = open && session.turn.is_some();
         let last_idx = story.beats.len().saturating_sub(1);
@@ -224,11 +224,11 @@ fn is_check_command(step: &Step) -> bool {
     })
 }
 
-/// `  ┆ 24 earlier · read 12, ran 11 (2 failed), edited 1`
-fn earlier_line(steps: usize, summary: &str, width: usize) -> Line<'static> {
+/// `  ┆ earlier · 12 reads, 11 commands (2 failed), 1 edit`
+fn earlier_line(summary: &str, width: usize) -> Line<'static> {
     let spans = vec![
         Span::styled("  ┆ ", RULE),
-        Span::styled(format!("{steps} earlier · {summary}"), DIM),
+        Span::styled(format!("earlier · {summary}"), DIM),
     ];
     Line::from(wrap::truncate(spans, width))
 }

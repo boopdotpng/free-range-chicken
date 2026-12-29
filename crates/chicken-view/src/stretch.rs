@@ -483,7 +483,8 @@ impl Stretch {
             }
         }
 
-        if beats.len() <= max_beats {
+        // Never collapse a single beat into a 1-row summary: that saves zero rows and hides detail.
+        if beats.len() <= max_beats + 1 {
             return Storyline {
                 earlier: None,
                 beats,
@@ -512,20 +513,21 @@ impl Stretch {
         }
         let mut parts = Vec::new();
         if read > 0 {
-            parts.push(format!("read {read}"));
+            parts.push(format!("{read} read{}", if read == 1 { "" } else { "s" }));
         }
         if search > 0 {
-            parts.push(format!("searched {search}"));
+            parts.push(format!("{search} search{}", if search == 1 { "" } else { "es" }));
         }
         if ran > 0 {
+            let cmd = format!("{ran} command{}", if ran == 1 { "" } else { "s" });
             if ran_fail > 0 {
-                parts.push(format!("ran {ran} ({ran_fail} failed)"));
+                parts.push(format!("{cmd} ({ran_fail} failed)"));
             } else {
-                parts.push(format!("ran {ran}"));
+                parts.push(cmd);
             }
         }
         if edited > 0 {
-            parts.push(format!("edited {edited}"));
+            parts.push(format!("{edited} edit{}", if edited == 1 { "" } else { "s" }));
         }
         if other > 0 {
             parts.push(format!("{other} other"));
@@ -760,11 +762,16 @@ mod tests {
         // Later passing `cargo test` cleared the stale error hint on the earlier failed beat.
         assert_eq!(full.beats[2].error_hint, None);
 
+        // 6 beats with max_beats=5 keeps all 6 instead of replacing 1 beat with a 1-beat rollup.
+        let no_single_rollup = st.storyline(5);
+        assert!(no_single_rollup.earlier.is_none());
+        assert_eq!(no_single_rollup.beats.len(), 6);
+
         let capped = st.storyline(3);
         let earlier = capped.earlier.unwrap();
         assert_eq!(earlier.steps, 6);
-        assert!(earlier.summary.contains("read 3"), "{}", earlier.summary);
-        assert!(earlier.summary.contains("ran 2 (2 failed)"), "{}", earlier.summary);
+        assert!(earlier.summary.contains("3 reads"), "{}", earlier.summary);
+        assert!(earlier.summary.contains("2 commands (2 failed)"), "{}", earlier.summary);
         assert_eq!(capped.beats.len(), 3);
         assert_eq!(capped.beats[2].verb, "ran");
         assert_eq!(capped.beats[2].ok, Some(true));
