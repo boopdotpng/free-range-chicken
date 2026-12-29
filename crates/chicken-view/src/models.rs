@@ -75,7 +75,7 @@ pub fn label(requested: &str, applied: Option<&str>, initial: &str) -> Shown<Str
     }
 }
 
-/// The levels Shift+Tab and `/effort` move through on this model.
+/// The levels Shift+Up/Down, Shift+Tab, and `/effort` move through on this model.
 /// Never Codex's harness modes (`ultra`, `persistent`): the API rejects them as efforts.
 pub fn efforts(model: &ModelInfo) -> Vec<ReasoningEffort> {
     let listed: &[ReasoningEffort] = if model.efforts.is_empty() { &EFFORTS } else { &model.efforts };
@@ -86,6 +86,29 @@ pub fn efforts(model: &ModelInfo) -> Vec<ReasoningEffort> {
 /// Shift+Tab / bare `/effort`: the next of this model's levels, wrapping.
 pub fn next_effort(current: ReasoningEffort, model: &ModelInfo) -> ReasoningEffort {
     current.cycle_within(&efforts(model))
+}
+
+/// Shift+Up / Shift+Down: step up (`delta > 0`) or down (`delta < 0`) through this model's
+/// effort levels, clamping at the lowest and highest levels.
+pub fn step_effort(current: ReasoningEffort, model: &ModelInfo, delta: isize) -> ReasoningEffort {
+    let levels = efforts(model);
+    if levels.is_empty() {
+        return current;
+    }
+    let cur = model.clamp_effort(current);
+    let idx = levels
+        .iter()
+        .position(|&e| e == cur)
+        .or_else(|| {
+            levels
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (**e as i32 - cur as i32).abs())
+                .map(|(i, _)| i)
+        })
+        .unwrap_or(0) as isize;
+    let next = (idx + delta).clamp(0, levels.len() as isize - 1) as usize;
+    levels[next]
 }
 
 /// `/model <query>`: an exact slug, a unique slug prefix (with or without `gpt-`), or a short
@@ -313,5 +336,24 @@ mod tests {
         let sol = &catalog()[2];
         assert_eq!(sol.clamp_effort(Ultra), High);
         assert_eq!(sol.clamp_effort(Medium), Medium);
+    }
+
+    #[test]
+    fn effort_steps_up_and_down_clamping_at_ends() {
+        let astra = ModelInfo::default_model();
+        assert_eq!(step_effort(High, &astra, 1), Xhigh);
+        assert_eq!(step_effort(Xhigh, &astra, 1), Max);
+        assert_eq!(step_effort(Max, &astra, 1), Max);
+        assert_eq!(step_effort(High, &astra, -1), Medium);
+        assert_eq!(step_effort(Medium, &astra, -1), Low);
+        assert_eq!(step_effort(Low, &astra, -1), Low);
+
+        let sol = &catalog()[2];
+        assert_eq!(step_effort(High, sol, 1), High);
+        assert_eq!(step_effort(High, sol, -1), Medium);
+        assert_eq!(step_effort(Low, sol, -1), Low);
+        let bare = &catalog()[5];
+        assert_eq!(step_effort(Ultra, bare, -1), Xhigh);
+        assert_eq!(step_effort(Ultra, bare, 1), Max);
     }
 }

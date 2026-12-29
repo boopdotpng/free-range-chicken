@@ -22,8 +22,9 @@ use crate::profile::{self, ToolMode};
 use crate::repl::CodeRepl;
 use crate::session::{ParentLink, SessionStore};
 use crate::types::{
-    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionResponse, ReasoningEffort,
-    ReasoningSummaryMode, TokenUsage, UserSource, WireToolCall, parse_questions_value,
+    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionAnswer, QuestionResponse,
+    QuestionSpec, ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource, WireToolCall,
+    parse_questions_value,
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
 use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER};
@@ -40,6 +41,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 const MODEL_RETRIES: u32 = 3;
+/// How long an unanswered `ask` question waits before reporting back to the model.
+pub const DEFAULT_QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Back-channel from a subagent to its parent engine.
 #[derive(Clone)]
@@ -97,14 +100,18 @@ pub struct EngineOptions {
     pub shared_fence: Option<Arc<std::sync::Mutex<FenceMode>>>,
     /// Whether the user has trusted this workspace's repo-level `.mcp.json` and `AGENTS.md`/`CLAUDE.md`.
     pub trust_workspace: bool,
+    /// How long to wait for a user to answer an `ask` question before reporting back that they
+    /// did not answer (defaults to 60 seconds).
+    pub question_timeout: Duration,
 }
 
-/// Something addressed to this engine by its subagents.
+/// Something addressed to this engine asynchronously (subagent mail or question answers).
 #[derive(Debug, Clone)]
 pub enum InboxItem {
     Message { from: String, text: String },
     Finished { from: String, text: String, transcript: PathBuf },
     Failed { from: String, error: String },
+    Question { id: String, response: QuestionResponse },
 }
 
 impl InboxItem {
@@ -116,11 +123,20 @@ impl InboxItem {
                 transcript.display()
             ),
             Self::Failed { from, error } => format!("[{from} failed: {error}]"),
+            Self::Question { id, response } => {
+                if response.timed_out {
+                    format!("[question {id}] The user did not answer.")
+                } else if response.cancelled {
+                    format!("[question {id}] The user dismissed the question without answering.")
+                } else {
+                    format!("[question {id} answered]\n{}", response.format_for_model())
+                }
+            }
         }
     }
 }
 
-/// What woke an idle engine: finished background jobs, subagent mail, or recurring loops.
+/// What woke an idle engine: finished background jobs, subagent mail, question answers, or loops.
 #[derive(Debug, Default)]
 pub struct Wakeup {
     pub jobs: Vec<JobNotification>,
@@ -138,6 +154,17 @@ impl Wakeup {
         parts.extend(self.inbox.iter().map(InboxItem::render));
         parts.extend(self.loops.iter().map(LoopFired::render));
         parts.join("\n\n")
+    }
+
+    /// Structured question responses carried by this wakeup, persisted in the log for `/resume`.
+    pub fn question_responses(&self) -> Vec<QuestionResponse> {
+        self.inbox
+            .iter()
+            .filter_map(|i| match i {
+                InboxItem::Question { response, .. } => Some(response.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -166,6 +193,7 @@ impl EngineOptions {
             fence: FenceMode::Standard,
             shared_fence: None,
             trust_workspace: true,
+            question_timeout: DEFAULT_QUESTION_TIMEOUT,
         }
     }
 }
@@ -274,10 +302,17 @@ struct Shared {
     fence: Arc<std::sync::Mutex<FenceMode>>,
     /// True once an interactive frontend is attached and able to answer `ask` prompts.
     has_question_ui: AtomicBool,
-    pending_questions: std::sync::Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>,
+    question_seq: AtomicU64,
+    question_done_seq: AtomicU64,
+    question_timeout: Duration,
+    pending_questions: std::sync::Mutex<HashMap<String, PendingQuestion>>,
     /// Recurring wakeup loops scheduled on this thread (`loop` tool / `/loop`).
     loops: Arc<LoopTable>,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+struct PendingQuestion {
+    tx: oneshot::Sender<QuestionResponse>,
 }
 
 struct AgentEntry {
@@ -373,6 +408,9 @@ impl EngineHandle {
             self.shared.cancel_tx.send_replace(true);
             self.repl.interrupt();
         }
+        drop(input);
+        // Quietly dismiss any open questions so interrupting immediately returns the composer.
+        self.shared.pending_questions.lock().unwrap().clear();
     }
 
     /// Hard interrupt: also kill background jobs.
@@ -500,8 +538,8 @@ impl EngineHandle {
 
     /// Deliver the user's answer (or dismissal) to a pending `ask` tool call.
     pub fn answer_question(&self, id: &str, response: QuestionResponse) -> bool {
-        if let Some(tx) = self.shared.pending_questions.lock().unwrap().remove(id) {
-            tx.send(response).is_ok()
+        if let Some(pending) = self.shared.pending_questions.lock().unwrap().remove(id) {
+            pending.tx.send(response).is_ok()
         } else {
             false
         }
@@ -558,6 +596,7 @@ Answer concisely and directly.]\n\n{}",
             ),
             images: Vec::new(),
             audio: Vec::new(),
+            questions: Vec::new(),
         });
         let cfg = RequestConfig {
             model: model.slug.clone(),
@@ -635,6 +674,8 @@ pub struct Engine {
     past_ceiling: PastCeiling,
     /// Set by wake turns, whose text is the harness's, not the user's.
     next_turn_is_wake: bool,
+    /// Structured question responses carried by the next wake turn (persisted for `/resume`).
+    next_turn_questions: Vec<QuestionResponse>,
     compact: Option<profile::CompactAt>,
     /// The slug the last request used, to notice a switch.
     applied_model: Option<String>,
@@ -753,6 +794,9 @@ impl Engine {
             wake_notify: Arc::new(Notify::new()),
             fence: fence_cell.clone(),
             has_question_ui: AtomicBool::new(false),
+            question_seq: AtomicU64::new(0),
+            question_done_seq: AtomicU64::new(0),
+            question_timeout: opts.question_timeout,
             pending_questions: std::sync::Mutex::default(),
             loops: Arc::new(LoopTable::default()),
             events_tx: events_tx.clone(),
@@ -817,6 +861,7 @@ impl Engine {
             sent_len: 0,
             past_ceiling: PastCeiling::No,
             next_turn_is_wake: false,
+            next_turn_questions: Vec::new(),
             compact: opts.compact,
             applied_model: None,
             compactor: None,
@@ -925,6 +970,7 @@ impl Engine {
     /// Start a turn whose input is what woke the engine.
     pub async fn run_wakeup_turn(&mut self, wake: &Wakeup) -> Result<TurnReport> {
         self.next_turn_is_wake = true;
+        self.next_turn_questions = wake.question_responses();
         self.run_turn(&wake.text(), Vec::new()).await
     }
 
@@ -1170,11 +1216,13 @@ impl Engine {
             self.record_user_words(text).await;
             UserSource::Human
         };
+        let questions = std::mem::take(&mut self.next_turn_questions);
         self.push(HistoryItem::User {
             source,
             text: text.to_string(),
             images,
             audio,
+            questions,
         })
         .await;
         self.emit(AgentEvent::TurnStarted {
@@ -1267,10 +1315,11 @@ impl Engine {
             let continuing = had_tool_calls;
 
             if had_tool_calls {
-                // Finished jobs and subagent mail go to the model now.
+                // Finished jobs, subagent mail, and question answers go to the model now.
                 let wake = self.take_wakeup();
                 if !wake.jobs.is_empty() || !wake.inbox.is_empty() {
-                    self.push(HistoryItem::notice(UserSource::Wakeup, wake.text())).await;
+                    self.push(HistoryItem::wakeup(wake.text(), wake.question_responses()))
+                        .await;
                 }
             }
 
@@ -1291,6 +1340,7 @@ impl Engine {
                     text: text.clone(),
                     images,
                     audio,
+                    questions: Vec::new(),
                 })
                 .await;
                 self.emit(AgentEvent::SteerInjected { text });
@@ -2084,7 +2134,9 @@ impl ToolExec {
             Err(e) => return ToolResult::error(format!("{e:#}")),
         };
         match self.broker.ask_user(questions).await {
-            Ok(resp) => ToolResult::ok(resp.format_for_model()),
+            Ok(id) => ToolResult::ok(format!(
+                "Question sent to the user ({id}). Their answer will arrive when they respond."
+            )),
             Err(e) => ToolResult::error(format!("{e:#}")),
         }
     }
@@ -2393,6 +2445,7 @@ impl EngineHooks for Hooks {
             .upgrade()
             .ok_or_else(|| anyhow!("engine is gone"))?;
         let start_inbox = shared.inbox_seq.load(Ordering::SeqCst);
+        let start_question = shared.question_done_seq.load(Ordering::SeqCst);
         let watched_jobs: Vec<String> = self.job_table.running_job_ids().await;
         let watched_agents: Vec<String> = shared
             .agents
@@ -2481,10 +2534,14 @@ impl EngineHooks for Hooks {
                         }
                     }
                 }
+                if shared.question_done_seq.load(Ordering::SeqCst) != start_question {
+                    return Ok(json!({ "event": "question_answered" }));
+                }
                 if shared.inbox_seq.load(Ordering::SeqCst) != start_inbox {
                     return Ok(json!({ "event": "agent_message" }));
                 }
-                if watched_jobs.is_empty() && watched_agents.is_empty() {
+                let has_pending_questions = !shared.pending_questions.lock().unwrap().is_empty();
+                if watched_jobs.is_empty() && watched_agents.is_empty() && !has_pending_questions {
                     return Ok(json!({ "event": "idle" }));
                 }
             }
@@ -2503,11 +2560,8 @@ impl EngineHooks for Hooks {
         }
     }
 
-    async fn ask_user(&self, req: AskRequest<'_>) -> Result<QuestionResponse> {
-        let AskRequest {
-            questions,
-            mut cancelled,
-        } = req;
+    async fn ask_user(&self, req: AskRequest) -> Result<String> {
+        let AskRequest { questions } = req;
         let shared = self
             .shared
             .upgrade()
@@ -2520,29 +2574,90 @@ impl EngineHooks for Hooks {
                 "no interactive user is attached to answer questions right now; proceed with your best judgment or ask in your final message"
             );
         }
-        let id = uuid::Uuid::now_v7().to_string();
+        let seq = shared.question_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("q_{seq}");
         let (tx, rx) = oneshot::channel();
+        let asked_questions: Vec<QuestionSpec> = questions.clone();
         shared
             .pending_questions
             .lock()
             .unwrap()
-            .insert(id.clone(), tx);
+            .insert(id.clone(), PendingQuestion { tx });
         let _ = self.events_tx.send(AgentEvent::QuestionRequested {
             id: id.clone(),
             questions,
         });
-        let resp = tokio::select! {
-            res = rx => res.unwrap_or(QuestionResponse { answers: Vec::new(), cancelled: true }),
-            _ = &mut cancelled => {
-                shared.pending_questions.lock().unwrap().remove(&id);
-                QuestionResponse { answers: Vec::new(), cancelled: true }
+
+        let weak_shared = Arc::downgrade(&shared);
+        let events_tx = self.events_tx.clone();
+        let timeout = shared.question_timeout;
+        let watch_id = id.clone();
+        tokio::spawn(async move {
+            let fallback_answers = || {
+                asked_questions
+                    .iter()
+                    .map(|q| QuestionAnswer {
+                        question: q.question.clone(),
+                        header: q.header.clone(),
+                        selected: Vec::new(),
+                        other: None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let outcome: Option<QuestionResponse> = tokio::select! {
+                res = rx => match res {
+                    Ok(mut resp) => {
+                        if resp.answers.is_empty() {
+                            resp.answers = fallback_answers();
+                        }
+                        Some(resp)
+                    }
+                    // Dropped by `handle.cancel()` or engine shutdown: close UI without waking.
+                    Err(_) => {
+                        let _ = events_tx.send(AgentEvent::QuestionAnswered {
+                            id: watch_id.clone(),
+                            response: QuestionResponse {
+                                answers: fallback_answers(),
+                                cancelled: true,
+                                timed_out: false,
+                            },
+                        });
+                        None
+                    }
+                },
+                _ = tokio::time::sleep(timeout) => {
+                    let Some(shared) = weak_shared.upgrade() else { return };
+                    let removed = shared.pending_questions.lock().unwrap().remove(&watch_id);
+                    if removed.is_some() {
+                        Some(QuestionResponse {
+                            answers: fallback_answers(),
+                            cancelled: true,
+                            timed_out: true,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let Some(response) = outcome else { return };
+            let _ = events_tx.send(AgentEvent::QuestionAnswered {
+                id: watch_id.clone(),
+                response: response.clone(),
+            });
+            if let Some(shared) = weak_shared.upgrade() {
+                let _ = shared.inbox_tx.send(InboxItem::Question {
+                    id: watch_id,
+                    response,
+                });
+                shared.inbox_seq.fetch_add(1, Ordering::SeqCst);
+                shared.question_done_seq.fetch_add(1, Ordering::SeqCst);
+                shared.wake_notify.notify_waiters();
             }
-        };
-        let _ = self.events_tx.send(AgentEvent::QuestionAnswered {
-            id,
-            response: resp.clone(),
         });
-        Ok(resp)
+
+        Ok(id)
     }
 
     async fn loop_control(&self, req: LoopRequest) -> Result<Value> {

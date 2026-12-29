@@ -102,6 +102,7 @@ async fn main() -> Result<()> {
         text: origin_text.into(),
         images: vec![],
         audio: vec![],
+        questions: vec![],
     })?;
     // Seed user_words.jsonl so rollover preserves the origin request verbatim.
     std::fs::write(

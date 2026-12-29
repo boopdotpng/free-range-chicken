@@ -290,6 +290,9 @@ impl Component for AgentDock {
         if ctrl && key.code != KeyCode::Char('t') {
             return Outcome::Ignored;
         }
+        if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return Outcome::Ignored;
+        }
         if let Some(target) = self.confirm.take() {
             return if matches!(key.code, KeyCode::Char('x' | 'y') | KeyCode::Enter) {
                 Outcome::Act(Action::CloseAgent(target))

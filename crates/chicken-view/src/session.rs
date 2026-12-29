@@ -88,8 +88,63 @@ pub enum Block {
     /// A dim rule across the timeline marking a change of context, e.g. `context compacted ·
     /// 247k → fresh`; `detail` (a path) shows with Ctrl+O.
     Divider { text: String, detail: String },
-    /// A settled user Q&A from the `ask` tool: `(label, answer)` pairs, or `cancelled`.
-    Question { pairs: Vec<(String, String)>, cancelled: bool },
+    /// A settled user Q&A block from the `ask` tool.
+    Question {
+        entries: Vec<QuestionEntry>,
+        outcome: QuestionOutcome,
+    },
+}
+
+/// One question/answer row inside a settled [`Block::Question`] block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionEntry {
+    pub header: Option<String>,
+    pub question: String,
+    pub answer: String,
+}
+
+/// How an interactive `ask` prompt concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionOutcome {
+    Answered,
+    Skipped,
+    TimedOut,
+}
+
+/// Build a timeline Q&A block from a `QuestionResponse` (used both live and on `/resume`).
+fn question_block(response: &chicken_core::types::QuestionResponse) -> Block {
+    let outcome = if response.timed_out {
+        QuestionOutcome::TimedOut
+    } else if response.cancelled {
+        QuestionOutcome::Skipped
+    } else {
+        QuestionOutcome::Answered
+    };
+    let entries = response
+        .answers
+        .iter()
+        .map(|a| {
+            let header = a.header.as_deref().map(clean).filter(|h| !h.is_empty());
+            let question = clean(&a.question);
+            let mut vals = a.selected.clone();
+            if let Some(other) = &a.other
+                && !other.trim().is_empty()
+            {
+                vals.push(other.trim().to_owned());
+            }
+            let answer = if vals.is_empty() {
+                String::new()
+            } else {
+                clean(&vals.join(", "))
+            };
+            QuestionEntry {
+                header,
+                question,
+                answer,
+            }
+        })
+        .collect();
+    Block::Question { entries, outcome }
 }
 
 #[derive(Clone, Debug)]
@@ -1025,32 +1080,7 @@ impl Session {
             }
             QuestionAnswered { response, .. } => {
                 self.end_prose(now);
-                let pairs = response
-                    .answers
-                    .iter()
-                    .map(|a| {
-                        let key = a.header.as_deref().unwrap_or(&a.question).to_owned();
-                        let mut vals = a.selected.clone();
-                        if let Some(other) = &a.other
-                            && !other.trim().is_empty()
-                        {
-                            vals.push(other.trim().to_owned());
-                        }
-                        let val = if vals.is_empty() {
-                            "—".into()
-                        } else {
-                            vals.join(", ")
-                        };
-                        (clean(&key), clean(&val))
-                    })
-                    .collect();
-                self.push(
-                    Block::Question {
-                        pairs,
-                        cancelled: response.cancelled,
-                    },
-                    true,
-                );
+                self.push(question_block(response), true);
             }
             HandoffTriggered { .. } => {
                 self.usage = None;
@@ -1285,6 +1315,8 @@ impl Session {
                         self.push(Block::Message { from, text }, true);
                     }
                 }
+                // Live `AgentEvent::QuestionAnswered` already pushed the `Block::Question`.
+                InboxItem::Question { .. } => {}
             }
         }
     }
@@ -1423,8 +1455,18 @@ impl Session {
         for item in history {
             match item {
                 HistoryItem::User {
-                    source, text, images: imgs, audio,
+                    source,
+                    text,
+                    images: imgs,
+                    audio,
+                    questions,
                 } => {
+                    if !questions.is_empty() {
+                        self.close_stretch(now);
+                        for resp in questions {
+                            self.push(question_block(resp), true);
+                        }
+                    }
                     // A notification isn't a new speaker and shouldn't split a tool receipt.
                     let source = if imgs.is_empty() && audio.is_empty() {
                         *source
@@ -1490,27 +1532,37 @@ impl Session {
                 }
                 HistoryItem::ToolOutput { call_id, output, .. } => {
                     if ask_calls.remove(call_id.as_str()) {
-                        self.close_stretch(now);
+                        // Legacy blocking-ask logs stored the Q&A summary directly in ToolOutput.
                         let trimmed = output.trim();
+                        if trimmed.starts_with("Question sent to the user")
+                            || trimmed.starts_with("Error:")
+                        {
+                            continue;
+                        }
+                        self.close_stretch(now);
                         if trimmed.starts_with("The user dismissed") {
                             self.push(
                                 Block::Question {
-                                    pairs: Vec::new(),
-                                    cancelled: true,
+                                    entries: Vec::new(),
+                                    outcome: QuestionOutcome::Skipped,
                                 },
                                 true,
                             );
-                        } else if !trimmed.starts_with("Error:") {
-                            let pairs = trimmed
+                        } else {
+                            let entries = trimmed
                                 .lines()
                                 .filter_map(|l| l.split_once(": "))
-                                .map(|(k, v)| (clean(k), clean(v)))
+                                .map(|(k, v)| QuestionEntry {
+                                    header: None,
+                                    question: clean(k),
+                                    answer: clean(v),
+                                })
                                 .collect::<Vec<_>>();
-                            if !pairs.is_empty() {
+                            if !entries.is_empty() {
                                 self.push(
                                     Block::Question {
-                                        pairs,
-                                        cancelled: false,
+                                        entries,
+                                        outcome: QuestionOutcome::Answered,
                                     },
                                     true,
                                 );

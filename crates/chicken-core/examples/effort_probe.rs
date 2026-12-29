@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
                 .into(),
             images: vec![],
             audio: vec![],
+            questions: vec![],
         },
     ];
     let model = CodexModel::new(reqwest::Client::new());

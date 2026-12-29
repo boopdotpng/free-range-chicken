@@ -1,7 +1,7 @@
 use crate::patch::{FileDelta, apply_patch_serialized, lock_paths, patch_paths};
 use crate::security::{self, FenceMode};
 use crate::session::SessionStore;
-use crate::types::{ActivityCategory, AgentEvent, ImageAttachment, QuestionResponse, QuestionSpec};
+use crate::types::{ActivityCategory, AgentEvent, ImageAttachment, QuestionSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -164,10 +164,8 @@ pub struct WaitRequest<'a> {
     pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 }
 
-pub struct AskRequest<'a> {
+pub struct AskRequest {
     pub questions: Vec<QuestionSpec>,
-    /// Resolves when the caller is interrupted.
-    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 }
 
 pub struct LoopRequest {
@@ -188,8 +186,9 @@ pub trait EngineHooks: Send + Sync {
     /// Suspend until a background job finishes, a subagent finishes/messages, a user steer arrives,
     /// `timeout_ms` elapses, or the turn is cancelled.
     async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value>;
-    /// Present structured multiple-choice questions to the interactive user and await their response.
-    async fn ask_user(&self, req: AskRequest<'_>) -> Result<QuestionResponse>;
+    /// Present structured multiple-choice questions to the interactive user without blocking.
+    /// Returns the question ID immediately; the answer (or timeout notice) arrives asynchronously.
+    async fn ask_user(&self, req: AskRequest) -> Result<String>;
     /// Add, list, or cancel recurring wakeup loops on the main thread.
     async fn loop_control(&self, req: LoopRequest) -> Result<Value>;
 }
@@ -1885,20 +1884,14 @@ impl ToolBroker {
         res
     }
 
-    pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<QuestionResponse> {
+    pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<String> {
         let hooks = self
             .hooks
             .lock()
             .await
             .clone()
             .ok_or_else(|| anyhow!("question hooks not initialized"))?;
-        let gen0 = self.cancel_gen();
-        hooks
-            .ask_user(AskRequest {
-                questions,
-                cancelled: Box::pin(self.cancelled_since(gen0)),
-            })
-            .await
+        hooks.ask_user(AskRequest { questions }).await
     }
 
     pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {

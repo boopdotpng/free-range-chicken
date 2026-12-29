@@ -1,11 +1,11 @@
 //! Layout for one timeline block at one width. Pure apart from asking the gallery to decode an
 //! image it is about to show; the transcript caches the result per item revision.
 use super::{Cx, markdown, stretch};
-use super::theme::{self, accent, chip, dim, ink, muted, settled};
+use super::theme::{self, accent, chip, dim, green, ink, muted, rule, settled};
 use super::wrap::wrap;
 use crate::images::{self, Gallery, Slot};
 use chicken_view::tuning::chick_name;
-use chicken_view::{Block, ImageRef, Tone, Voice};
+use chicken_view::{Block, ImageRef, QuestionOutcome, Tone, Voice};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::path::PathBuf;
@@ -188,36 +188,77 @@ pub fn layout(
             }
             lines
         }
-        Block::Question { pairs, cancelled } => {
-            if *cancelled || pairs.is_empty() {
-                let mut lines = prefixed(
-                    "? ",
-                    "  ",
-                    &[Span::styled("Question skipped", dim())],
-                    width,
-                );
-                if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                    first.style = Style::new().fg(dim());
+        Block::Question { entries, outcome } => {
+            let answered = *outcome == QuestionOutcome::Answered;
+            let rail_color = if answered { accent() } else { rule() };
+            let rail = Style::new().fg(rail_color);
+            let bg = Style::new().bg(theme::paper());
+            let rail_line = |spans: &[Span<'static>]| -> Vec<Line<'static>> {
+                prefixed("▎ ", "▎ ", spans, width)
+                    .into_iter()
+                    .map(|mut l| {
+                        if let Some(first) = l.spans.first_mut() {
+                            first.style = rail;
+                        }
+                        l.style(bg)
+                    })
+                    .collect()
+            };
+            let mut out = Vec::new();
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(Line::from(Span::styled("▎", rail)).style(bg));
                 }
-                lines
-            } else {
-                let mut out = Vec::new();
-                for (i, (k, v)) in pairs.iter().enumerate() {
-                    let marker = if i == 0 { "? " } else { "  " };
-                    let spans = [
-                        Span::styled(format!("{k}: "), muted()),
-                        Span::styled(v.clone(), ink()),
-                    ];
-                    let mut lines = prefixed(marker, "  ", &spans, width);
-                    if i == 0
-                        && let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut())
-                    {
-                        first.style = Style::new().fg(accent());
-                    }
-                    out.extend(lines);
+                let mut q_spans = Vec::new();
+                if let Some(h) = &entry.header
+                    && h != &entry.question
+                {
+                    q_spans.push(Span::styled(format!("{h} · "), dim()));
                 }
-                out
+                let q_text = if !entry.question.is_empty() {
+                    entry.question.clone()
+                } else {
+                    entry.header.clone().unwrap_or_default()
+                };
+                if !q_text.is_empty() {
+                    q_spans.push(Span::styled(q_text, muted()));
+                    out.extend(rail_line(&q_spans));
+                }
+                if answered {
+                    let ans = if entry.answer.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        entry.answer.clone()
+                    };
+                    out.extend(rail_line(&[
+                        Span::styled("✓ ", green()),
+                        Span::styled(ans, ink()),
+                    ]));
+                }
             }
+            match outcome {
+                QuestionOutcome::Answered if out.is_empty() => {
+                    out.extend(rail_line(&[Span::styled("Answered", dim())]));
+                }
+                QuestionOutcome::Skipped => {
+                    let label = if out.is_empty() {
+                        "Question skipped"
+                    } else {
+                        "skipped"
+                    };
+                    out.extend(rail_line(&[Span::styled(label, dim())]));
+                }
+                QuestionOutcome::TimedOut => {
+                    let label = if out.is_empty() {
+                        "Question unanswered"
+                    } else {
+                        "did not answer"
+                    };
+                    out.extend(rail_line(&[Span::styled(label, dim())]));
+                }
+                QuestionOutcome::Answered => {}
+            }
+            out
         }
         Block::Image(img) => {
             laid.link = Some((

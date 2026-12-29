@@ -444,8 +444,8 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                             Err(e) => return Ok(format!("__CHICKEN_ERR__:{e}")),
                         };
                         match b.ask_user(qs).await {
-                            Ok(resp) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+                            Ok(id) => Ok::<String, rquickjs::Error>(
+                                serde_json::json!({ "id": id, "status": "asked" }).to_string(),
                             ),
                             Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
                         }

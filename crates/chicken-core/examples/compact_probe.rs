@@ -24,6 +24,7 @@ fn synthetic_history() -> Vec<HistoryItem> {
             text: "Port the strided row copy to v3. Constraint: keep the public API stable. The magic word is PERIWINKLE.".into(),
             images: vec![],
             audio: vec![],
+            questions: vec![],
         },
         HistoryItem::AssistantMessage { id: None, phase: Some("commentary".into()), text: "Reading the kernel first.".into() },
         HistoryItem::ToolCall {

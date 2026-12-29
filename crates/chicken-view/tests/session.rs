@@ -64,18 +64,21 @@ fn labels(s: &Session) -> Vec<String> {
             Block::Message { from, text } => format!("M {from}: {text}"),
             Block::Image(i) => format!("I: {}", i.label),
             Block::Divider { text, .. } => format!("D: {text}"),
-            Block::Question { pairs, cancelled } => {
-                if *cancelled {
-                    "Q: skipped".to_owned()
-                } else {
-                    let s = pairs
+            Block::Question { entries, outcome } => match outcome {
+                chicken_view::QuestionOutcome::Skipped => "Q: skipped".to_owned(),
+                chicken_view::QuestionOutcome::TimedOut => "Q: unanswered".to_owned(),
+                chicken_view::QuestionOutcome::Answered => {
+                    let s = entries
                         .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .map(|e| {
+                            let k = e.header.as_deref().unwrap_or(&e.question);
+                            format!("{k}={}", e.answer)
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("Q: {s}")
                 }
-            }
+            },
         })
         .collect()
 }
@@ -753,4 +756,68 @@ fn standalone_image_closes_open_stretch_so_subsequent_work_goes_below() {
         labels(&s),
         ["[Read main.rs]", "I: chart.png", "[Read lib.rs]"]
     );
+}
+
+#[test]
+fn restores_persisted_question_blocks_on_resume() {
+    use chicken_core::types::{HistoryItem, QuestionAnswer, QuestionResponse, UserSource};
+
+    let history = vec![
+        HistoryItem::User {
+            source: UserSource::Human,
+            text: "ask me".into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![],
+        },
+        HistoryItem::ToolCall {
+            id: "fc_1".into(),
+            call_id: "c1".into(),
+            name: "ask".into(),
+            is_custom: false,
+            arguments: "{}".into(),
+        },
+        HistoryItem::ToolOutput {
+            call_id: "c1".into(),
+            is_custom: false,
+            output: "Question sent to the user (q_1). Their answer will arrive when they respond."
+                .into(),
+            images: vec![],
+        },
+        HistoryItem::User {
+            source: UserSource::Wakeup,
+            text: "[question q_1 answered]\nStorage: SQLite".into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![QuestionResponse {
+                answers: vec![QuestionAnswer {
+                    header: Some("Storage".into()),
+                    question: "Where should sessions live?".into(),
+                    selected: vec!["SQLite".into()],
+                    other: None,
+                }],
+                cancelled: false,
+                timed_out: false,
+            }],
+        },
+        HistoryItem::User {
+            source: UserSource::Wakeup,
+            text: "[question q_2] The user did not answer.".into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![QuestionResponse {
+                answers: vec![QuestionAnswer {
+                    header: None,
+                    question: "Deploy now?".into(),
+                    selected: vec![],
+                    other: None,
+                }],
+                cancelled: true,
+                timed_out: true,
+            }],
+        },
+    ];
+    let mut s = Session::new();
+    s.restore(&history);
+    assert_eq!(labels(&s), ["U: ask me", "Q: Storage=SQLite", "Q: unanswered"]);
 }

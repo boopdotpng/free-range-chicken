@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
             text: "Describe this audio in one sentence.".into(),
             images: vec![],
             audio: vec![audio],
+            questions: vec![],
         },
     ];
     let mut shown = history[1].to_wire_value();

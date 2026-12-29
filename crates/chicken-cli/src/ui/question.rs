@@ -119,13 +119,24 @@ impl QuestionPrompt {
     fn build_response(&self, cancelled: bool) -> QuestionResponse {
         if cancelled {
             return QuestionResponse {
-                answers: Vec::new(),
+                answers: self
+                    .tabs
+                    .iter()
+                    .map(|t| QuestionAnswer {
+                        question: t.spec.question.clone(),
+                        header: t.spec.header.clone(),
+                        selected: Vec::new(),
+                        other: None,
+                    })
+                    .collect(),
                 cancelled: true,
+                timed_out: false,
             };
         }
         QuestionResponse {
             answers: self.tabs.iter().map(TabState::to_answer).collect(),
             cancelled: false,
+            timed_out: false,
         }
     }
 
@@ -709,8 +720,9 @@ impl Component for QuestionPrompt {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt && !shift => {
                 let tab = self.tab_mut();
                 if tab.cursor > 0 {
                     tab.cursor -= 1;
@@ -719,7 +731,7 @@ impl Component for QuestionPrompt {
                 }
                 Outcome::Handled
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt && !shift => {
                 let tab = self.tab_mut();
                 tab.cursor = (tab.cursor + 1) % tab.row_count();
                 Outcome::Handled

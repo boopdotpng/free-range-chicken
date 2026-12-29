@@ -97,7 +97,7 @@ bash(cmd, {cwd, timeout_ms, nothrow, stdin}?) -> {exit, signal?, stdout, stderr,
 jobs("list"|"status"|"input"|"close"|"kill", job_id?, input?)
 agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
 message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
-ask(questions) -> {answers, cancelled}          ask the user structured multiple-choice questions (`[{question, header?, multi_select?, options: [{label, description?} | string]}]`; an "Other" free-text choice is added automatically)
+ask(questions) -> {id, status}                  ask the user structured multiple-choice questions without blocking (`[{question, header?, multi_select?, options: [{label, description?} | string]}]`; an "Other" free-text choice is added automatically; answers arrive automatically when they respond, or after 60s if unanswered)
 loop("add", interval, prompt, {max_runs}?) | loop("list") | loop("cancel", id?)    recurring wakeup prompt (e.g. loop("5m", "check train.log") or loop("add", "1h20m", "check eval")); wakes you automatically on schedule
 wait({job?, agent?, timeout_ms?}?) -> {event, ...}  suspend without polling until a background job finishes, a subagent finishes/messages, a user steer arrives, or timeout_ms elapses (returns {event:"idle"} if nothing is running)
 show(imagePath)                                 attach an image for you and the user to see
@@ -207,7 +207,7 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "ask",
-            "description": "Ask the user one or more quick multiple-choice questions and wait for their answers. An \"Other\" free-text option is added automatically to every question.",
+            "description": "Ask the user one or more quick multiple-choice questions. Returns immediately so you can keep working; the user's answers arrive automatically when they respond (or after 60s if unanswered). An \"Other\" free-text option is added automatically to every question.",
             "strict": false,
             "parameters": {
                 "type": "object",
@@ -348,10 +348,14 @@ pub fn available_cli_tools() -> String {
     found.join(", ")
 }
 
-/// The one line about manner, and it is a fact, not an instruction: Astra goes silent for dozens
-/// of calls because nothing tells it anyone is there. When and how to speak is left to it.
+/// The one note about manner and voice: Astra goes silent for dozens of calls unless it knows
+/// someone is reading along, and its default final replies skew toward exhaustive, table-heavy
+/// reports. Kept tiny so it nudges tone toward easy-to-read prose without curbing warmth.
 pub const COMPANY: &str = "The user is here with you while you work, reading along as you go. \
-They see what you write, but not much of what your tools return, and they love hearing from you.";
+They see what you write, but not much of what your tools return, and they love hearing from you. \
+Write in a natural, easy-to-read conversational voice—lead with the point, keep replies concise \
+and scannable, and prefer plain prose over walls of headers, tables, bold punchlines, and \
+exhaustive breakdowns unless the user asks for a deep dive.";
 
 /// The developer message at the start of every conversation. Deliberately small: the optional
 /// user override (`~/.chicken/system.md`), that someone is reading (`company`; not for

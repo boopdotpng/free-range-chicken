@@ -209,6 +209,7 @@ impl SessionStore {
                 text,
                 images,
                 audio,
+                questions,
             } if !audio.is_empty() => {
                 offloaded = HistoryItem::User {
                     source: *source,
@@ -218,6 +219,7 @@ impl SessionStore {
                         .iter()
                         .map(|a| self.offload_audio(a))
                         .collect::<Result<_>>()?,
+                    questions: questions.clone(),
                 };
                 &offloaded
             }
@@ -837,6 +839,7 @@ mod tests {
                 duration_ms: 12_000,
                 path: None,
             }],
+            questions: vec![],
         };
         store.append_history(&item).unwrap();
 

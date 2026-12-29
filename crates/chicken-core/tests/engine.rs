@@ -1678,11 +1678,13 @@ async fn python_syntax_check_is_isolated_from_repo_modules() {
 }
 
 #[tokio::test]
-async fn ask_direct_tool_delivers_question_and_returns_answer() {
+async fn ask_direct_tool_is_nonblocking_and_delivers_answer_via_wakeup() {
     use chicken_core::types::{QuestionAnswer, QuestionResponse};
 
     let (_d, dir) = tmp();
+    std::fs::write(dir.join("note.txt"), "hello").unwrap();
     let model = ScriptedModel::new(vec![
+        // Turn 1: model asks a question; ask returns immediately without blocking!
         vec![call(
             "ask",
             json!({
@@ -1696,61 +1698,137 @@ async fn ask_direct_tool_delivers_question_and_returns_answer() {
                 }]
             }),
         )],
+        // Model can immediately keep working (read a file) even before the user answers.
+        vec![call("read", json!({ "path": "note.txt" }))],
+        vec![text("Ready while waiting for your answer.")],
+        // Turn 2 (wakeup when user answers): model sees the answer.
         vec![text("Using SQLite.")],
     ]);
     let (mut eng, handle, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
     handle.enable_question_ui();
 
-    let h = handle.clone();
-    let responder = tokio::spawn(async move {
-        let mut saw_answered = false;
-        while let Some(e) = ev.recv().await {
-            match e {
-                AgentEvent::QuestionRequested { id, questions } => {
-                    assert_eq!(questions.len(), 1);
-                    assert_eq!(questions[0].header.as_deref(), Some("Storage"));
-                    assert_eq!(questions[0].options.len(), 2);
-                    assert!(h.answer_question(
-                        &id,
-                        QuestionResponse {
-                            answers: vec![QuestionAnswer {
-                                header: Some("Storage".into()),
-                                question: questions[0].question.clone(),
-                                selected: vec!["SQLite".into()],
-                                other: None,
-                            }],
-                            cancelled: false,
-                        },
-                    ));
-                }
-                AgentEvent::QuestionAnswered { response, .. } => {
-                    assert!(!response.cancelled);
-                    saw_answered = true;
-                }
-                AgentEvent::TurnFinished { .. } => break,
-                _ => {}
-            }
-        }
-        saw_answered
-    });
-
-    let report = eng.run_turn("set up storage", vec![]).await.unwrap();
-    assert!(responder.await.unwrap());
-    assert_eq!(report.final_text, "Using SQLite.");
+    // First turn completes WITHOUT the user answering yet!
+    let report1 = eng.run_turn("set up storage", vec![]).await.unwrap();
+    assert_eq!(report1.final_text, "Ready while waiting for your answer.");
     let outs = tool_outputs(eng.history());
-    assert_eq!(outs, vec!["Storage: SQLite"]);
+    assert!(
+        outs[0].contains("Question sent to the user (q_1)"),
+        "ask should return immediately: {:?}",
+        outs
+    );
+
+    // Grab the QuestionRequested id emitted during turn 1.
+    let mut qid = None;
+    while let Ok(e) = ev.try_recv() {
+        if let AgentEvent::QuestionRequested { id, questions } = e {
+            assert_eq!(questions.len(), 1);
+            assert_eq!(questions[0].header.as_deref(), Some("Storage"));
+            qid = Some(id);
+        }
+    }
+    let qid = qid.expect("expected QuestionRequested event");
+
+    // Now the user answers while the engine is idle -> wakes up and persists Q&A in history.
+    assert!(handle.answer_question(
+        &qid,
+        QuestionResponse {
+            answers: vec![QuestionAnswer {
+                header: Some("Storage".into()),
+                question: "Where should sessions live?".into(),
+                selected: vec!["SQLite".into()],
+                other: None,
+            }],
+            cancelled: false,
+            timed_out: false,
+        },
+    ));
+    let wake = tokio::time::timeout(Duration::from_secs(2), eng.next_wakeup())
+        .await
+        .expect("question answer should wake engine");
+    assert_eq!(wake.question_responses().len(), 1);
+    assert!(wake.text().contains("Storage: SQLite"));
+
+    let report2 = eng.run_wakeup_turn(&wake).await.unwrap();
+    assert_eq!(report2.final_text, "Using SQLite.");
+    assert_paired(eng.history());
+
+    // Resuming the session from disk keeps the structured Q&A block.
+    let sid = eng.session_id().await;
+    drop(eng);
+    let mut resume_opts = options(&dir, &ScriptedModel::new(vec![]));
+    resume_opts.resume_session = Some(sid);
+    let (resumed, _, _) = Engine::new(resume_opts).await.unwrap();
+    let saved_q = resumed.history().iter().find_map(|item| match item {
+        HistoryItem::User { questions, .. } if !questions.is_empty() => Some(questions.clone()),
+        _ => None,
+    });
+    let saved_q = saved_q.expect("structured Q&A must persist in events.jsonl");
+    assert_eq!(saved_q[0].answers[0].selected, vec!["SQLite"]);
+}
+
+#[tokio::test]
+async fn ask_times_out_after_deadline_and_reports_only_no_answer() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![call(
+            "ask",
+            json!({
+                "questions": [{
+                    "header": "Mode",
+                    "question": "Which mode?",
+                    "options": ["Fast", "Careful"]
+                }]
+            }),
+        )],
+        vec![text("Asked.")],
+        vec![text("Okay, proceeding.")],
+    ]);
+    let mut opts = EngineOptions::new(dir.clone(), Arc::new(model));
+    opts.home = dir.join(".home");
+    opts.connect_mcp = false;
+    opts.question_timeout = Duration::from_millis(80);
+    let (mut eng, handle, mut ev) = Engine::new(opts).await.unwrap();
+    handle.enable_question_ui();
+
+    let report1 = eng.run_turn("start", vec![]).await.unwrap();
+    assert_eq!(report1.final_text, "Asked.");
+
+    // User does NOT answer -> after timeout, wakeup reports ONLY that the user did not answer.
+    let wake = tokio::time::timeout(Duration::from_secs(2), eng.next_wakeup())
+        .await
+        .expect("question timeout should wake engine");
+    assert_eq!(wake.text(), "[question q_1] The user did not answer.");
+    let resps = wake.question_responses();
+    assert_eq!(resps.len(), 1);
+    assert!(resps[0].timed_out);
+    assert_eq!(resps[0].answers[0].question, "Which mode?");
+
+    // UI event closes the prompt card with timed_out = true.
+    let mut saw_timeout_event = false;
+    while let Ok(e) = ev.try_recv() {
+        if let AgentEvent::QuestionAnswered { response, .. } = e
+            && response.timed_out
+        {
+            saw_timeout_event = true;
+        }
+    }
+    assert!(saw_timeout_event);
+
+    let report2 = eng.run_wakeup_turn(&wake).await.unwrap();
+    assert_eq!(report2.final_text, "Okay, proceeding.");
     assert_paired(eng.history());
 }
 
 #[tokio::test]
-async fn ask_in_code_repl_returns_structured_answers() {
+async fn ask_in_code_repl_returns_immediately_and_wait_hears_answer() {
     use chicken_core::types::{QuestionAnswer, QuestionResponse};
 
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![
         vec![code(
             r#"const res = await ask([{ header: "Auth", question: "Pick auth", options: ["OAuth", "API key"] }]);
-log(JSON.stringify(res));"#,
+const ev = await wait({ timeout_ms: 2000 });
+log(JSON.stringify({ res, ev }));"#,
         )],
         vec![text("Got it.")],
     ]);
@@ -1761,6 +1839,8 @@ log(JSON.stringify(res));"#,
     let responder = tokio::spawn(async move {
         while let Some(e) = ev.recv().await {
             if let AgentEvent::QuestionRequested { id, questions } = e {
+                // Let JS enter `await wait(...)` before delivering the answer.
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 h.answer_question(
                     &id,
                     QuestionResponse {
@@ -1771,6 +1851,7 @@ log(JSON.stringify(res));"#,
                             other: None,
                         }],
                         cancelled: false,
+                        timed_out: false,
                     },
                 );
             } else if matches!(e, AgentEvent::TurnFinished { .. }) {
@@ -1784,16 +1865,16 @@ log(JSON.stringify(res));"#,
     assert_eq!(report.final_text, "Got it.");
     let outs = tool_outputs(eng.history());
     assert!(
-        outs[0].contains("\"selected\":[\"OAuth\"]") && outs[0].contains("\"cancelled\":false"),
-        "unexpected REPL ask output: {}",
+        outs[0].contains("\"status\":\"asked\"") && outs[0].contains("\"event\":\"question_answered\""),
+        "unexpected REPL ask+wait output: {}",
         outs[0]
     );
 }
 
 #[tokio::test]
-async fn ask_fails_fast_when_headless_and_on_cancel() {
+async fn ask_fails_fast_when_headless() {
     let (_d, dir) = tmp();
-    // 1. Headless (enable_question_ui NOT called) fails immediately with a factual message.
+    // Headless (enable_question_ui NOT called) fails immediately with a factual message.
     let model = ScriptedModel::new(vec![
         vec![call(
             "ask",
@@ -1815,40 +1896,7 @@ async fn ask_fails_fast_when_headless_and_on_cancel() {
         "unexpected headless ask output: {}",
         outs[0]
     );
-
-    // 2. Active interactive ask interrupted by Esc cancels cleanly without hanging.
-    let (_d2, dir2) = tmp();
-    let model2 = ScriptedModel::new(vec![vec![call(
-        "ask",
-        json!({
-            "questions": [{
-                "question": "Continue?",
-                "options": ["Yes", "No"]
-            }]
-        }),
-    )]]);
-    let (mut eng2, handle2, mut ev2) = engine(&dir2, &model2, ToolMode::Hybrid).await;
-    handle2.enable_question_ui();
-    let h2 = handle2.clone();
-    let canceller = tokio::spawn(async move {
-        while let Some(e) = ev2.recv().await {
-            if matches!(e, AgentEvent::QuestionRequested { .. }) {
-                h2.cancel();
-            } else if matches!(e, AgentEvent::TurnFinished { .. }) {
-                break;
-            }
-        }
-    });
-    let report2 = eng2.run_turn("ask then cancel", vec![]).await.unwrap();
-    canceller.await.unwrap();
-    assert!(report2.cancelled);
-    assert!(
-        user_texts(eng2.history())
-            .iter()
-            .any(|t| t == "[The user interrupted this turn.]"),
-        "interrupted turn must append the interrupt notice for the model"
-    );
-    assert_paired(eng2.history());
+    assert_paired(eng.history());
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@ use super::theme::{accent, chip, dim, ink, muted, paper, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::types::ReasoningEffort;
-use chicken_view::models::{Picker, context_label, efforts};
+use chicken_view::models::{Picker, context_label, efforts, step_effort};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -40,14 +40,7 @@ impl ModelList {
 
     fn step_effort(&mut self, delta: isize) {
         let Some(m) = self.picker.chosen() else { return };
-        let levels = efforts(m);
-        if levels.is_empty() {
-            return;
-        }
-        let cur = m.clamp_effort(self.effort);
-        let idx = levels.iter().position(|&e| e == cur).unwrap_or(0) as isize;
-        let next = (idx + delta).clamp(0, levels.len() as isize - 1) as usize;
-        self.effort = levels[next];
+        self.effort = step_effort(self.effort, m, delta);
     }
 }
 
@@ -220,7 +213,10 @@ impl Component for ModelList {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return Outcome::Ignored;
         }
+        let shift = key.modifiers == KeyModifiers::SHIFT;
         match key.code {
+            KeyCode::Up if shift => self.step_effort(1),
+            KeyCode::Down if shift => self.step_effort(-1),
             KeyCode::Up | KeyCode::Char('k') => self.picker.up(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.picker.down(),
             KeyCode::Left | KeyCode::Char('h') => self.step_effort(-1),

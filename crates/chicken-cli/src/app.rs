@@ -155,6 +155,8 @@ pub struct App {
     dock: AgentDock,
     /// Active interactive question prompt from the `ask` tool (replaces composer while open).
     question: Option<QuestionPrompt>,
+    /// Additional questions that arrived while one is already open.
+    question_queue: VecDeque<QuestionPrompt>,
     overlay: Option<Box<dyn Overlay>>,
     gallery: Gallery,
     handle: EngineHandle,
@@ -577,15 +579,22 @@ impl App {
         }
         match &ev {
             AgentEvent::QuestionRequested { id, questions } => {
-                self.dock.focused = false;
-                self.question = Some(QuestionPrompt::new(id.clone(), questions.clone()));
+                let prompt = QuestionPrompt::new(id.clone(), questions.clone());
+                if self.question.is_none() {
+                    self.dock.focused = false;
+                    self.question = Some(prompt);
+                } else {
+                    self.question_queue.push_back(prompt);
+                }
                 if !self.focused {
                     let _ = self.term.notify("chicken has a question for you");
                 }
             }
             AgentEvent::QuestionAnswered { id, .. } => {
                 if self.question.as_ref().is_some_and(|q| q.id == *id) {
-                    self.question = None;
+                    self.question = self.question_queue.pop_front();
+                } else {
+                    self.question_queue.retain(|q| q.id != *id);
                 }
             }
             _ => {}
@@ -1027,6 +1036,15 @@ impl App {
         self.set_effort(next);
     }
 
+    /// Shift+Up / Shift+Down: nudge reasoning effort up or down one level.
+    fn step_effort(&mut self, delta: isize) {
+        let current = self.handle.settings().effort;
+        let next = view_models::step_effort(current, &self.handle.model(), delta);
+        if next != current {
+            self.set_effort(next);
+        }
+    }
+
     /// `/theme [auto|dark|light]`: switch color scheme, or toggle dark ↔ light when bare.
     fn theme_command(&mut self, arg: &str) {
         use std::sync::atomic::Ordering;
@@ -1313,7 +1331,11 @@ impl App {
                 }
             }
             Action::AnswerQuestion { id, response } => {
-                self.question = None;
+                if self.question.as_ref().is_some_and(|q| q.id == id) {
+                    self.question = self.question_queue.pop_front();
+                } else {
+                    self.question_queue.retain(|q| q.id != id);
+                }
                 self.handle.answer_question(&id, response);
             }
             Action::RefreshUsage => self.refresh_account_usage(),
@@ -1737,6 +1759,8 @@ impl App {
                 self.quit_until = Some(Instant::now() + QUIT_WINDOW);
             }
             KeyCode::BackTab => self.cycle_effort(),
+            KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => self.step_effort(1),
+            KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => self.step_effort(-1),
             KeyCode::PageUp => self.pane().transcript.scroll_by(PAGE),
             KeyCode::PageDown => self.pane().transcript.scroll_by(-PAGE),
             _ => {}
@@ -2040,6 +2064,7 @@ pub async fn chat(
         agent_panes: HashMap::new(),
         dock: AgentDock::default(),
         question: None,
+        question_queue: VecDeque::new(),
         overlay: None,
         gallery: Gallery::new(loaded_tx),
         handle,

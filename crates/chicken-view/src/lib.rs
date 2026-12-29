@@ -17,6 +17,7 @@ pub mod stretch;
 pub mod tuning;
 
 pub use session::{
-    AgentStatus, AgentView, Applied, Block, Fresh, ImageRef, Item, Job, Phase, Session, Tone, Turn, Voice,
+    AgentStatus, AgentView, Applied, Block, Fresh, ImageRef, Item, Job, Phase, QuestionEntry,
+    QuestionOutcome, Session, Tone, Turn, Voice,
 };
 pub use stretch::{Bit, Ink, Outcome, Step, Stretch};

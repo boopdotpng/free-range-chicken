@@ -224,6 +224,9 @@ pub enum HistoryItem {
         images: Vec<ImageAttachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audio: Vec<AudioAttachment>,
+        /// Structured Q&A responses persisted for `/resume` rendering (ignored on the wire).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<QuestionResponse>,
     },
     Reasoning {
         id: String,
@@ -266,7 +269,23 @@ pub enum HistoryItem {
 
 impl HistoryItem {
     pub(crate) fn notice(source: UserSource, text: String) -> Self {
-        Self::User { source, text, images: Vec::new(), audio: Vec::new() }
+        Self::User {
+            source,
+            text,
+            images: Vec::new(),
+            audio: Vec::new(),
+            questions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn wakeup(text: String, questions: Vec<QuestionResponse>) -> Self {
+        Self::User {
+            source: UserSource::Wakeup,
+            text,
+            images: Vec::new(),
+            audio: Vec::new(),
+            questions,
+        }
     }
 
     /// Convert into an exact OpenAI Responses API `input` element obeying all GPT-6.2+/6.3 rules:
@@ -664,11 +683,16 @@ pub struct QuestionResponse {
     pub answers: Vec<QuestionAnswer>,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 impl QuestionResponse {
-    /// Compact plain-text summary returned by the direct `ask` tool.
+    /// Compact plain-text summary returned to the model.
     pub fn format_for_model(&self) -> String {
+        if self.timed_out {
+            return "The user did not answer.".into();
+        }
         if self.cancelled {
             return "The user dismissed the question without answering.".into();
         }
@@ -807,6 +831,7 @@ mod audio_tests {
                 duration_ms: 12_400,
                 path: Some("/tmp/a.wav".into()),
             }],
+            questions: vec![],
         };
         assert_eq!(
             item.to_wire_value(),

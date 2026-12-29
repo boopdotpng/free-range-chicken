@@ -216,8 +216,10 @@ impl Component for ComposerView {
     fn key(&mut self, key: &KeyEvent, cx: &Cx) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_ = key.modifiers.contains(KeyModifiers::SUPER);
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up if !ctrl && !alt && !shift && !super_ => {
                 if !self.vertical(false) {
                     if !cx.session.queue.items.is_empty() {
                         return Outcome::Act(Action::RestoreSteers);
@@ -229,7 +231,7 @@ impl Component for ComposerView {
                 }
                 return Outcome::Handled;
             }
-            KeyCode::Down if !ctrl && !alt && !key.modifiers.contains(KeyModifiers::SUPER) => {
+            KeyCode::Down if !ctrl && !alt && !shift && !super_ => {
                 if !self.vertical(true)
                     && !self.history_next()
                     && !cx.root.all_agents().is_empty()

@@ -330,8 +330,12 @@ impl Component for CommandMenu {
         let selected = self.selected.min(list.len() - 1);
         let cmd = list[selected];
         match key.code {
-            KeyCode::Up => self.selected = selected.checked_sub(1).unwrap_or(list.len() - 1),
-            KeyCode::Down => self.selected = (selected + 1) % list.len(),
+            KeyCode::Up if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.selected = selected.checked_sub(1).unwrap_or(list.len() - 1);
+            }
+            KeyCode::Down if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.selected = (selected + 1) % list.len();
+            }
             KeyCode::Esc => self.dismissed = Some(self.draft.clone()),
             KeyCode::Tab => {
                 let text = if cmd.takes_args() {
