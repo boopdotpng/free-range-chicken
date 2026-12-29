@@ -22,8 +22,6 @@ use std::time::Instant;
 
 /// Max grain pips shown inline on the live `Working` header before rolling older ones into `…`.
 const INLINE_PIPS: usize = 16;
-/// Short settled stretches (<= this many steps) collapse to just their summary line.
-const SHORT_SETTLED_STEPS: usize = 3;
 
 fn anim_epoch(now: Instant) -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -74,8 +72,9 @@ pub fn layout(
             vec![Span::styled("● ", dot), Span::styled(header, SETTLED)],
             width,
         ));
-        // Collapse short completed activities completely; keep the trail for longer runs or Ctrl+O.
-        if expanded || st.steps.len() > SHORT_SETTLED_STEPS {
+        // Settled stretches collapse to their plain-English summary; click or Ctrl+O unfolds
+        // the grain-pip trail alongside its legend and per-step breakdown.
+        if expanded {
             lines.push(strip(st, width));
         }
     }
