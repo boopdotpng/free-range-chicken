@@ -223,11 +223,13 @@ pub fn fetch_clipboard_image_from(endpoint: &str, dest: &Path) -> Result<PathBuf
 }
 
 /// Ask the local Mac over the active SSH bridge whether macOS is currently in light mode.
+#[cfg(not(target_os = "macos"))]
 pub fn query_remote_light_mode() -> Option<bool> {
     let endpoint = discover_endpoint()?;
     query_remote_light_mode_from(&endpoint)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn query_remote_light_mode_from(endpoint: &str) -> Option<bool> {
     let mut stream = BridgeStream::connect(endpoint).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
