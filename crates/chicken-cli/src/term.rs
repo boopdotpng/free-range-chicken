@@ -35,9 +35,6 @@ pub struct Term {
     mouse: bool,
     /// Protocol images currently on screen, with the screen size they were placed at.
     placed: Vec<(Placement, Rect)>,
-    /// Snapshot of the last drawn frame buffer. Ratatui swaps and resets `current_buffer_mut()`
-    /// at the end of `Terminal::draw`, so selection copy must read from the last drawn frame.
-    last_frame: ratatui::buffer::Buffer,
     last_title: String,
     last_progress: Progress,
 }
@@ -78,7 +75,6 @@ impl Term {
                 graphics: Graphics::detect(),
                 mouse,
                 placed: Vec::new(),
-                last_frame: ratatui::buffer::Buffer::default(),
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
             },
@@ -108,11 +104,6 @@ impl Term {
             (None, Some(os_light)) => (os_light, true),
             (None, None) => (false, false),
         }
-    }
-
-    /// Extract plain text from the last drawn frame buffer between two `(col, row)` endpoints.
-    pub fn extract_selection(&self, a: (u16, u16), b: (u16, u16)) -> String {
-        extract_selection_from_buffer(&self.last_frame, a, b)
     }
 
     pub fn graphics(&self) -> Graphics {
@@ -159,7 +150,6 @@ impl Term {
         let mut links = Vec::new();
         let mut placements = Vec::new();
         let mut area = Rect::default();
-        let mut snapshot = None;
         let result = self.term.draw(|frame| {
             area = frame.area();
             let mut canvas = Canvas::new(frame.buffer_mut());
@@ -167,14 +157,10 @@ impl Term {
             let cursor = canvas.cursor;
             links = std::mem::take(&mut canvas.links);
             placements = std::mem::take(&mut canvas.placements);
-            snapshot = Some(frame.buffer_mut().clone());
             if let Some(c) = cursor {
                 frame.set_cursor_position(c);
             }
         });
-        if let Some(buf) = snapshot {
-            self.last_frame = buf;
-        }
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
@@ -284,7 +270,6 @@ impl Term {
         // position, which can block over SSH or consume input meant for the composer.
         self.term =
             DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
-        self.last_frame = ratatui::buffer::Buffer::default();
         Ok(result)
     }
 }
@@ -379,10 +364,10 @@ fn query_terminal_light_mode() -> Option<bool> {
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(light) = parse_terminal_theme_reply(&buf) {
-            // Drain any trailing bytes from the second reply within a 10ms window so they
-            // don't leak into `EventStream`.
+            // If the terminal answered both probes already, don't wait for a third.
+            // Otherwise drain the other reply so it doesn't leak into `EventStream`.
             let drain_until = Instant::now() + Duration::from_millis(12);
-            while Instant::now() < drain_until {
+            while !both_theme_replies(&buf) && Instant::now() < drain_until {
                 let mut pfd = libc::pollfd {
                     fd: 0,
                     events: libc::POLLIN,
@@ -392,14 +377,25 @@ fn query_terminal_light_mode() -> Option<bool> {
                 if rc <= 0 {
                     break;
                 }
-                if stdin.read(&mut tmp).unwrap_or(0) == 0 {
+                let n = stdin.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
                     break;
                 }
+                buf.extend_from_slice(&tmp[..n]);
             }
             return Some(light);
         }
     }
     parse_terminal_theme_reply(&buf)
+}
+
+#[cfg(unix)]
+fn both_theme_replies(bytes: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(bytes);
+    (s.contains("\x1b[?997;1n") || s.contains("\x1b[?997;2n"))
+        && s.split_once("11;rgb:").is_some_and(|(_, tail)| {
+            tail.contains('\x07') || tail.contains("\x1b\\")
+        })
 }
 
 #[cfg(not(unix))]
@@ -447,17 +443,18 @@ fn colorfgbg_is_light() -> Option<bool> {
     Some(bg == 7 || bg >= 10)
 }
 
-/// Check macOS system appearance (`defaults read -g AppleInterfaceStyle`).
+/// Check macOS system appearance without forking `defaults` at startup and every 2s.
 /// Returns `Some(false)` in Dark mode, `Some(true)` in Light mode, `None` on non-macOS.
 pub fn os_light_mode() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        Some(!text.trim().eq_ignore_ascii_case("dark"))
+        use objc2_foundation::{NSUserDefaults, ns_string};
+        objc2::rc::autoreleasepool(|_| {
+            let style = NSUserDefaults::standardUserDefaults()
+                .stringForKey(ns_string!("AppleInterfaceStyle"));
+            // Light mode normally has no AppleInterfaceStyle key.
+            Some(!style.is_some_and(|s| s.to_string().eq_ignore_ascii_case("dark")))
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -466,7 +463,7 @@ pub fn os_light_mode() -> Option<bool> {
 }
 
 /// Extract plain text from a rendered ratatui buffer between two `(col, row)` endpoints.
-fn extract_selection_from_buffer(
+pub fn extract_selection_from_buffer(
     buf: &ratatui::buffer::Buffer,
     a: (u16, u16),
     b: (u16, u16),
@@ -513,6 +510,15 @@ fn extract_selection_from_buffer(
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_draining_only_after_both_complete_replies() {
+        assert!(!both_theme_replies(b"\x1b[?997;1n"));
+        assert!(!both_theme_replies(b"\x1b[?997;1n\x1b]11;rgb:0/0/0\x1b"));
+        assert!(both_theme_replies(b"\x1b[?997;1n\x1b]11;rgb:0/0/0\x1b\\"));
+        assert!(both_theme_replies(b"\x1b]11;rgb:f/f/f\x07\x1b[?997;2n"));
+    }
 
     #[test]
     fn parses_dsr_and_osc11_replies() {

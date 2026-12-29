@@ -301,6 +301,7 @@ async fn main() -> Result<ExitCode> {
                 home: home.clone(),
                 http: http.clone(),
                 demo: cli.demo,
+                resumed: is_resumed,
                 verbose: cli.verbose,
                 focus,
             };
