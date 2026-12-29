@@ -37,9 +37,11 @@ priority and reasoning summaries are independent. The audited backend
 rejected `ultra` and `persistent` as effort values despite their catalog
 entries. Codex implemented them through delegation and extra instructions.
 
-**Trusted workspaces only.** Shell commands run with the user's privileges,
-devices, sockets and network access. There is no local sandbox or approval
-step. This lets the harness work with hardware that a sandbox can hide.
+**Trusted workspaces only.** Chicken asks for trust before loading project
+instructions or starting project MCP servers. Shell commands retain device,
+socket and network access. The default credential fence (macOS Seatbelt or
+Linux `bwrap`) blocks sensitive paths but gives all shell commands read-only
+access to `~/.ssh`, including private keys, for Git and SSH.
 
 ## Execution and verification
 

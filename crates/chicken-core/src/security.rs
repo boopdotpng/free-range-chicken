@@ -45,6 +45,7 @@ pub struct ProtectedEntry {
 }
 
 /// Sensitive user paths blocked for both read and write in `FenceMode::Standard`.
+/// Shells can read `.ssh` for Git and OpenSSH; native tools still block the whole directory.
 /// Deliberately leaves `$TMPDIR`, workspaces, toolchains, `~/.zshrc`, `.git/hooks`, and
 /// `~/.chicken/sessions/` accessible so normal development stays frictionless.
 pub fn protected_entries(home: &Path, chicken_home: &Path) -> Vec<ProtectedEntry> {
@@ -254,13 +255,25 @@ pub fn bash_fence_hint(
     let err_lower = stderr.to_ascii_lowercase();
     let looks_denied = err_lower.contains("operation not permitted")
         || err_lower.contains("permission denied")
+        || err_lower.contains("read-only file system")
         || err_lower.contains("sandbox_apply");
     if !looks_denied {
         return None;
     }
     let home = dirs::home_dir()?;
+    let ssh = home.join(".ssh");
+    // A server rejecting a public key is not evidence of a local file denial,
+    // even if the command included `-i ~/.ssh/...`.
+    if stderr.contains(".ssh/")
+        && (err_lower.contains("operation not permitted") || err_lower.contains("read-only file system"))
+    {
+        return Some("[Chicken allows SSH key reads but keeps ~/.ssh read-only.]");
+    }
     let haystack = format!("{command}\n{stderr}");
     let touches_protected = protected_entries(&home, chicken_home).into_iter().any(|entry| {
+        if entry.path == ssh {
+            return false;
+        }
         if let Some(full) = entry.path.to_str()
             && haystack.contains(full)
         {
@@ -277,7 +290,7 @@ pub fn bash_fence_hint(
     });
     if touches_protected || err_lower.contains("sandbox_apply") {
         Some(
-            "[Blocked by Chicken's local credential fence — protects SSH/cloud keys, keychains, \
+            "[Blocked by Chicken's local credential fence — protects cloud keys, keychains, \
 browser profiles, and Chicken auth. Ask the user to run /yolo if access is genuinely needed.]",
         )
     } else {
@@ -302,11 +315,12 @@ fn sbpl_escape(s: &str) -> String {
 /// Build the macOS Seatbelt (`.sb`) profile for `FenceMode::Standard`:
 /// - Allows normal local reads/writes (workspaces, `$TMPDIR`, toolchains, caches, hooks, zshrc)
 ///   and normal network access (`git clone`, `cargo`, `lake`, etc.).
-/// - Denies read & write to sensitive credential paths (keys, tokens, keychains, browsers, Chicken auth/trust).
+/// - Makes `.ssh` read-only and denies reads and writes to other protected paths.
 #[cfg(any(target_os = "macos", test))]
 pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
     let mut out = String::from("(version 1)\n(allow default)\n");
     let mut rules = Vec::new();
+    let ssh = home.join(".ssh");
     for entry in protected_entries(home, chicken_home) {
         let mut variants = vec![entry.path.clone()];
         let canon = resolve_canonical(&entry.path);
@@ -316,7 +330,12 @@ pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
         let op = if entry.is_file { "literal" } else { "subpath" };
         for p in variants {
             if let Some(s) = p.to_str() {
-                rules.push(format!("  ({op} \"{}\")", sbpl_escape(s)));
+                let filter = format!("({op} \"{}\")", sbpl_escape(s));
+                if entry.path == ssh {
+                    out.push_str(&format!("(deny file-write* {filter})\n"));
+                } else {
+                    rules.push(format!("  {filter}"));
+                }
             }
         }
     }
@@ -353,8 +372,8 @@ pub fn find_bwrap() -> Option<PathBuf> {
 /// Build `bwrap` arguments for `FenceMode::Standard` on Linux:
 /// - `--dev-bind / /` preserves full device access (`/dev/tenstorrent/*`, `/dev/dri/*`, serial
 ///   ports, `$TMPDIR`, workspaces, `SSH_AUTH_SOCK`, and full network).
-/// - Existing protected directories are masked with an empty `0000` tmpfs; existing protected
-///   files are masked with read-only `/dev/null`.
+/// - Mask protected directories with tmpfs and protected files with read-only `/dev/null`.
+///   Keep `.ssh` visible via a read-only bind instead.
 #[cfg(any(target_os = "linux", test))]
 pub fn bwrap_args(home: &Path, chicken_home: &Path) -> Vec<String> {
     let mut args = vec![
@@ -364,6 +383,7 @@ pub fn bwrap_args(home: &Path, chicken_home: &Path) -> Vec<String> {
         "--die-with-parent".into(),
     ];
     let mut seen = std::collections::HashSet::new();
+    let ssh = home.join(".ssh");
     for entry in protected_entries(home, chicken_home) {
         let mut variants = vec![entry.path.clone()];
         let canon = resolve_canonical(&entry.path);
@@ -377,6 +397,14 @@ pub fn bwrap_args(home: &Path, chicken_home: &Path) -> Vec<String> {
             let Some(s) = p.to_str() else {
                 continue;
             };
+            if entry.path == ssh {
+                // Do not mark it seen: another protected path may resolve to the
+                // same directory, in which case the stricter mask still applies.
+                if meta.is_dir() {
+                    args.extend(["--ro-bind".into(), s.into(), s.into()]);
+                }
+                continue;
+            }
             if !seen.insert(s.to_owned()) {
                 continue;
             }
@@ -559,6 +587,54 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_profiles_keep_ssh_read_only_and_other_credentials_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let ch = home.join(".chicken");
+        let ssh = home.join("ssh-dir");
+        let aws = home.join(".aws");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::create_dir(&aws).unwrap();
+        std::os::unix::fs::symlink(&ssh, home.join(".ssh")).unwrap();
+
+        let profile = seatbelt_profile(&home, &ch);
+        let (before, hidden) = profile.split_once("(deny file-read* file-write*").unwrap();
+        for path in [home.join(".ssh"), ssh.clone()] {
+            let filter = format!("(subpath \"{}\")", path.display());
+            assert!(before.contains(&format!("(deny file-write* {filter})")));
+            assert!(!hidden.contains(&filter));
+        }
+        assert!(hidden.contains(&format!("(subpath \"{}\")", aws.display())));
+
+        let args = bwrap_args(&home, &ch);
+        let ssh = ssh.to_str().unwrap();
+        assert!(args.windows(3).any(|a| a == ["--ro-bind", ssh, ssh]));
+        assert!(!args.windows(2).any(|a| a == ["--tmpfs", ssh]));
+        assert!(args.windows(2).any(|a| a == ["--tmpfs", aws.to_str().unwrap()]));
+    }
+
+    #[test]
+    fn ssh_auth_failure_is_not_a_fence_denial() {
+        let ch = Path::new("/tmp/chicken");
+        assert_eq!(
+            bash_fence_hint(
+                "ssh -i ~/.ssh/id_ed25519 git@github.com",
+                "git@github.com: Permission denied (publickey).",
+                ch,
+                FenceMode::Standard,
+            ),
+            None
+        );
+        let hint = bash_fence_hint(
+            "touch ~/.ssh/config",
+            "touch: ~/.ssh/config: Read-only file system",
+            ch,
+            FenceMode::Standard,
+        );
+        assert!(hint.unwrap().contains("read-only"));
+    }
 
     #[test]
     fn protected_paths_catch_direct_and_symlink_access() {

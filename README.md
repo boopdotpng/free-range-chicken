@@ -29,7 +29,7 @@ Thread files live under `~/.chicken/sessions/<id>/` (or `$CHICKEN_HOME/sessions/
 
 ## what did we get rid of?
 
-- Lightweight local credential fence by default (blocks `~/.ssh`, `~/.aws`, keychains, browser profiles, and Chicken auth/trust via macOS Seatbelt / Linux `bwrap`, while keeping workspaces, `$TMPDIR`, toolchains, caches, and full network unrestricted). Use `--yolo` or `/yolo` to disable; new repos with `.mcp.json` or instruction files ask for trust once.
+- Full network access by default. The local credential fence (macOS Seatbelt / Linux `bwrap`) makes `~/.ssh` read-only for shell commands so Git and SSH work with existing hosts and keys. **Any shell command can read private keys.** Verify new hosts outside Chicken first. Native file tools still block `~/.ssh`. The fence also blocks cloud credentials, keychains, browser profiles, and Chicken auth/trust. Use `--yolo` or `/yolo` to disable it.
 - Facts, not instructions: the model is told its environment, project instructions (`AGENTS.md`/`CLAUDE.md`) and tool docs, never how to work. One of those facts is that you are there, reading along, and like hearing from it. No built-in web search, plugins, skills or bundled MCP servers. Project-configured MCP tools load on demand.
 - No mandatory Code Mode. The default is `read`, `bash`, `edit`, `agent`, `message`, `handoff` (plus `mcp` when configured) and persistent JavaScript `code` for bulk work.
 - No adaptive reasoning. You choose the effort; `high` is the default.

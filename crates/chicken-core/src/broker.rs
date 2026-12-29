@@ -1144,7 +1144,7 @@ impl ToolBroker {
     }
 
     /// Execute a shell command with **10s sync-to-async auto-promotion** and full capture logging.
-    /// No sandbox, no permission prompts, explicit `exit` code always preserved.
+    /// Applies the current credential fence without prompting; preserves explicit `exit` codes.
     /// By default stdin is `/dev/null` so tools like `rg` don't hang; set `stdin_pipe: true` to
     /// open a writable stdin pipe for `jobs("input", ...)`.
     pub async fn bash_run(
