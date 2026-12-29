@@ -250,18 +250,30 @@ pub fn resolve_shell() -> String {
     "/bin/sh".to_owned()
 }
 
+/// The one line about manner, and it is a fact, not an instruction: Astra goes silent for dozens
+/// of calls because nothing tells it anyone is there. When and how to speak is left to it.
+pub const COMPANY: &str = "The user is here with you while you work, reading along as you go. \
+They see what you write, but not much of what your tools return, and they love hearing from you.";
+
 /// The developer message at the start of every conversation. Deliberately small: the optional
-/// user override (`~/.chicken/system.md`), facts about the environment, project instructions
+/// user override (`~/.chicken/system.md`), that someone is reading (`company`; not for
+/// subagents, whose reader is another model), facts about the environment, project instructions
 /// and an MCP index. Behavior comes from the tools, not from prose rules.
 pub fn developer_prompt(
     cwd: &Path,
     workspace: &WorkspaceContext,
     mcp_manifest: &str,
     system_override: Option<&str>,
+    company: bool,
 ) -> String {
     let mut out = String::new();
     if let Some(sys) = system_override.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(sys);
+        out.push_str("\n\n");
+    }
+
+    if company {
+        out.push_str(COMPANY);
         out.push_str("\n\n");
     }
 

@@ -1230,3 +1230,21 @@ async fn bash_uses_null_stdin_so_stdin_sniffing_commands_never_hang() {
         "command should exit immediately rather than blocking on piped stdin"
     );
 }
+
+#[tokio::test]
+async fn the_main_thread_knows_someone_is_there_and_fresh_subagents_do_not() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::routed(vec![
+        ("go", vec![call("agent", json!({"prompt": "look around", "fork": false}))]),
+        ("look around", vec![text("Looked.")]),
+        ("go", vec![text("Done.")]),
+    ]);
+    let (mut engine, _handle, _events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    engine.run_turn("go", vec![]).await.unwrap();
+    for request in model.requests() {
+        let HistoryItem::Developer { text } = &request[0] else { panic!("no developer message") };
+        let main = user_texts(&request)[0] == "go";
+        assert_eq!(text.contains(chicken_core::profile::COMPANY), main);
+    }
+    assert_eq!(model.requests().len(), 3);
+}

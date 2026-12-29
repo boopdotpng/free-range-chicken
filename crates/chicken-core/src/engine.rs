@@ -414,6 +414,8 @@ pub struct Engine {
     pending_jobs: Vec<JobNotification>,
     inbox_rx: mpsc::UnboundedReceiver<InboxItem>,
     pending_inbox: Vec<InboxItem>,
+    /// 0 for the user's own thread, more for subagents.
+    depth: u32,
     prompt_cache_key: Option<String>,
     /// Fixed for the session so the tool list (part of the cached prefix) never changes.
     has_mcp: bool,
@@ -476,7 +478,7 @@ impl Engine {
         } else if let Some(h) = opts.initial_history.clone() {
             h
         } else {
-            base_history(&opts.cwd, &opts.home, &mcp).await
+            base_history(&opts.cwd, &opts.home, &mcp, opts.depth == 0).await
         };
             if !resumed {
             for item in &history {
@@ -559,6 +561,7 @@ impl Engine {
             inbox_rx,
             pending_inbox: Vec::new(),
             prompt_cache_key: opts.prompt_cache_key,
+            depth: opts.depth,
             has_mcp,
             applied: None,
             model_calls: 0,
@@ -1410,7 +1413,7 @@ impl Engine {
         }
 
         self.history.clear();
-        for item in base_history(&self.cwd, &self.home, &self.mcp).await {
+        for item in base_history(&self.cwd, &self.home, &self.mcp, self.depth == 0).await {
             self.push(item).await;
         }
         match how {
@@ -1449,12 +1452,13 @@ async fn base_history(
     cwd: &std::path::Path,
     home: &std::path::Path,
     mcp: &McpManager,
+    company: bool,
 ) -> Vec<HistoryItem> {
     let workspace = discover_workspace(cwd);
     let manifest = mcp.compact_manifest().await;
     let system_override = std::fs::read_to_string(home.join("system.md")).ok();
     let prompt =
-        profile::developer_prompt(cwd, &workspace, &manifest, system_override.as_deref());
+        profile::developer_prompt(cwd, &workspace, &manifest, system_override.as_deref(), company);
     vec![HistoryItem::Developer { text: prompt }]
 }
 

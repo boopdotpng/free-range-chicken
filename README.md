@@ -24,7 +24,7 @@ Press Enter during a turn to queue a note, or ↑ to pull unsent notes back for 
 ## what did we get rid of?
 
 - No local sandbox, permission prompts or Guardian. Commands run with your privileges. Use trusted workspaces only.
-- Facts, not instructions: the model is told its environment, project instructions (`AGENTS.md`/`CLAUDE.md`) and tool docs, never how to work. No built-in web search, plugins, skills or bundled MCP servers. Project-configured MCP tools load on demand.
+- Facts, not instructions: the model is told its environment, project instructions (`AGENTS.md`/`CLAUDE.md`) and tool docs, never how to work. One of those facts is that you are there, reading along, and like hearing from it. No built-in web search, plugins, skills or bundled MCP servers. Project-configured MCP tools load on demand.
 - No mandatory Code Mode. The default is `read`, `bash`, `edit`, `agent`, `message`, `handoff` (plus `mcp` when configured) and persistent JavaScript `code` for bulk work.
 - No adaptive reasoning. You choose the effort; `high` is the default.
 - Automatic compaction keeps long sessions running: the server's own compaction is prepared in the background and swapped in instantly, with the user's words carried verbatim and the full transcript on disk. No built-in memory. Any model in the account's catalog can be picked (`/model`); context limits follow the model. Diagnostics stay local.
