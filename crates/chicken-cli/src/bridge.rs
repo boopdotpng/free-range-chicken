@@ -335,11 +335,18 @@ pub fn run_ssh(args: &[String]) -> Result<ExitCode> {
     cmd.args(&ssh_prefix);
     cmd.arg(&dest);
 
+    let gfx_export = match images::Graphics::detect() {
+        images::Graphics::Kitty => "export CHICKEN_SSH_GRAPHICS='kitty'\n",
+        images::Graphics::Iterm => "export CHICKEN_SSH_GRAPHICS='iterm'\n",
+        images::Graphics::Halfblocks => "",
+    };
+
     // Update a stable per-user symlink on the remote host so even reattached `tmux` panes can
     // discover the newest live bridge socket without refreshing their environment.
     let remote_bootstrap = if remote_cmd.is_empty() {
         format!(
             "export CHICKEN_BRIDGE='{remote_sock}'\n\
+{gfx_export}\
 ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true\n\
 \"${{SHELL:-/bin/bash}}\" -l\n\
 _rc=$?; rm -f '{remote_sock}'; exit $_rc"
@@ -348,6 +355,7 @@ _rc=$?; rm -f '{remote_sock}'; exit $_rc"
         let user_cmd = remote_cmd.join(" ");
         format!(
             "export CHICKEN_BRIDGE='{remote_sock}'\n\
+{gfx_export}\
 ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true\n\
 {user_cmd}\n\
 _rc=$?; rm -f '{remote_sock}'; exit $_rc"

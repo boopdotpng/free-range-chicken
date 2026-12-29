@@ -503,12 +503,20 @@ impl Graphics {
             return Self::Halfblocks;
         }
         let program = var("TERM_PROGRAM");
+        let term = var("TERM");
+        let ssh_gfx = var("CHICKEN_SSH_GRAPHICS");
         if !var("KITTY_WINDOW_ID").is_empty()
-            || var("TERM").contains("kitty")
+            || term.contains("kitty")
+            || term.contains("ghostty")
             || program == "ghostty"
+            || ssh_gfx == "kitty"
         {
             Self::Kitty
-        } else if program == "iTerm.app" || program == "WezTerm" || var("LC_TERMINAL") == "iTerm2" {
+        } else if program == "iTerm.app"
+            || program == "WezTerm"
+            || var("LC_TERMINAL") == "iTerm2"
+            || ssh_gfx == "iterm"
+        {
             Self::Iterm
         } else {
             Self::Halfblocks
