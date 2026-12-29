@@ -162,7 +162,7 @@ Astra works in long silent stretches where the model, not the tools, is the wait
 - **Settled:** a quiet one-line receipt, by name and in order of consequence: files edited with `+N −M`, how commands ended (still-failing ones first), then what was looked at. Only checks (tests, builds, lints) earn a `✓`. A search with no matches is not a failure.
 - **Unfolded** (click, or Ctrl+O): every step in the same columns, with full commands.
 - **The model's words come first.** `●` marks only prose: gray for commentary, yolk for the final answer.
-- **The page holds still.** Rows freed when a stretch folds are held as blanks for the next prose to fill, and a scrolled reader keeps their place.
+- **The page holds still.** Rows freed when a stretch folds are held as blanks for the next prose to fill, and a scrolled reader keeps their place. The footer offers a jump back to the bottom; no scrollbar is drawn over the transcript.
 - After repeated failures the sun turns red for the user; nothing is sent to the model.
 - **Bottom bar:** show measured context use on the left (click for `/stats`) when no notice, scroll hint or background work takes priority. Keep settings on the right.
 

@@ -2,7 +2,7 @@
 //! Each item is laid out once per revision, width and detail setting; a frame only lays out
 //! items that changed and draws the rows on screen.
 use super::blocks::{self, Laid};
-use super::theme::{accent, blend, dim, ink, muted, rule};
+use super::theme::{accent, blend, dim, ink, muted};
 use super::{Canvas, Component, Cx, Link, Placement, live, stretch};
 use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
@@ -536,34 +536,70 @@ impl Component for TranscriptView {
                 );
             }
         }
-        // Subtle right-edge scrollbar thumb whenever the transcript overflows the viewport.
-        if self.max_scroll > 0 && area.height >= 4 && area.width >= 8 {
-            let track_h = area.height as usize;
-            let thumb_h = ((track_h * track_h) / rows.max(1)).clamp(1, track_h);
-            let travel = track_h.saturating_sub(thumb_h);
-            // scroll == 0 is bottom, scroll == max_scroll is top.
-            let from_top = self.max_scroll.saturating_sub(self.scroll);
-            let thumb_top = if self.max_scroll == 0 {
-                travel
-            } else {
-                (from_top * travel + self.max_scroll / 2) / self.max_scroll
-            };
-            let x = area.right() - 1;
-            for r in 0..track_h {
-                let sy = area.y + r as u16;
-                if r >= thumb_top && r < thumb_top + thumb_h {
-                    Span::styled("┃", dim()).render(Rect::new(x, sy, 1, 1), canvas.buf);
-                } else if self.scroll > 0 {
-                    Span::styled("│", rule()).render(Rect::new(x, sy, 1, 1), canvas.buf);
-                }
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_never_paints_over_the_last_letter_of_prose() {
+        use chicken_core::engine::Settings;
+        use chicken_core::models::ModelInfo;
+        use chicken_core::profile::ToolMode;
+        use chicken_core::types::{HistoryItem, ReasoningSummaryMode};
+
+        // With the bullet and indent, the last `t` in `context` lands in column 92.
+        let message = HistoryItem::AssistantMessage {
+            id: None,
+            phase: None,
+            text: "Yes. The footer already tracks context but hides it until 75%. I’d put a quiet `18% context` on the left.".into(),
+        };
+        let mut session = chicken_view::Session::new();
+        session.restore(&vec![message; 5]);
+        let model = ModelInfo::default_model();
+        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
+        let area = Rect::new(0, 0, 92, 6);
+        let mut cx = Cx {
+            now: Instant::now(),
+            session: &session,
+            settings: Settings {
+                effort: model.default_effort,
+                summary_mode: ReasoningSummaryMode::Off,
+                fast: false,
+                tool_mode: ToolMode::Hybrid,
+            },
+            model: &model,
+            gallery: &gallery,
+            graphics: Graphics::Halfblocks,
+            details: false,
+            quit_armed: false,
+            quit_confirm: None,
+            toast: None,
+            reduced_motion: true,
+            screen_height: area.height,
+            scrolled: false,
+            mouse: true,
+            root: &session,
+            agent: None,
+        };
+        let mut view = TranscriptView::new(None);
+        for delta in [0, 100, -100] {
+            view.scroll_by(delta);
+            cx.scrolled = view.scroll > 0;
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut Canvas::new(&mut buf), &cx);
+            assert_eq!(view.scroll > 0, delta > 0);
+            let rows: Vec<String> = buf
+                .content
+                .chunks(area.width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            assert_eq!(rows.iter().filter(|r| r.ends_with("18% context")).count(), 2);
+            assert!(rows.iter().all(|r| !r.contains(['┃', '│'])));
+        }
+    }
 
     #[test]
     fn the_page_holds_still_when_a_live_block_folds() {
