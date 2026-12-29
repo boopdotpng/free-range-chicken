@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod bridge;
 mod demo;
 mod images;
 mod mascot;
@@ -75,8 +76,14 @@ enum Command {
     },
     /// Check local sign-in availability without requesting inference.
     Status,
-    /// Serve this machine's microphone over loopback TCP for remote SSH sessions
-    /// (`ssh -R 4719:127.0.0.1:4719 <host>`).
+    /// SSH into a remote host with a live local bridge for your Mac's microphone (`Ctrl+R`)
+    /// and clipboard images (`Ctrl+V`). Example: `chicken ssh tens`.
+    Ssh {
+        /// Arguments forwarded directly to `ssh` (e.g. `tens`, `-A user@host`, `tens chicken`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Serve this machine's microphone and clipboard over loopback TCP.
     MicServe {
         /// Loopback address to listen on.
         #[arg(long, default_value = audio::DEFAULT_MIC_ADDR)]
@@ -225,6 +232,9 @@ async fn main() -> Result<ExitCode> {
             };
             println!("ChatGPT credentials available via {source} (not probed).");
             return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::Ssh { args }) => {
+            return bridge::run_ssh(&args);
         }
         Some(Command::MicServe { bind }) => {
             audio::serve_mic(&bind)?;

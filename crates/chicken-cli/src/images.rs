@@ -290,8 +290,17 @@ impl Gallery {
     }
 }
 
-/// Save the clipboard's image to `dest`, or return the image file copied in Finder.
+/// Save the clipboard's image to `dest`, using the SSH bridge (`chicken ssh`) when connected
+/// remotely, else the local OS clipboard.
 fn clipboard_image(dest: &Path) -> Result<PathBuf> {
+    if crate::bridge::has_bridge() {
+        return crate::bridge::fetch_clipboard_image(dest);
+    }
+    read_local_clipboard_image(dest)
+}
+
+/// Save this machine's local clipboard image to `dest`, or return the image file copied in Finder.
+pub fn read_local_clipboard_image(dest: &Path) -> Result<PathBuf> {
     use std::process::{Command, Stdio};
     if cfg!(target_os = "macos") {
         // One osascript call checks for a Finder-copied file URL first, else writes clipboard PNG

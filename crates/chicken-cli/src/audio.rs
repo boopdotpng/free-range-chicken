@@ -10,6 +10,7 @@
 //! one (a warbling tone; `CHICKEN_FAKE_MIC=deny` fails like a denied permission) so the
 //! recording UI can be exercised without a microphone.
 
+use crate::bridge::{self, BridgeStream};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use chicken_core::types::AudioAttachment;
@@ -20,7 +21,7 @@ use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 use std::io::{Read as _, Write as _};
 #[cfg(any(target_os = "macos", feature = "local-mic", test))]
 use std::net::TcpListener;
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
@@ -28,9 +29,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Default loopback address for the SSH mic bridge (`chicken mic-serve` on Mac + `ssh -R 4719:127.0.0.1:4719`).
+/// Default loopback address for the TCP mic bridge (`chicken mic-serve` on Mac).
 pub const DEFAULT_MIC_ADDR: &str = "127.0.0.1:4719";
-const MIC_MAGIC: &[u8; 4] = b"CHKN";
 
 /// Output sample rate sent to the model.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -138,10 +138,9 @@ impl Recording {
     }
 }
 
-/// Captures 24 kHz mono i16 PCM from a remote `chicken mic-serve` bridge (e.g. from your Mac's
-/// microphone over `ssh -R 4719:127.0.0.1:4719 <host>`).
+/// Captures 24 kHz mono i16 PCM from a remote SSH bridge (`chicken ssh <host>` or `chicken mic-serve`).
 pub struct RemoteRecording {
-    stream: TcpStream,
+    stream: BridgeStream,
     shared: Arc<Shared>,
     stop_flag: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<Vec<i16>>>,
@@ -150,14 +149,14 @@ pub struct RemoteRecording {
 
 impl RemoteRecording {
     pub fn start(addr: &str) -> Result<Self> {
-        let mut stream = TcpStream::connect(addr).map_err(|_| {
+        let mut stream = BridgeStream::connect(addr).map_err(|_| {
             anyhow!(
-                "no mic bridge at {addr} — run `chicken mic-serve` on your Mac and connect with `ssh -R 4719:127.0.0.1:4719`"
+                "no SSH mic bridge at {addr} — connect with `chicken ssh <host>` from your Mac"
             )
         })?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         stream
-            .write_all(MIC_MAGIC)
+            .write_all(bridge::OP_MIC)
             .context("sending mic bridge handshake")?;
         stream.flush()?;
         let mut status = [0u8; 1];
@@ -283,70 +282,80 @@ impl RemoteRecording {
     }
 }
 
-/// Serve the local microphone over loopback TCP for remote SSH sessions (`chicken mic-serve`).
-/// The microphone only opens while a remote client is actively recording and closes the instant
-/// recording stops.
+/// Stream local mic audio over an already-accepted bridge connection (called by `bridge.rs`).
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
+pub fn serve_mic_stream(mut stream: BridgeStream) {
+    let rec = match Recording::start() {
+        Ok(r) => {
+            if stream.write_all(&[0u8]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            r
+        }
+        Err(e) => {
+            let _ = stream.write_all(&[1u8]);
+            let _ = stream.write_all(e.to_string().as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+    };
+    let Recording {
+        stream: audio_stream,
+        rx,
+        ..
+    } = rec;
+    let mut bytes = Vec::<u8>::with_capacity(4096);
+    // Check periodically whether the remote client closed the socket (recording stopped).
+    let _ = stream.set_nonblocking(true);
+    let mut peer_closed = false;
+    while !peer_closed {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(chunk) => {
+                bytes.clear();
+                for s in chunk {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                let _ = stream.set_nonblocking(false);
+                if stream.write_all(&bytes).is_err() {
+                    peer_closed = true;
+                }
+                let _ = stream.set_nonblocking(true);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut probe = [0u8; 1];
+                match stream.read(&mut probe) {
+                    Ok(0) => peer_closed = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => peer_closed = true,
+                    Ok(_) => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = audio_stream.pause();
+    drop(audio_stream);
+}
+
+#[cfg(not(any(target_os = "macos", feature = "local-mic")))]
+pub fn serve_mic_stream(mut stream: BridgeStream) {
+    let _ = stream.write_all(&[1u8]);
+    let _ = stream.write_all(b"local microphone capture is not compiled on this host");
+    let _ = stream.flush();
+}
+
+/// Serve the local microphone and clipboard over loopback TCP (`chicken mic-serve`).
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 pub fn serve_mic(bind: &str) -> Result<()> {
-    let listener = TcpListener::bind(bind).with_context(|| format!("binding mic bridge on {bind}"))?;
+    let listener =
+        TcpListener::bind(bind).with_context(|| format!("binding mic bridge on {bind}"))?;
     eprintln!(
-        "chicken mic-serve listening on {bind}\nForward over SSH with: ssh -R 4719:{bind} <host>"
+        "chicken mic-serve listening on {bind}\nTip: `chicken ssh <host>` sets this up automatically per session."
     );
     for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let mut magic = [0u8; 4];
-        if stream.read_exact(&mut magic).is_err() || &magic != MIC_MAGIC {
-            continue;
-        }
-        let rec = match Recording::start() {
-            Ok(r) => {
-                if stream.write_all(&[0u8]).is_err() {
-                    continue;
-                }
-                let _ = stream.flush();
-                r
-            }
-            Err(e) => {
-                let _ = stream.write_all(&[1u8]);
-                let _ = stream.write_all(e.to_string().as_bytes());
-                continue;
-            }
-        };
-        eprintln!("· streaming mic…");
-        let Recording { stream: audio_stream, rx, .. } = rec;
-        let mut bytes = Vec::<u8>::with_capacity(4096);
-        // Check periodically whether the remote client closed the socket (recording stopped).
-        let _ = stream.set_nonblocking(true);
-        let mut peer_closed = false;
-        while !peer_closed {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(chunk) => {
-                    bytes.clear();
-                    for s in chunk {
-                        bytes.extend_from_slice(&s.to_le_bytes());
-                    }
-                    let _ = stream.set_nonblocking(false);
-                    if stream.write_all(&bytes).is_err() {
-                        peer_closed = true;
-                    }
-                    let _ = stream.set_nonblocking(true);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let mut probe = [0u8; 1];
-                    match stream.read(&mut probe) {
-                        Ok(0) => peer_closed = true,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => peer_closed = true,
-                        Ok(_) => {}
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let _ = audio_stream.pause();
-        drop(audio_stream);
-        eprintln!("· mic closed");
+        let Ok(stream) = conn else { continue };
+        std::thread::spawn(move || bridge::handle_connection(BridgeStream::Tcp(stream)));
     }
     Ok(())
 }
@@ -405,13 +414,8 @@ impl Mic {
             Some(s) if !s.is_empty() => return Ok(Mic::Fake(FakeRecording::new(Instant::now()))),
             _ => {}
         }
-        if let Ok(addr) = std::env::var("CHICKEN_MIC_ADDR")
-            && !addr.trim().is_empty()
-        {
-            return RemoteRecording::start(addr.trim()).map(Mic::Remote);
-        }
-        if std::env::var_os("SSH_CONNECTION").is_some() {
-            return RemoteRecording::start(DEFAULT_MIC_ADDR).map(Mic::Remote);
+        if let Some(ep) = bridge::discover_endpoint() {
+            return RemoteRecording::start(&ep).map(Mic::Remote);
         }
         #[cfg(any(target_os = "macos", feature = "local-mic"))]
         {
@@ -867,7 +871,7 @@ mod tests {
             let (mut s, _) = listener.accept().unwrap();
             let mut magic = [0u8; 4];
             s.read_exact(&mut magic).unwrap();
-            assert_eq!(&magic, MIC_MAGIC);
+            assert_eq!(&magic, bridge::OP_MIC);
             s.write_all(&[0u8]).unwrap();
             let chunk: Vec<u8> = (0..1200i16)
                 .flat_map(|i| ((i % 200) * 100).to_le_bytes())
