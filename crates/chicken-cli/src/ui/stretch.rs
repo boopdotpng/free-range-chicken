@@ -1,37 +1,50 @@
-//! A stretch of tool calls, told quietly so the model's own words stand out.
+//! A stretch of tool calls rendered with Claude-Code-inspired breathing room and hierarchy:
 //!
-//! Live: one heading with the turn's clock, then a short storyline (`│`), folded so a long
-//! silent run stays compact, and a last row (`└`) for what is happening this moment.
-//! Settled: a one-line receipt that names what changed and how it ended. Clicking the receipt
-//! or pressing Ctrl+O lists every step in the same three columns: rail, verb, what.
-use super::theme::{accent, blend, chip, dim, failed, green, ink, muted, rule, settled, sunlight};
-use super::{Cx, live, wrap};
-use chicken_view::activity::{StepKind, classify_command};
-use chicken_view::format::took_suffix;
+//! - 1 blank line separates distinct blocks (explore, edit, command, agent).
+//! - Settled exploration (`  Read report.sh`, `  Explored 3 files, 1 search`) uses a quiet
+//!   2-space indent with no `●` dot so it never competes with mutations or prose.
+//! - Edits (`● Edit(report.sh)` + `  ⎿  +1 −1`) and labeled shell blocks
+//!   (`● Run carton tests · 2s` + `  ⎿  $ sh tests/run.sh  ✓`) use bold headers and clean `⎿`
+//!   detail rows (live stdout tail while running, 1-line diagnostic on failure).
+//! - Stretches up to 5 folded beats stay inline with zero collapse snap; larger settled
+//!   stretches fold into a single `●` receipt line (click or `Ctrl+O` to unfold every step).
+use super::theme::{
+    accent, blend, chip, dim, failed, green, honey, ink, muted, settled, straw, sunlight,
+};
+use super::{Cx, wrap};
+use chicken_view::activity::StepKind;
+use chicken_view::format::{one_line, took};
 use chicken_view::stretch::{Beat, Step};
-use chicken_view::tuning::{self, FAILED_GLYPH, STORYLINE_BEATS};
+use chicken_view::tuning::{self, FAILED_GLYPH, SETTLED_INLINE_BEATS, STORYLINE_BEATS};
 use chicken_view::{Ink, Outcome, Session, Stretch};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::time::Instant;
 
-/// Columns of the rail and of the verb after it; everything else lines up behind them.
-const RAIL: usize = 4;
-const VERB: usize = 10;
-/// Names listed on one storyline row before `+N`.
+/// Leading marker width (`"● "` or `"  "` = 2 cols).
+const BULLET: usize = 2;
+/// Sub-line prefix (`"  ⎿  "` = 5 cols).
+const DETAIL_PREFIX: &str = "  ⎿  ";
+const DETAIL_CONT: &str = "     ";
+const DETAIL_INDENT: usize = 5;
+/// File names listed on an `Edit(...)` bullet before `+N`.
 const ROW_TARGETS: usize = 3;
-/// Rows a full command may take when unfolded.
+/// Rows a full command may wrap across when unfolded (`Ctrl+O`).
 const COMMAND_ROWS: usize = 6;
+/// Max rolling stdout/stderr tail lines shown beneath a running foreground command.
+const LIVE_TAIL_LINES: usize = 2;
 
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
-    /// Number of header/receipt rows (all clickable and warmed by the settled glow).
+    /// Number of clickable stretch rows (all toggle expand/collapse unless a job/image row).
     pub receipt_rows: usize,
-    /// Keep the failure signal steady in place of the animated header.
+    /// Keep the failure signal steady on the bottom frontier.
     pub trouble: bool,
-    /// (row, activity ID) of each `◆ Pip · …` line, to open that chick's view.
+    /// True when the stretch contains a live pulsing bullet that should redraw on ticks.
+    pub pulsing: bool,
+    /// (row, activity ID) of subagent rows, to open that chick's view on click.
     pub agents: Vec<(usize, String)>,
-    /// (row, job ID) of each `~ <cmd> · …` line, to peek at its log tail.
+    /// (row, job ID) of background job rows, to peek at its log tail on click.
     pub jobs: Vec<(usize, String)>,
     /// (row, label, path) of `read` image rows (click to expand).
     pub image_rows: Vec<(usize, String, std::path::PathBuf)>,
@@ -49,38 +62,37 @@ pub fn layout(
 ) -> Laid {
     let live = st.live();
     let trouble = live && st.trouble();
-    // In `/focus` mode: zero receipts for settled stretches, and just the live `✦ Working 14s`
-    // heading (plus any active background chicks/jobs) while working.
     if focus && !expanded {
-        let mut lines = if live && open && session.turn.is_some() {
-            vec![Line::default()]
-        } else {
-            Vec::new()
-        };
-        let kids = children(st, session, width, now, reduced_motion);
-        let base = lines.len();
-        let agents = kids.agents.into_iter().map(|(r, id)| (base + r, id)).collect();
-        let jobs = kids.jobs.into_iter().map(|(r, id)| (base + r, id)).collect();
-        lines.extend(kids.lines);
         return Laid {
-            lines,
+            lines: Vec::new(),
             receipt_rows: 0,
             trouble,
-            agents,
-            jobs,
+            pulsing: false,
+            agents: Vec::new(),
+            jobs: Vec::new(),
             image_rows: Vec::new(),
         };
     }
-    let mut lines = if live {
-        // Reserve exactly one row. The transcript paints the heading at draw time so an
-        // animation tick never needs to measure the storyline again.
-        vec![Line::default()]
-    } else {
-        receipt(st, session, width)
-    };
-    let receipt_rows = lines.len();
-    // Only show a live step once it is actually running, or while an edit is streaming
-    // with a known target/diffstat — never flash a premature `run …` row before dispatch.
+
+    // Large settled stretches fold into a single `●` receipt line; small/medium stretches
+    // (≤ 5 beats) keep their exact inline blocks so prose arrival never causes a visual snap.
+    if !live && !expanded {
+        let folded = st.beats(true);
+        if folded.len() > SETTLED_INLINE_BEATS {
+            let lines = receipt(st, session, width);
+            let receipt_rows = lines.len();
+            return Laid {
+                lines,
+                receipt_rows,
+                trouble: false,
+                pulsing: false,
+                agents: Vec::new(),
+                jobs: Vec::new(),
+                image_rows: Vec::new(),
+            };
+        }
+    }
+
     let current = st.current().filter(|s| {
         live && open
             && session.turn.is_some()
@@ -90,88 +102,142 @@ pub fn layout(
                         || !s.targets.is_empty()
                         || s.live_diffstat.is_some())))
     });
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut agents = Vec::new();
+    let mut jobs = Vec::new();
     let mut image_rows = Vec::new();
-    if live || expanded {
-        let mut beats = if expanded {
-            st.beats(false)
-        } else {
-            let story = st.storyline(STORYLINE_BEATS);
-            if let Some(earlier) = story.earlier {
-                lines.push(earlier_line(&earlier.summary, width));
-            }
-            // Keep the live storyboard focused on actual progress, not transient tool errors
-            // (failed patch hunks, missing-file probes, etc.) that the model recovers from.
-            story
-                .beats
-                .into_iter()
-                .filter(|b| b.ok != Some(false) || b.check)
-                .collect()
-        };
-        // If the live step will fold into the last completed beat when it finishes (e.g.
-        // another read/search during exploration, or another edit), update that beat in place
-        // instead of popping out a temporary row below only to yank it back up moments later.
-        let merged_live = if !expanded
-            && let Some(step) = current
-            && let Some(last_beat) = beats.last_mut()
-            && merges_into_beat(last_beat, step)
+
+    let mut beats = if expanded {
+        st.beats(false)
+    } else if live {
+        let story = st.storyline(STORYLINE_BEATS);
+        if let Some(earlier) = story.earlier {
+            lines.push(earlier_line(&earlier.summary, width));
+        }
+        story
+            .beats
+            .into_iter()
+            .filter(|b| {
+                b.ok != Some(false) || !matches!(b.kind, StepKind::Read | StepKind::Search)
+            })
+            .collect()
+    } else {
+        st.beats(true)
+    };
+
+    let merged_live = if !expanded
+        && let Some(step) = current
+        && let Some(last_beat) = beats.last_mut()
+        && merges_into_beat(last_beat, step)
+    {
+        merge_live_into_beat(last_beat, st, step);
+        true
+    } else {
+        false
+    };
+    let separate_current = current.filter(|_| !merged_live);
+    let pulsing = (merged_live || separate_current.is_some()) && !reduced_motion;
+
+    // Separate distinct blocks with a blank row for calm scannability (tighten only on very
+    // long `Ctrl+O` expanded lists so huge histories stay compact).
+    let spaced = !expanded || beats.len() <= 8;
+
+    let last = beats.len().saturating_sub(1);
+    for (i, beat) in beats.iter().enumerate() {
+        if spaced && !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let row = lines.len();
+        if let Some(path) = &beat.image_path {
+            let label = path
+                .file_name()
+                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            image_rows.push((row, label, path.clone()));
+        }
+        if let Some(id) = &beat.agent {
+            agents.push((row, id.clone()));
+        }
+        if let Some(id) = &beat.job
+            && session.jobs.iter().any(|j| j.id == *id)
         {
-            merge_live_into_beat(last_beat, st, step);
-            true
-        } else {
-            false
-        };
-        let separate_current = current.filter(|_| !merged_live);
-        let last = beats.len().saturating_sub(1);
-        for (i, beat) in beats.iter().enumerate() {
-            if let Some(path) = &beat.image_path {
-                let label = path
-                    .file_name()
-                    .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                image_rows.push((lines.len(), label, path.clone()));
-            }
-            let tail = separate_current.is_none() && i == last;
-            let live_tail_beat = merged_live && i == last;
-            lines.extend(beat_lines(beat, session, tail, live_tail_beat, expanded, width));
+            jobs.push((row, id.clone()));
         }
-        if let Some(step) = separate_current {
-            lines.extend(now_lines(st, step, trouble, width));
-        }
+        let is_live = merged_live && i == last;
+        lines.extend(beat_lines(
+            beat,
+            session,
+            is_live,
+            expanded,
+            width,
+            st.started,
+            now,
+            reduced_motion,
+        ));
     }
-    let kids = children(st, session, width, now, reduced_motion);
-    let base = lines.len();
-    let agents = kids.agents.into_iter().map(|(r, id)| (base + r, id)).collect();
-    let jobs = kids.jobs.into_iter().map(|(r, id)| (base + r, id)).collect();
-    lines.extend(kids.lines);
+
+    if let Some(step) = separate_current {
+        if spaced && !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let row = lines.len();
+        if let Some(id) = &step.agent {
+            agents.push((row, id.clone()));
+        }
+        if let Some(id) = &step.job
+            && session.jobs.iter().any(|j| j.id == *id)
+        {
+            jobs.push((row, id.clone()));
+        }
+        lines.extend(now_lines(st, step, width, now, reduced_motion));
+    }
+
+    let receipt_rows = lines.len();
     Laid {
         lines,
         receipt_rows,
         trouble,
+        pulsing,
         agents,
         jobs,
         image_rows,
     }
 }
 
-/// `  Edited eggs.rs +4 −1 · tested cargo test ✓ · explored 5 files`
+/// `● Edited eggs.rs +4 −1 · ran cargo test ✓ · explored 5 files  ▸ 12 steps`
 fn receipt(st: &Stretch, session: &Session, width: usize) -> Vec<Line<'static>> {
     let name = |id: &str| session.agents.get(id).map(chicken_view::AgentView::chick_title);
-    let spans: Vec<Span<'static>> = st
+    let mut spans: Vec<Span<'static>> = st
         .receipt(&name)
         .into_iter()
         .map(|bit| Span::styled(bit.text, receipt_color(bit.ink)))
         .collect();
-    wrap::wrap(&spans, width.saturating_sub(2).max(4))
+    let n = st.steps.len();
+    if n > 1 {
+        spans.push(Span::styled(format!("  ▸ {n} steps"), dim()));
+    }
+    let dot_color = if st.steps.iter().any(|s| s.failed() && s.is_check()) {
+        failed()
+    } else {
+        dim()
+    };
+    wrap::wrap(&spans, width.saturating_sub(BULLET).max(4))
         .into_iter()
-        .map(|row| {
-            let mut line = vec![Span::raw("  ")];
+        .enumerate()
+        .map(|(i, row)| {
+            let mut line = vec![if i == 0 {
+                Span::styled("● ", dot_color)
+            } else {
+                Span::raw("  ")
+            }];
             line.extend(row);
             Line::from(line)
         })
         .collect()
 }
 
-fn receipt_color(ink: Ink) -> Color {
-    match ink {
+fn receipt_color(ink_kind: Ink) -> Color {
+    match ink_kind {
         Ink::Plain => muted(),
         Ink::Name => settled(),
         Ink::Added | Ink::Good => green(),
@@ -196,17 +262,20 @@ pub fn warm(color: Color, glow: f64) -> Color {
     blend(color, sunlight(), glow * 0.8)
 }
 
-/// Keep the same sun and clock when the first step arrives.
-pub fn header(st: &Stretch, trouble: bool, cx: &Cx) -> Line<'static> {
-    let since = cx.session.turn.as_ref().map_or(st.started, |t| t.started);
-    live::heading(cx.session, since, cx.now, cx.reduced_motion, trouble)
+fn pulse_color(since: Instant, now: Instant, reduced: bool) -> Color {
+    if reduced {
+        return accent();
+    }
+    let ms = now.saturating_duration_since(since).as_millis() as f64;
+    let phase = (ms % 1200.0) / 1200.0;
+    let k = 0.5 - 0.5 * (phase * std::f64::consts::TAU).cos();
+    blend(honey(), sunlight(), k)
 }
 
 fn earlier_line(summary: &str, width: usize) -> Line<'static> {
     let spans = vec![
-        Span::styled("  ┆ ", rule()),
-        Span::styled(format!("{:<VERB$}", "earlier"), dim()),
-        Span::styled(summary.to_owned(), dim()),
+        Span::raw("  "),
+        Span::styled(format!("Earlier · {summary}"), dim()),
     ];
     Line::from(wrap::truncate(spans, width))
 }
@@ -215,80 +284,96 @@ fn quoted(pattern: &str) -> String {
     format!("\"{pattern}\"")
 }
 
-/// What a beat acted on, with how many more targets were omitted.
-/// Live story beats stay intent-level (files, patterns, short check names); unfolded rows
-/// (`expanded = true`) show the tidied command for any bash-derived step.
-fn beat_what(beat: &Beat, session: &Session, expanded: bool) -> (String, usize) {
-    if let Some(agent) = beat.agent.as_ref().and_then(|id| session.agents.get(id)) {
-        return (agent.chick_title(), 0);
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
     }
-    if expanded
-        && let Some(command) = &beat.command
-    {
-        return (command.clone(), 0);
-    }
-    let max = if expanded { usize::MAX } else { ROW_TARGETS };
-    // Folded exploration beat can carry both files/dirs (`targets`) and search `patterns`.
-    if !beat.patterns.is_empty() {
-        let mut parts = Vec::new();
-        let mut more = 0usize;
-        if !beat.targets.is_empty() {
-            // Put files before directory listings when showing a mixed exploration beat.
-            let mut ordered: Vec<&String> = beat
-                .targets
-                .iter()
-                .filter(|t| !t.ends_with('/'))
-                .collect();
-            ordered.extend(beat.targets.iter().filter(|t| t.ends_with('/')));
-            let shown: Vec<&str> = ordered.iter().take(max).map(|s| s.as_str()).collect();
-            more = ordered.len().saturating_sub(max);
-            parts.push(shown.join(", "));
-        }
-        let max_pats = if beat.targets.is_empty() { max } else { 2 };
-        let pats: Vec<String> = beat
-            .patterns
-            .iter()
-            .take(max_pats)
-            .map(|p| quoted(p))
-            .collect();
-        let pat_more = beat.patterns.len().saturating_sub(max_pats);
-        let mut pat_text = pats.join(", ");
-        if pat_more > 0 {
-            pat_text.push_str(&format!(" +{pat_more}"));
-        }
-        parts.push(pat_text);
-        if more > 0 && parts.len() > 1 {
-            parts[0].push_str(&format!(" +{more}"));
-            more = 0;
-        }
-        return (parts.join(" · "), more);
-    }
-    if beat.targets.is_empty() {
-        let label = match beat.kind {
-            StepKind::Search if beat.count > 1 => format!("{} patterns", beat.count),
-            StepKind::Search => "files".into(),
-            StepKind::Agent => "a chick".into(),
-            StepKind::Edit => "a file".into(),
-            _ if beat.verb == "js" => "script".into(),
-            _ => "command".into(),
-        };
-        return (label, 0);
-    }
-    let shown: Vec<String> = beat
-        .targets
-        .iter()
-        .take(max)
-        .map(|t| match beat.kind {
-            StepKind::Search => quoted(t),
-            StepKind::Agent | StepKind::Message => tuning::chick_name(t),
-            _ => t.clone(),
-        })
-        .collect();
-    (shown.join(", "), beat.targets.len().saturating_sub(max))
 }
 
-/// Whether an in-progress step belongs to the same folded story beat as `last` and should
-/// update that row in place rather than popping out a temporary row below.
+/// Human-readable block header for a shell command: prefers the model's explicit `description`
+/// (e.g. `"Run all workspace tests"`), falling back to a concise inferred label (`"Ran tests"`,
+/// `"Ran cargo clippy"`, `"Ran git status"`).
+fn bash_block_label(
+    description: Option<&str>,
+    targets: &[String],
+    test_check: bool,
+    is_live: bool,
+) -> String {
+    if let Some(desc) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        return desc.to_owned();
+    }
+    if test_check {
+        return if is_live { "Running tests" } else { "Ran tests" }.into();
+    }
+    if let Some(first) = targets.first().filter(|t| !t.is_empty()) {
+        return if is_live {
+            format!("Running {first}")
+        } else {
+            format!("Ran {first}")
+        };
+    }
+    if is_live {
+        "Running shell command".into()
+    } else {
+        "Ran shell command".into()
+    }
+}
+
+/// Clean human summary of an exploration beat (reads + searches).
+fn explore_title(beat: &Beat, is_live: bool) -> String {
+    let files: Vec<&str> = beat
+        .targets
+        .iter()
+        .filter(|t| !t.ends_with('/'))
+        .map(String::as_str)
+        .collect();
+    let dirs: Vec<&str> = beat
+        .targets
+        .iter()
+        .filter(|t| t.ends_with('/'))
+        .map(String::as_str)
+        .collect();
+    let pats: Vec<&str> = if beat.kind == StepKind::Search && beat.patterns.is_empty() {
+        beat.targets.iter().map(String::as_str).collect()
+    } else {
+        beat.patterns.iter().map(String::as_str).collect()
+    };
+
+    let (v_read, v_search, v_explore, v_list) = if is_live {
+        ("Reading", "Searching", "Exploring", "Listing")
+    } else {
+        ("Read", "Searched", "Explored", "Listed")
+    };
+
+    match (files.len(), pats.len()) {
+        (0, 0) if !dirs.is_empty() => {
+            let shown: Vec<&str> = dirs.iter().copied().take(3).collect();
+            if dirs.len() > 3 {
+                format!("{v_list} {} +{}", shown.join(", "), dirs.len() - 3)
+            } else {
+                format!("{v_list} {}", shown.join(", "))
+            }
+        }
+        (0, 0) => format!("{v_explore} workspace"),
+        (0, n) if n <= 2 => {
+            let q: Vec<String> = pats.iter().map(|p| quoted(p)).collect();
+            format!("{v_search} {}", q.join(", "))
+        }
+        (0, n) => format!("{v_search} {}", plural(n, "pattern", "patterns")),
+        (n, 0) if n <= 2 => format!("{v_read} {}", files.join(", ")),
+        (n, 0) => format!("{v_read} {}", plural(n, "file", "files")),
+        (n, m) => format!(
+            "{v_explore} {}, {}",
+            plural(n, "file", "files"),
+            plural(m, "search", "searches")
+        ),
+    }
+}
+
+/// Whether an in-progress step belongs to the same folded beat as `last` and should update
+/// that row in place rather than popping out a temporary row below.
 fn merges_into_beat(last: &Beat, step: &Step) -> bool {
     if last.background || last.ok != Some(true) {
         return false;
@@ -298,8 +383,7 @@ fn merges_into_beat(last: &Beat, step: &Step) -> bool {
         || (last.kind == StepKind::Edit && step.kind() == StepKind::Edit)
 }
 
-/// Fold an active step's targets/patterns/live diffstat into the tail beat in place so the
-/// row evolves smoothly in present tense (`exploring` / `editing`) without vertical jumping.
+/// Fold an active step's targets/patterns/live diffstat into the tail beat in place.
 fn merge_live_into_beat(beat: &mut Beat, st: &Stretch, step: &Step) {
     let path_map = st.path_map();
     let kind = step.kind();
@@ -333,231 +417,588 @@ fn merge_live_into_beat(beat: &mut Beat, st: &Stretch, step: &Step) {
         }
     }
     if kind == StepKind::Edit {
-        beat.verb = "editing".to_owned();
         if let Some((a, d)) = step.live_diffstat.or(step.diffstat) {
             let (pa, pd) = beat.diffstat.unwrap_or((0, 0));
             beat.diffstat = Some((pa + a, pd + d));
         }
     } else {
-        let has_files = beat.targets.iter().any(|t| !t.ends_with('/'));
-        let has_dirs = beat.targets.iter().any(|t| t.ends_with('/'));
-        let has_patterns = !beat.patterns.is_empty();
-        beat.verb = if has_files && !has_dirs && !has_patterns && beat.kind == StepKind::Read && kind == StepKind::Read {
-            "reading".to_owned()
-        } else if !has_files && !has_dirs && beat.kind == StepKind::Search && kind == StepKind::Search {
-            "searching".to_owned()
-        } else {
-            "exploring".to_owned()
-        };
         beat.no_match = false;
     }
 }
 
-/// One storyline row: rail, verb, what, outcome. A failure adds its first error line below;
-/// unfolded, long commands wrap and messages and programs say what they did.
+fn bold(color: Color) -> Style {
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn beat_lines(
     beat: &Beat,
     session: &Session,
-    is_tail: bool,
     is_live: bool,
     expanded: bool,
     width: usize,
+    started: Instant,
+    now: Instant,
+    reduced_motion: bool,
 ) -> Vec<Line<'static>> {
-    let bad = expanded && beat.ok == Some(false);
-    let (what, more) = beat_what(beat, session, expanded);
-    let color = match beat.kind {
-        _ if is_live => ink(),
-        _ if bad => ink(),
-        StepKind::Edit => ink(),
-        StepKind::Agent | StepKind::Message => chip(),
-        StepKind::Run | StepKind::Mcp => settled(),
-        _ => muted(),
-    };
-    let mut end = Vec::new();
-    if more > 0 {
-        end.push(Span::styled(format!(" +{more}"), dim()));
-    }
-    if let Some((add, del)) = beat.diffstat {
-        end.push(Span::styled(format!("  +{add}"), green()));
-        if del > 0 {
-            end.push(Span::styled(format!(" −{del}"), failed()));
+    let bad = beat.ok == Some(false);
+    let room = width.saturating_sub(BULLET).max(8);
+    let detail_room = width.saturating_sub(DETAIL_INDENT).max(8);
+    let quiet = Style::new().fg(dim()).add_modifier(Modifier::ITALIC);
+
+    // 1. Folded exploration (`  Read report.sh`, `  Explored 3 files, 1 search`):
+    //    Quiet 2-space indent when settled (no `●` dot); pulsing `●` while actively reading.
+    if !expanded && matches!(beat.kind, StepKind::Read | StepKind::Search) {
+        let title = explore_title(beat, is_live);
+        let mut end = Vec::new();
+        if beat.no_match {
+            end.push(Span::styled("  no matches", dim()));
         }
-    }
-    if beat.no_match {
-        end.push(Span::styled("  no matches", dim()));
-    }
-    match beat.ok {
-        Some(true) if beat.check => {
-            end.push(Span::styled("  ✓", green()));
+        if bad {
+            let reason = beat.reason.as_deref().unwrap_or("failed");
+            end.push(Span::styled(format!("  {FAILED_GLYPH} {reason}"), failed()));
         }
-        Some(false) if expanded => {
+        if beat.image_path.is_some() {
+            end.push(Span::styled("  view", dim()));
+        }
+        let end_w = wrap::width(&end);
+        let mut head = vec![if is_live {
+            Span::styled("● ", pulse_color(started, now, reduced_motion))
+        } else if bad {
+            Span::styled("● ", failed())
+        } else {
+            Span::raw("  ")
+        }];
+        let title_color = if is_live || bad { ink() } else { muted() };
+        head.extend(wrap::truncate(
+            vec![Span::styled(title, title_color)],
+            room.saturating_sub(end_w).max(8),
+        ));
+        head.extend(end);
+        let mut out = vec![Line::from(wrap::truncate(head, width))];
+        if bad
+            && let Some(hint) = &beat.error_hint
+        {
+            let mut row = vec![Span::styled(DETAIL_PREFIX, dim())];
+            row.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+            out.push(Line::from(wrap::truncate(row, width)));
+        }
+        return out;
+    }
+
+    // 2. Shell command block (`● Run carton tests · 2s` + `  ⎿  $ sh tests/run.sh  ✓`):
+    if matches!(beat.kind, StepKind::Run | StepKind::Other) && beat.verb != "js" {
+        let dot_color = if is_live {
+            pulse_color(started, now, reduced_motion)
+        } else if bad {
+            failed()
+        } else if beat.ok == Some(true) && beat.check {
+            green()
+        } else {
+            dim()
+        };
+        let label = bash_block_label(
+            beat.description.as_deref(),
+            &beat.targets,
+            beat.test_check,
+            is_live,
+        );
+        let title_color = if is_live || bad || beat.check {
+            ink()
+        } else {
+            settled()
+        };
+        let mut header = vec![
+            Span::styled("● ", dot_color),
+            Span::styled(label, bold(title_color)),
+        ];
+        if let Some(dur) = beat.took_ms.and_then(took) {
+            header.push(Span::styled(format!(" · {dur}"), dim()));
+        }
+        if beat.count > 1 && !bad {
+            header.push(Span::styled(format!("  ×{}", beat.count), dim()));
+        }
+        if beat.background && beat.ok.is_none() {
+            header.push(Span::styled(format!(" · {} background", tuning::JOB_GLYPH), dim()));
+        }
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
+
+        // Sub-line: `  ⎿  $ <tidied command>  ✓` or `  ✗ exit 1`
+        let cmd_text = beat
+            .command
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .or_else(|| (!beat.targets.is_empty()).then(|| beat.targets.join(", ")));
+
+        let mut outcome: Vec<Span<'static>> = Vec::new();
+        if beat.ok == Some(true) && beat.check {
+            outcome.push(Span::styled("  ✓", green()));
+        } else if bad {
             let reason = beat.reason.as_deref().unwrap_or("failed");
             let times = if beat.failed_count > 1 {
                 format!(" ×{}", beat.failed_count)
             } else {
                 String::new()
             };
-            end.push(Span::styled(format!("  {FAILED_GLYPH} {reason}{times}"), failed()));
+            outcome.push(Span::styled(format!("  {FAILED_GLYPH} {reason}{times}"), failed()));
         }
-        _ => {}
+        let outcome_w = wrap::width(&outcome);
+
+        let mut detail_started = false;
+        if let Some(cmd) = cmd_text {
+            detail_started = true;
+            let cmd_color = if bad { ink() } else { muted() };
+            if expanded {
+                let spans = vec![
+                    Span::styled("$ ", dim()),
+                    Span::styled(cmd, cmd_color),
+                ];
+                let mut wrapped = wrap::wrap(&spans, detail_room);
+                if wrapped.len() > COMMAND_ROWS {
+                    wrapped.truncate(COMMAND_ROWS);
+                    wrapped[COMMAND_ROWS - 1].push(Span::styled("…", dim()));
+                }
+                match wrapped.last_mut() {
+                    Some(row) if wrap::width(row) + outcome_w <= detail_room => row.extend(outcome),
+                    _ if !outcome.is_empty() => wrapped.push(wrap::truncate(outcome, detail_room)),
+                    _ => {}
+                }
+                for (i, row) in wrapped.into_iter().enumerate() {
+                    let prefix = if i == 0 { DETAIL_PREFIX } else { DETAIL_CONT };
+                    let mut line = vec![Span::styled(prefix, dim())];
+                    line.extend(row);
+                    out.push(Line::from(wrap::truncate(line, width)));
+                }
+            } else {
+                let cmd_room = detail_room.saturating_sub(2 + outcome_w).max(6);
+                let mut line = vec![
+                    Span::styled(DETAIL_PREFIX, dim()),
+                    Span::styled("$ ", dim()),
+                    Span::styled(one_line(&cmd, cmd_room), cmd_color),
+                ];
+                line.extend(outcome);
+                out.push(Line::from(wrap::truncate(line, width)));
+            }
+        } else if !outcome.is_empty() {
+            detail_started = true;
+            let mut line = vec![Span::styled(DETAIL_PREFIX, dim())];
+            line.extend(outcome);
+            out.push(Line::from(wrap::truncate(line, width)));
+        }
+
+        if bad
+            && let Some(hint) = &beat.error_hint
+        {
+            let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+            detail_started = true;
+            let mut line = vec![Span::styled(prefix, dim())];
+            line.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+            out.push(Line::from(wrap::truncate(line, width)));
+        }
+        if expanded {
+            for note in &beat.notes {
+                let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+                detail_started = true;
+                let mut line = vec![Span::styled(prefix, dim())];
+                line.extend(wrap::truncate(vec![Span::styled(note.clone(), quiet)], detail_room));
+                out.push(Line::from(wrap::truncate(line, width)));
+            }
+        }
+        return out;
     }
-    if beat.background {
-        end.push(Span::styled(format!("  {}", tuning::BACKGROUND_NOTE), dim()));
+
+    // 3. Edit block (`● Edit(report.sh)` + `  ⎿  +1 −1`):
+    if beat.kind == StepKind::Edit {
+        let dot_color = if is_live {
+            pulse_color(started, now, reduced_motion)
+        } else if bad {
+            failed()
+        } else {
+            straw()
+        };
+        let max = if expanded { usize::MAX } else { ROW_TARGETS };
+        let shown: Vec<&str> = beat.targets.iter().take(max).map(String::as_str).collect();
+        let more = beat.targets.len().saturating_sub(max);
+        let arg = if shown.is_empty() {
+            "file".to_owned()
+        } else {
+            shown.join(", ")
+        };
+        let mut suffix = Vec::new();
+        if more > 0 {
+            suffix.push(Span::styled(format!(" +{more}"), dim()));
+        }
+        let suffix_w = wrap::width(&suffix);
+        let arg_room = room.saturating_sub(6 + suffix_w).max(6);
+        let mut header = vec![
+            Span::styled("● ", dot_color),
+            Span::styled("Edit", bold(ink())),
+            Span::styled("(", dim()),
+            Span::styled(one_line(&arg, arg_room), ink()),
+            Span::styled(")", dim()),
+        ];
+        header.extend(suffix);
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
+
+        let mut detail_started = false;
+        if let Some((add, del)) = beat.diffstat {
+            detail_started = true;
+            let mut sub = vec![Span::styled(DETAIL_PREFIX, dim())];
+            if add > 0 {
+                sub.push(Span::styled(format!("+{add}"), green()));
+            }
+            if del > 0 {
+                if add > 0 {
+                    sub.push(Span::raw(" "));
+                }
+                sub.push(Span::styled(format!("−{del}"), failed()));
+            }
+            out.push(Line::from(wrap::truncate(sub, width)));
+        }
+        if bad {
+            let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+            detail_started = true;
+            let reason = beat.reason.as_deref().unwrap_or("failed");
+            let sub = vec![
+                Span::styled(prefix, dim()),
+                Span::styled(format!("{FAILED_GLYPH} {reason}"), failed()),
+            ];
+            out.push(Line::from(wrap::truncate(sub, width)));
+            if let Some(hint) = &beat.error_hint {
+                let mut row = vec![Span::styled(DETAIL_CONT, dim())];
+                row.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+                out.push(Line::from(wrap::truncate(row, width)));
+            }
+        }
+        if expanded {
+            for note in &beat.notes {
+                let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+                detail_started = true;
+                let mut row = vec![Span::styled(prefix, dim())];
+                row.extend(wrap::truncate(vec![Span::styled(note.clone(), quiet)], detail_room));
+                out.push(Line::from(wrap::truncate(row, width)));
+            }
+        }
+        return out;
+    }
+
+    // 4. Other structured blocks (`Code`, `Agent`, `Message`, `MCP`, `Wait`, expanded `Read`/`Search`):
+    let (tool, arg) = if let Some(agent) = beat.agent.as_ref().and_then(|id| session.agents.get(id)) {
+        ("Agent", agent.chick_title())
+    } else if beat.verb == "js" {
+        (
+            "Code",
+            beat.targets
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "script".into()),
+        )
+    } else {
+        match beat.kind {
+            StepKind::Read => (
+                "Read",
+                if beat.targets.is_empty() {
+                    "files".into()
+                } else {
+                    beat.targets.join(", ")
+                },
+            ),
+            StepKind::Search => (
+                "Search",
+                beat.patterns
+                    .first()
+                    .or(beat.targets.first())
+                    .map(|p| quoted(p))
+                    .unwrap_or_else(|| "files".into()),
+            ),
+            StepKind::Agent => (
+                "Agent",
+                beat.targets
+                    .first()
+                    .map(|t| tuning::chick_name(t))
+                    .unwrap_or_else(|| "chick".into()),
+            ),
+            StepKind::Message => (
+                "Message",
+                beat.targets
+                    .first()
+                    .map(|t| tuning::chick_name(t))
+                    .unwrap_or_else(|| "chick".into()),
+            ),
+            StepKind::Mcp => (
+                "MCP",
+                beat.targets
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "tool".into()),
+            ),
+            StepKind::Wait => (
+                "Wait",
+                beat.targets
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "background work".into()),
+            ),
+            _ => ("Run", beat.targets.join(", ")),
+        }
+    };
+    let is_chick = matches!(beat.kind, StepKind::Agent | StepKind::Message);
+    let dot_color = if is_live {
+        pulse_color(started, now, reduced_motion)
+    } else if bad {
+        failed()
+    } else if is_chick {
+        chip()
+    } else {
+        dim()
+    };
+    let name_color = if is_chick {
+        chip()
+    } else if is_live || bad {
+        ink()
+    } else {
+        settled()
+    };
+    let arg_color = if is_chick { chip() } else { muted() };
+
+    let mut end = Vec::new();
+    if beat.no_match {
+        end.push(Span::styled("  no matches", dim()));
+    }
+    if bad {
+        let reason = beat.reason.as_deref().unwrap_or("failed");
+        end.push(Span::styled(format!("  {FAILED_GLYPH} {reason}"), failed()));
+    } else if let Some(dur) = beat.took_ms.and_then(took) {
+        end.push(Span::styled(format!(" · {dur}"), dim()));
     }
     if beat.image_path.is_some() {
         end.push(Span::styled("  view", dim()));
     }
+    let end_w = wrap::width(&end);
+    let arg_room = room.saturating_sub(tool.len() + 2 + end_w).max(6);
+    let mut header = vec![
+        Span::styled("● ", dot_color),
+        Span::styled(tool.to_owned(), bold(name_color)),
+        Span::styled("(", dim()),
+        Span::styled(one_line(&arg, arg_room), arg_color),
+        Span::styled(")", dim()),
+    ];
+    header.extend(end);
+    let mut out = vec![Line::from(wrap::truncate(header, width))];
 
-    // The outcome always fits: a long command gives way to it, or wraps when unfolded.
-    let room = width.saturating_sub(RAIL + VERB).max(8);
-    let end_width = wrap::width(&end);
-    let mut rows: Vec<Vec<Span<'static>>> = if expanded {
-        let mut rows = wrap::wrap(&[Span::styled(what, color)], room);
-        if rows.len() > COMMAND_ROWS {
-            rows.truncate(COMMAND_ROWS);
-            rows[COMMAND_ROWS - 1].push(Span::styled("…", dim()));
-        }
-        rows
-    } else {
-        let what = vec![Span::styled(what, color)];
-        vec![wrap::truncate(what, room.saturating_sub(end_width).max(8))]
-    };
-    match rows.last_mut() {
-        Some(row) if wrap::width(row) + end_width <= room => row.extend(end),
-        _ => rows.push(wrap::truncate(end, room)),
-    }
-    let quiet = Style::new().fg(dim()).add_modifier(Modifier::ITALIC);
-    if expanded && let Some(hint) = &beat.error_hint {
-        rows.push(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], room));
+    let mut detail_started = false;
+    if bad
+        && let Some(hint) = &beat.error_hint
+    {
+        detail_started = true;
+        let mut row = vec![Span::styled(DETAIL_PREFIX, dim())];
+        row.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+        out.push(Line::from(wrap::truncate(row, width)));
     }
     if expanded {
         for note in &beat.notes {
-            rows.push(wrap::truncate(vec![Span::styled(note.clone(), quiet)], room));
+            let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+            detail_started = true;
+            let mut row = vec![Span::styled(prefix, dim())];
+            row.extend(wrap::truncate(vec![Span::styled(note.clone(), quiet)], detail_room));
+            out.push(Line::from(wrap::truncate(row, width)));
         }
     }
-
-    let rail_color = if is_live {
-        accent()
-    } else if bad {
-        failed()
-    } else {
-        rule()
-    };
-    let verb_color = if is_live { accent() } else { dim() };
-    rows.into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let (rail, verb) = match (i, is_tail) {
-                (0, true) => ("  └ ", beat.verb.as_str()),
-                (0, false) => ("  │ ", beat.verb.as_str()),
-                (_, true) => ("    ", ""),
-                (_, false) => ("  │ ", ""),
-            };
-            let mut line = vec![
-                Span::styled(rail, if i == 0 { rail_color } else { rule() }),
-                Span::styled(format!("{verb:<VERB$}"), verb_color),
-            ];
-            line.extend(row);
-            Line::from(wrap::truncate(line, width))
-        })
-        .collect()
+    out
 }
 
-/// The bottom live row (`└`) of an open stretch: always one calm line (no temporary
-/// stdout tail popups that abruptly collapse when a command finishes).
-fn now_lines(st: &Stretch, step: &Step, trouble: bool, width: usize) -> Vec<Line<'static>> {
-    let mut spans = vec![Span::styled("  └ ", accent())];
+/// Active step block (`●` pulsing yolk) plus live `⎿` command / diffstat / rolling tail.
+fn now_lines(
+    st: &Stretch,
+    step: &Step,
+    width: usize,
+    now: Instant,
+    reduced_motion: bool,
+) -> Vec<Line<'static>> {
+    let dot_color = pulse_color(step.started, now, reduced_motion);
+    let kind = step.kind();
     let running = step.outcome == Outcome::Running;
-    let verb = if step.kind() == StepKind::Edit {
-        "editing"
-    } else if step.is_test_check() {
-        "testing"
-    } else if step.is_check() {
-        "checking"
-    } else {
-        tuning::doing(step.kind())
-    };
-    spans.push(Span::styled(format!("{verb:<VERB$}"), accent()));
+    let room = width.saturating_sub(BULLET).max(8);
+    let detail_room = width.saturating_sub(DETAIL_INDENT).max(8);
+
     let path_map = st.path_map();
-    let shown_targets = step.display_targets(&path_map);
-    let what = if matches!(step.kind(), StepKind::Read | StepKind::Edit) {
-        shown_targets.last().filter(|t| !t.is_empty()).cloned()
+    let target = if matches!(kind, StepKind::Read | StepKind::Edit) {
+        step.display_targets(&path_map)
+            .last()
+            .filter(|t| !t.is_empty())
+            .cloned()
     } else {
         step.whats().last().filter(|t| !t.is_empty()).cloned()
     }
     .or_else(|| step.preview_target.clone());
-    match what {
-        Some(t) => {
-            let t = match step.kind() {
-                StepKind::Agent | StepKind::Message => tuning::chick_name(&t),
-                StepKind::Search => quoted(&t),
-                _ => t,
-            };
-            spans.push(Span::styled(t, ink()));
+
+    let others = if running {
+        st.steps
+            .iter()
+            .filter(|s| s.outcome == Outcome::Running)
+            .count()
+            .saturating_sub(1)
+    } else {
+        0
+    };
+
+    // Running shell command: `● Run carton tests · 3s` + `  ⎿  $ sh tests/run.sh` + live tail.
+    if matches!(kind, StepKind::Run | StepKind::Other) && !(step.tool == "code" && step.ops.is_empty()) {
+        let label = bash_block_label(
+            step.description.as_deref(),
+            &step.targets,
+            step.is_test_check(),
+            true,
+        );
+        let mut header = vec![
+            Span::styled("● ", dot_color),
+            Span::styled(label, bold(ink())),
+        ];
+        if running {
+            let run_ms = now
+                .saturating_duration_since(step.run_started.unwrap_or(step.started))
+                .as_millis() as u64;
+            if let Some(dur) = took(run_ms) {
+                header.push(Span::styled(format!(" · {dur}"), dim()));
+            }
         }
-        None => spans.push(Span::styled("…", muted())),
-    }
-    if running {
-        let others = st.steps.iter().filter(|s| s.outcome == Outcome::Running).count() - 1;
         if others > 0 {
-            spans.push(Span::styled(format!(" +{others}"), dim()));
+            header.push(Span::styled(format!(" +{others}"), dim()));
         }
-    } else if let Some((add, del)) = step.live_diffstat {
-        // Edits and heredocs: watch the line counts climb.
-        if add > 0 {
-            spans.push(Span::styled(format!("  +{add}"), green()));
-        }
-        if del > 0 {
-            let gap = if add > 0 { " " } else { "  " };
-            spans.push(Span::styled(format!("{gap}−{del}"), failed()));
-        }
-    }
-    if trouble {
-        spans.push(Span::styled("   ↵ steer · esc stop", dim()));
-    }
-    vec![Line::from(wrap::truncate(spans, width))]
-}
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
 
-struct Children {
-    lines: Vec<Line<'static>>,
-    agents: Vec<(usize, String)>,
-    jobs: Vec<(usize, String)>,
-}
+        let cmd = step
+            .command
+            .clone()
+            .filter(|c| !c.is_empty())
+            .or(target);
+        let mut detail_started = false;
+        if let Some(cmd) = cmd {
+            detail_started = true;
+            let cmd_room = detail_room.saturating_sub(2).max(6);
+            let line = vec![
+                Span::styled(DETAIL_PREFIX, dim()),
+                Span::styled("$ ", dim()),
+                Span::styled(one_line(&cmd, cmd_room), ink()),
+            ];
+            out.push(Line::from(wrap::truncate(line, width)));
+        }
+        if running && !step.live_tail.is_empty() {
+            let tail: Vec<&String> = step
+                .live_tail
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(LIVE_TAIL_LINES)
+                .collect();
+            for line_text in tail.into_iter().rev() {
+                let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
+                detail_started = true;
+                let mut row = vec![Span::styled(prefix, dim())];
+                row.extend(wrap::truncate(
+                    vec![Span::styled(one_line(line_text, detail_room), dim())],
+                    detail_room,
+                ));
+                out.push(Line::from(wrap::truncate(row, width)));
+            }
+        }
+        return out;
+    }
 
-/// Background jobs started in this stretch, one compact line each.
-/// Subagents live in the persistent dock underneath the prompt instead of inline here.
-fn children(
-    st: &Stretch,
-    session: &Session,
-    _width: usize,
-    now: Instant,
-    _reduced_motion: bool,
-) -> Children {
-    let mut out = Vec::new();
-    let mut job_rows = Vec::new();
-    for job in session.jobs.iter().filter(|j| st.jobs.contains(&j.id)) {
-        let (_, name) = classify_command(&job.command);
-        let name = if name.is_empty() {
-            job.command
-                .split_whitespace()
-                .next()
-                .unwrap_or("command")
-                .to_owned()
-        } else {
-            name
-        };
-        let ms = now.saturating_duration_since(job.since).as_millis() as u64;
-        job_rows.push((out.len(), job.id.clone()));
-        out.push(Line::from(vec![Span::styled(
-            format!("  {} {name}{}", tuning::JOB_GLYPH, took_suffix(ms)),
-            dim(),
-        )]));
+    // Streaming or running Edit: `● Edit(report.sh)` + `  ⎿  +12 −3`.
+    if kind == StepKind::Edit {
+        let arg = target.unwrap_or_else(|| "file".into());
+        let trimmed = one_line(&arg, room.saturating_sub(6).max(6));
+        let header = vec![
+            Span::styled("● ", dot_color),
+            Span::styled("Edit", bold(ink())),
+            Span::styled("(", dim()),
+            Span::styled(trimmed, ink()),
+            Span::styled(")", dim()),
+        ];
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
+        if let Some((add, del)) = step.live_diffstat.or(step.diffstat) {
+            let mut sub = vec![Span::styled(DETAIL_PREFIX, dim())];
+            if add > 0 {
+                sub.push(Span::styled(format!("+{add}"), green()));
+            }
+            if del > 0 {
+                if add > 0 {
+                    sub.push(Span::raw(" "));
+                }
+                sub.push(Span::styled(format!("−{del}"), failed()));
+            }
+            out.push(Line::from(wrap::truncate(sub, width)));
+        }
+        return out;
     }
-    Children {
-        lines: out,
-        agents: Vec::new(),
-        jobs: job_rows,
+
+    // Active Read / Search / Code / Agent / Message / MCP / Wait:
+    let mut head: Vec<Span<'static>> = vec![Span::styled("● ", dot_color)];
+    match kind {
+        StepKind::Read => {
+            let label = match target {
+                Some(t) => format!("Reading {t}"),
+                None => "Reading…".into(),
+            };
+            head.extend(wrap::truncate(vec![Span::styled(label, ink())], room));
+        }
+        StepKind::Search => {
+            let label = match target {
+                Some(t) => format!("Searching {}", quoted(&t)),
+                None => "Searching…".into(),
+            };
+            head.extend(wrap::truncate(vec![Span::styled(label, ink())], room));
+        }
+        StepKind::Agent => {
+            let who = target
+                .map(|t| tuning::chick_name(&t))
+                .unwrap_or_else(|| "chick".into());
+            head.push(Span::styled("Agent", bold(chip())));
+            head.push(Span::styled("(", dim()));
+            head.push(Span::styled(one_line(&who, room.saturating_sub(7).max(4)), chip()));
+            head.push(Span::styled(")", dim()));
+        }
+        StepKind::Message => {
+            let who = target
+                .map(|t| tuning::chick_name(&t))
+                .unwrap_or_else(|| "chick".into());
+            head.push(Span::styled("Message", bold(chip())));
+            head.push(Span::styled("(", dim()));
+            head.push(Span::styled(one_line(&who, room.saturating_sub(9).max(4)), chip()));
+            head.push(Span::styled(")", dim()));
+        }
+        StepKind::Mcp => {
+            let what = target.unwrap_or_else(|| "tool".into());
+            head.push(Span::styled("MCP", bold(ink())));
+            head.push(Span::styled("(", dim()));
+            head.push(Span::styled(one_line(&what, room.saturating_sub(5).max(4)), ink()));
+            head.push(Span::styled(")", dim()));
+        }
+        StepKind::Wait => {
+            let what = target.unwrap_or_else(|| "background work".into());
+            head.push(Span::styled("Wait", bold(muted())));
+            head.push(Span::styled("(", dim()));
+            head.push(Span::styled(one_line(&what, room.saturating_sub(6).max(4)), muted()));
+            head.push(Span::styled(")", dim()));
+        }
+        _ => {
+            let hint = step
+                .code_hint
+                .clone()
+                .or(target)
+                .unwrap_or_else(|| "script".into());
+            head.push(Span::styled("Code", bold(ink())));
+            head.push(Span::styled("(", dim()));
+            head.push(Span::styled(one_line(&hint, room.saturating_sub(6).max(4)), ink()));
+            head.push(Span::styled(")", dim()));
+        }
     }
+    if others > 0 {
+        head.push(Span::styled(format!(" +{others}"), dim()));
+    }
+    vec![Line::from(wrap::truncate(head, width))]
 }
 
 #[cfg(test)]
@@ -565,7 +1006,10 @@ mod tests {
     use super::*;
 
     fn text(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
     }
 
     fn worked(now: Instant) -> Stretch {
@@ -583,13 +1027,14 @@ mod tests {
         let long = "cargo test -p chicken-view --test session -- --nocapture receipts and more words";
         add("bash", "cargo test", Some(long), Outcome::Failed("exit 101".into()));
         st.steps[2].diffstat = Some((12, 3));
+        st.steps[3].description = Some("Run view session tests".into());
         st.steps[3].error_hint = Some("error: something went wrong in a long-winded way".into());
         st.ended = Some(now);
         st
     }
 
     #[test]
-    fn the_last_step_keeps_its_row_between_calls() {
+    fn live_actions_space_blocks_and_show_labeled_command_with_tail() {
         let now = Instant::now();
         let mut session = Session::new();
         session.begin_turn(now);
@@ -599,33 +1044,43 @@ mod tests {
         step.targets.push("eggs.sh".into());
         st.steps.push(step);
         let rows = |st: &Stretch| text(&layout(st, &session, true, 80, false, false, now, true).lines);
-        assert_eq!(rows(&st), ["", "  └ reading   eggs.sh"]);
+        assert_eq!(rows(&st), ["● Reading eggs.sh"]);
         st.steps[0].finish(Outcome::Ok, now);
-        assert_eq!(rows(&st), ["", "  └ read      eggs.sh"]);
-        // A second live read merges in place on the same row instead of popping a row below.
+        // Settled exploration drops the `●` dot for a quiet 2-space indent.
+        assert_eq!(rows(&st), ["  Read eggs.sh"]);
+        // A second live read merges in place on the same row.
         let mut step2 = Step::new(None, "read", now);
         step2.outcome = Outcome::Running;
         step2.targets.push("report.sh".into());
         st.steps.push(step2);
-        assert_eq!(rows(&st), ["", "  └ reading   eggs.sh, report.sh"]);
+        assert_eq!(rows(&st), ["● Reading eggs.sh, report.sh"]);
         st.steps[1].finish(Outcome::Ok, now);
-        assert_eq!(rows(&st), ["", "  └ read      eggs.sh, report.sh"]);
-        // Drafting a non-edit command never flashes a premature `run …` row.
+        assert_eq!(rows(&st), ["  Read eggs.sh, report.sh"]);
+        // Drafting a non-edit command doesn't pop an empty block prematurely.
         let draft_bash = Step::new(None, "bash", now);
         st.steps.push(draft_bash);
-        assert_eq!(rows(&st), ["", "  └ read      eggs.sh, report.sh"]);
-        // A running command stays a single calm row even while output streams in.
+        assert_eq!(rows(&st), ["  Read eggs.sh, report.sh"]);
+        // A running command gets a blank gap above it, a labeled header, `$ cmd`, and live tail.
         st.steps[2].outcome = Outcome::Running;
         st.steps[2].targets.push("cargo test".into());
+        st.steps[2].command = Some("cargo test -p chicken-view".into());
+        st.steps[2].description = Some("Run view tests".into());
         st.steps[2].live_tail = vec!["line 1".into(), "line 2".into(), "line 3".into()];
         assert_eq!(
             rows(&st),
-            ["", "  │ read      eggs.sh, report.sh", "  └ testing   cargo test"]
+            [
+                "  Read eggs.sh, report.sh",
+                "",
+                "● Run view tests",
+                "  ⎿  $ cargo test -p chicken-view",
+                "     line 2",
+                "     line 3",
+            ]
         );
     }
 
     #[test]
-    fn rows_fit_any_width_and_keep_the_outcome() {
+    fn rows_fit_any_width_and_keep_the_outcome_live_and_settled() {
         let now = Instant::now();
         let st = worked(now);
         let session = Session::new();
@@ -635,29 +1090,50 @@ mod tests {
                 for line in &laid.lines {
                     assert!(line.width() <= width, "{width}: {:?}", text(&laid.lines));
                 }
-                if expanded && width >= 40 {
+                if width >= 40 {
                     let all = text(&laid.lines).join("\n");
-                    assert!(all.contains("✗ exit 101"), "{width}: {all}");
+                    assert!(all.contains("✗ exit 101"), "{width} expanded={expanded}: {all}");
                 }
             }
         }
     }
 
     #[test]
-    fn unfolding_spells_out_what_the_receipt_sums_up() {
+    fn small_settled_stretches_space_blocks_and_large_ones_fold_to_receipt() {
         let now = Instant::now();
         let st = worked(now);
         let session = Session::new();
-        let closed = text(&layout(&st, &session, false, 100, false, false, now, true).lines);
-        assert_eq!(
-            closed,
-            ["  Edited stretch.rs +12 −3 · tested cargo test ✗ exit 101 · explored 1 file, 1 search"]
-        );
+        let closed = text(&layout(&st, &session, false, 120, false, false, now, true).lines);
+        assert_eq!(closed[0], "  Explored 1 file, 1 search");
+        assert_eq!(closed[1], "");
+        assert_eq!(closed[2], "● Edit(stretch.rs)");
+        assert_eq!(closed[3], "  ⎿  +12 −3");
+        assert_eq!(closed[4], "");
+        assert_eq!(closed[5], "● Run view session tests");
+        assert!(closed[6].starts_with("  ⎿  $ cargo test -p chicken-view"));
+        assert!(closed[6].contains("✗ exit 101"));
+        assert!(closed[7].starts_with("     error: something"));
+
         let focused = text(&layout(&st, &session, false, 100, false, true, now, true).lines);
-        assert!(focused.is_empty(), "focus mode shows zero receipts");
+        assert!(focused.is_empty(), "focus mode hides stretch rows");
+
         let open = text(&layout(&st, &session, false, 120, true, false, now, true).lines);
-        assert_eq!(open[1], "  │ searched  \"fn layout\"");
-        assert!(open[4].starts_with("  └ tested    cargo test -p chicken-view --test session"));
-        assert!(open.last().unwrap().trim_start().starts_with("error: something"));
+        assert_eq!(open[0], "● Search(\"fn layout\")");
+        assert_eq!(open[1], "");
+        assert_eq!(open[2], "● Read(a_file_with_quite_a_long_name.rs)");
+
+        let mut big = Stretch::new(now);
+        for i in 0..=SETTLED_INLINE_BEATS {
+            let mut s = Step::new(None, "bash", now);
+            s.targets.push(format!("cmd-{i}"));
+            s.command = Some(format!("echo step-{i}"));
+            s.finish(Outcome::Ok, now);
+            big.steps.push(s);
+        }
+        big.ended = Some(now);
+        let folded = text(&layout(&big, &session, false, 120, false, false, now, true).lines);
+        assert_eq!(folded.len(), 1);
+        assert!(folded[0].starts_with("● Ran "), "{}", folded[0]);
+        assert!(folded[0].contains("▸ 6 steps"), "{}", folded[0]);
     }
 }

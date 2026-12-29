@@ -5,7 +5,7 @@
 //! return, running background commands (clickable to peek log), or active background chicks
 //! (clickable to open), then context usage (click for stats). `Footer` draws the right side:
 //! `⚡ fast`, `model effort`.
-use super::theme::{accent, chip, dim, green, muted};
+use super::theme::{accent, dim, green, muted};
 use super::wrap::truncate;
 use super::{Canvas, Component, Cx};
 use chicken_view::format::{one_line, took_suffix};
@@ -161,32 +161,23 @@ impl Component for StatusLine {
             return;
         }
 
-        let all_chicks = cx.root.all_agents();
-        if !all_chicks.is_empty() {
-            let running_chicks = all_chicks
-                .iter()
-                .filter(|(_, a)| a.status() == chicken_view::AgentStatus::Running)
-                .count();
-            let spans = if running_chicks > 0 {
-                let s = if running_chicks == 1 { "" } else { "s" };
-                vec![
-                    Span::styled("◆ ", chip()),
-                    Span::styled(format!("{running_chicks} chick{s} working"), muted()),
-                    Span::styled(" · ↓ to switch", dim()),
-                ]
-            } else {
-                vec![Span::styled("↓ to switch chats", dim())]
-            };
-            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
-            return;
-        }
-
         if cx.quit_armed.is_none()
             && let Some(label) = context_label(cx.session, cx.model.context_window)
             && label.width() <= width as usize
         {
             self.context_cols = Some(rect.x..rect.x + label.width() as u16);
             label.render(rect, canvas.buf);
+            return;
+        }
+
+        // The AgentDock directly below already shows every chick's live status; keep this bar
+        // to a quiet keyboard hint instead of repeating `◆ N chicks working`.
+        if !cx.root.all_agents().is_empty() {
+            Line::from(truncate(
+                vec![Span::styled("↓ to switch chats", dim())],
+                width as usize,
+            ))
+            .render(rect, canvas.buf);
         }
     }
 }

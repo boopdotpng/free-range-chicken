@@ -109,7 +109,7 @@ pub fn layout(
                 cx.reduced_motion,
             );
             laid.trouble = s.trouble;
-            laid.volatile = !st.jobs.is_empty();
+            laid.volatile = s.pulsing;
             laid.agents = s.agents;
             laid.jobs = s.jobs;
             laid.image_rows = s.image_rows;

@@ -392,13 +392,16 @@ impl Component for TranscriptView {
         self.image_hits.clear();
         let height = area.height as usize;
         let banner = self.banner_rows(area);
-        // Keep the turn's sun and clock inline until a stretch takes over the same row.
-        let inline_turn = cx
-            .session
-            .turn
-            .as_ref()
-            .filter(|_| cx.session.open_stretch().is_none());
-        let waiting_job = if inline_turn.is_none() && cx.session.turn.is_none() {
+        // Keep the living frontier pinned at the very bottom for the entire turn (never jumping
+        // to the top of a stretch when tool calls start).
+        let open_stretch = cx.session.open_stretch().and_then(|i| {
+            match &cx.session.items.get(i)?.block {
+                Block::Stretch(s) => Some(s),
+                _ => None,
+            }
+        });
+        let inline_turn = cx.session.turn.as_ref();
+        let waiting_job = if inline_turn.is_none() {
             cx.session.jobs.first()
         } else {
             None
@@ -407,7 +410,7 @@ impl Component for TranscriptView {
         let inline_gap = usize::from(has_inline && total > 0);
         let inline_rows = inline_gap + usize::from(has_inline);
         // Always keep 1 consistent blank row between the transcript and the composer rule so
-        // `Working …` never touches the top border or jumps between 0 and 1 rows of breathing room.
+        // the bottom frontier never touches the top border or jumps.
         let content_rows = total + banner + inline_rows;
         let bottom_pad = usize::from(content_rows > 0);
         let rows = self.steady(
@@ -507,10 +510,9 @@ impl Component for TranscriptView {
                         .set_style(Rect::new(area.x, sy, area.width, 1), line.style);
                 }
                 let rect = Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1);
-                if li == 0 && let Block::Stretch(st) = &item.block && st.live() {
-                    stretch::header(st, cached.laid.trouble, cx).render(rect, canvas.buf);
-                } else if li < cached.laid.receipt_rows
+                if li < cached.laid.receipt_rows
                     && let Block::Stretch(st) = &item.block
+                    && !st.live()
                     && let Some(glow) = stretch::glow(st, cx)
                 {
                     let mut line = line.clone();
@@ -571,12 +573,22 @@ impl Component for TranscriptView {
                 }
             }
         }
-        if let Some(turn) = inline_turn {
+        if inline_turn.is_some() {
             if inline_gap > 0 {
                 put(&mut v, &mut y);
             }
             if let Some(sy) = put(&mut v, &mut y) {
-                live::heading(cx.session, turn.started, cx.now, cx.reduced_motion, false).render(
+                let trouble = open_stretch.is_some_and(chicken_view::Stretch::trouble);
+                live::frontier(
+                    cx.session,
+                    open_stretch,
+                    trouble,
+                    cx.focus,
+                    width,
+                    cx.now,
+                    cx.reduced_motion,
+                )
+                .render(
                     Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                     canvas.buf,
                 );

@@ -115,7 +115,7 @@ fn calls_between_prose_form_one_stretch_matched_by_call_id() {
         labels(&s),
         [
             "A: Looking. ",
-            "[Tested cargo test ✗ exit 101 · explored 1 file, 1 search]",
+            "[Ran cargo test ✗ exit 101 · explored 1 file, 1 search]",
             "A: Found it. ",
             "[Edited a file]"
         ]
@@ -557,8 +557,8 @@ fn restored_checks_only_show_a_pass_for_a_recorded_success() {
     ])).unwrap();
     let mut s = Session::new();
     s.restore(&history);
-    assert_eq!(stretch(&s, 0).summary(), "Checked cargo test ✗ exit 101, cargo check ✓");
-    assert_eq!(stretch(&s, 2).summary(), "Tested cargo test");
+    assert_eq!(stretch(&s, 0).summary(), "Ran cargo test ✗ exit 101, cargo check ✓");
+    assert_eq!(stretch(&s, 2).summary(), "Ran cargo test");
     assert_eq!(stretch(&s, 2).beats(false)[0].ok, None);
     assert_eq!(stretch(&s, 0).steps[0].run_ms(), Some(1200));
 }

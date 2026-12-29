@@ -38,8 +38,20 @@ pub const RECEIPT_GLOW: Duration = Duration::from_millis(900);
 /// After a run that went to the background, in the `ran` line.
 pub const BACKGROUND_NOTE: &str = "(background)";
 
-/// Recent chronological beats shown in a live vertical storyline before older ones roll up.
-pub const STORYLINE_BEATS: usize = 4;
+/// Recent chronological beats shown in a live action list before older ones roll up.
+pub const STORYLINE_BEATS: usize = 6;
+/// Settled stretches with at most this many folded beats stay inline with zero collapse snap.
+pub const SETTLED_INLINE_BEATS: usize = 5;
+
+/// Calm verbs swept with light on the bottom frontier while thinking between steps.
+pub const THINKING_VERBS: [&str; 6] = [
+    "Thinking…",
+    "Pondering…",
+    "Percolating…",
+    "Hatching…",
+    "Mulling…",
+    "Simmering…",
+];
 
 /// Columns left blank before the startup pixel chicken banner so it never touches the left edge.
 pub const BANNER_MARGIN: u16 = 2;

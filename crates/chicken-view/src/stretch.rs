@@ -479,14 +479,7 @@ impl Stretch {
         }
         latest.sort_by_key(|(_, s)| !s.failed());
         let shown: Vec<_> = latest.iter().take(crate::tuning::RECEIPT_RUNS).collect();
-        let verb = if shown.iter().all(|(_, s)| s.is_test_check()) {
-            "tested "
-        } else if shown.iter().all(|(_, s)| s.is_check()) {
-            "checked "
-        } else {
-            "ran "
-        };
-        let mut out = vec![Bit::new(Ink::Plain, verb)];
+        let mut out = vec![Bit::new(Ink::Plain, "ran ")];
         for (i, (label, step)) in shown.iter().enumerate() {
             if i > 0 {
                 out.push(Bit::new(Ink::Plain, ", "));
@@ -753,12 +746,14 @@ impl Stretch {
                 }
                 match kind {
                     StepKind::Edit => prev.ok == Some(true) && ok == Some(true),
-                    // Consecutive identical failed runs fold into `cargo test ✗ exit 101 ×3`.
+                    // Consecutive identical commands with the same outcome fold into `×N`.
                     StepKind::Run => {
-                        prev.ok == Some(false)
-                            && ok == Some(false)
-                            && prev.targets == targets
-                            && !targets.is_empty()
+                        prev.ok == ok
+                            && ((prev.command.is_some() && prev.command == step.command)
+                                || (prev.command.is_none()
+                                    && step.command.is_none()
+                                    && prev.targets == targets
+                                    && !targets.is_empty()))
                     }
                     _ => false,
                 }
@@ -1072,14 +1067,14 @@ mod tests {
         for _ in 0..4 {
             st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
         }
-        assert_eq!(st.summary(), "Tested cargo test ✓ · searched 1 pattern");
+        assert_eq!(st.summary(), "Ran cargo test ✓ · searched 1 pattern");
         st.steps.push(step("read", "a.rs", Outcome::Failed("not found".into()), t));
         let mut agent = step("agent", "", Outcome::Ok, t);
         agent.agent = Some("act-1".into());
         st.steps.push(agent);
         assert_eq!(
             st.summary(),
-            "Tested cargo test ✓ · searched 1 pattern (1 failed) · started 1 agent"
+            "Ran cargo test ✓ · searched 1 pattern (1 failed) · started 1 agent"
         );
         let named = st.summary_named(&|id| (id == "act-1").then(|| "agent-1".to_owned()));
         assert!(named.ends_with("started agent-1"), "{named}");
@@ -1099,7 +1094,7 @@ mod tests {
         e.diffstat = Some((4, 1));
         st.steps.push(e);
         st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
-        assert_eq!(st.summary(), "Edited a.rs +4 −1 · tested cargo test ✓ · read a.rs");
+        assert_eq!(st.summary(), "Edited a.rs +4 −1 · ran cargo test ✓ · read a.rs");
         // Something still failing outranks newer successes; the rest are counted.
         st.steps.push(step("bash", "cargo clippy", Outcome::Failed("exit 1".into()), t));
         st.steps.push(step("bash", "git status", Outcome::Ok, t));
@@ -1131,7 +1126,7 @@ mod tests {
         assert_eq!((e.ok, e.took_ms), (Some(true), Some(8700)));
         st.steps[0].job_ended = Some((Some(2), 8700));
         st.steps[0].outcome = Outcome::Failed("exit 2".into());
-        assert_eq!(st.summary(), "Tested cargo test ✗ exit 2");
+        assert_eq!(st.summary(), "Ran cargo test ✗ exit 2");
     }
 
     #[test]
