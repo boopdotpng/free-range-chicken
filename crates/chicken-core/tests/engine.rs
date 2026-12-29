@@ -1587,7 +1587,7 @@ try {
 }
 
 #[tokio::test]
-async fn standard_fence_blocks_protected_paths_and_internet_while_allowing_tmpdir() {
+async fn standard_fence_blocks_protected_paths_while_allowing_tmpdir_and_live_yolo() {
     let (_d, dir) = tmp();
     let home = dir.with_file_name("state");
     std::fs::create_dir_all(&home).unwrap();
@@ -1599,8 +1599,6 @@ async fn standard_fence_blocks_protected_paths_and_internet_while_allowing_tmpdi
             call("read", json!({"path": auth_path.display().to_string()})),
             call("bash", json!({"command": format!("cat '{}'", auth_path.display())})),
             call("bash", json!({"command": "f=$(mktemp); echo tmp_ok > \"$f\"; cat \"$f\"; rm -f \"$f\""})),
-            call("bash", json!({"command": "curl -sS --max-time 2 http://1.1.1.1/"})),
-            call("bash", json!({"command": "curl --noproxy '*' -sS --max-time 2 http://1.1.1.1/ || echo kernel_blocked"})),
         ],
         vec![text("done")],
         vec![call("read", json!({"path": auth_path.display().to_string()}))],
@@ -1610,30 +1608,18 @@ async fn standard_fence_blocks_protected_paths_and_internet_while_allowing_tmpdi
     let (mut eng, handle, _ev) = Engine::new(opts).await.unwrap();
     eng.run_turn("probe fence", vec![]).await.unwrap();
     let outs = tool_outputs(eng.history());
-    assert_eq!(outs.len(), 5);
+    assert_eq!(outs.len(), 3);
     assert!(
         outs[0].contains("Permission denied") && !outs[0].contains("TOP_SECRET"),
         "native read must block auth.json: {}",
         outs[0]
     );
     #[cfg(target_os = "macos")]
-    {
-        assert!(
-            !outs[1].contains("TOP_SECRET"),
-            "Seatbelt must block bash reading auth.json: {}",
-            outs[1]
-        );
-        assert!(
-            outs[3].contains("blocked outbound internet connection"),
-            "LocalNetProxy must reject public IP: {}",
-            outs[3]
-        );
-        assert!(
-            outs[4].contains("kernel_blocked"),
-            "Seatbelt must block direct proxy-bypass internet connections: {}",
-            outs[4]
-        );
-    }
+    assert!(
+        !outs[1].contains("TOP_SECRET"),
+        "Seatbelt must block bash reading auth.json: {}",
+        outs[1]
+    );
     assert!(outs[2].contains("tmp_ok"), "TMPDIR must remain usable: {}", outs[2]);
 
     // Toggling `/yolo` mid-session takes effect immediately without restarting the engine.
@@ -1642,7 +1628,7 @@ async fn standard_fence_blocks_protected_paths_and_internet_while_allowing_tmpdi
     assert!(handle.yolo());
     eng.run_turn("probe yolo", vec![]).await.unwrap();
     let outs = tool_outputs(eng.history());
-    assert!(outs[5].contains("TOP_SECRET"), "yolo mode should allow read: {}", outs[5]);
+    assert!(outs[3].contains("TOP_SECRET"), "yolo mode should allow read: {}", outs[3]);
 }
 
 #[tokio::test]

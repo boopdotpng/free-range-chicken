@@ -872,7 +872,7 @@ impl App {
         self.show_toast(if next { "Focus mode on" } else { "Focus mode off" });
     }
 
-    /// `/yolo` toggles the local sandbox & internet fence mid-session; `/yolo on|off`.
+    /// `/yolo` toggles the local credential fence mid-session; `/yolo on|off`.
     fn yolo_command(&mut self, arg: &str) {
         let next = match arg.trim().to_ascii_lowercase().as_str() {
             "" => !self.handle.yolo(),
@@ -888,9 +888,9 @@ impl App {
         };
         self.handle.set_yolo(next);
         self.show_toast(if next {
-            "YOLO mode on (sandbox off)"
+            "YOLO mode on (credential fence off)"
         } else {
-            "YOLO mode off (sandbox on)"
+            "YOLO mode off (credential fence on)"
         });
     }
 

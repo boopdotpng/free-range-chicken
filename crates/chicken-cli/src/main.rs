@@ -25,7 +25,7 @@ use std::time::Duration;
 #[command(
     name = "chicken",
     version,
-    about = "Chat with Astra in the current directory. Protected credential paths and outbound internet are fenced by default (pass --yolo or run /yolo for unrestricted access)."
+    about = "Chat with Astra in the current directory. Protected credential paths are fenced by default (pass --yolo or run /yolo for unrestricted access)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -53,7 +53,7 @@ struct Cli {
     /// Start in focus mode (pure chat view, hiding tool activity and receipts).
     #[arg(long, global = true)]
     focus: bool,
-    /// Disable local sandbox (allows outbound internet and protected credential paths).
+    /// Disable local credential fence (allows reading/writing protected credential paths).
     #[arg(long, global = true)]
     yolo: bool,
 }

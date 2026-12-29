@@ -26,7 +26,7 @@ use crate::types::{
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
 use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER};
-use crate::security::{FenceMode, LocalNetProxy};
+use crate::security::FenceMode;
 use crate::workspace::{discover_workspace_filtered, git_status_short};
 use anyhow::{Result, anyhow, bail};
 use chicken_mcp::{McpManager, discover_mcp_configs};
@@ -90,15 +90,12 @@ pub struct EngineOptions {
     pub compact: Option<profile::CompactAt>,
     /// Which model to use (from `models::cached_catalog`/`fetch_catalog`).
     pub model_info: crate::models::ModelInfo,
-    /// Local fence mode (`Standard` blocks protected credential paths & broader internet;
-    /// `Yolo` is unrestricted).
+    /// Local fence mode (`Standard` blocks protected credential paths; `Yolo` is unrestricted).
     pub fence: FenceMode,
     /// Shared live fence cell (inherited by subagents so `/yolo` toggles the whole tree).
     pub shared_fence: Option<Arc<std::sync::Mutex<FenceMode>>>,
     /// Whether the user has trusted this workspace's repo-level `.mcp.json` and `AGENTS.md`/`CLAUDE.md`.
     pub trust_workspace: bool,
-    /// Shared local LAN/Tailscale loopback proxy (inherited by subagents).
-    pub net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 /// Something addressed to this engine by its subagents.
@@ -166,7 +163,6 @@ impl EngineOptions {
             fence: FenceMode::Standard,
             shared_fence: None,
             trust_workspace: true,
-            net_proxy: None,
         }
     }
 }
@@ -594,12 +590,6 @@ impl Engine {
         let session = Arc::new(Mutex::new(session));
         let (job_tx, job_rx) = mpsc::unbounded_channel();
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
-        // Always keep the lightweight loopback proxy ready so `/yolo off` works mid-session
-        // even if the thread started in `--yolo`.
-        let net_proxy = match opts.net_proxy.clone() {
-            Some(p) => Some(p),
-            None => Some(Arc::new(LocalNetProxy::start().await?)),
-        };
         let fence_cell = opts
             .shared_fence
             .clone()
@@ -611,7 +601,7 @@ impl Engine {
             events_tx.clone(),
             job_tx.clone(),
         )
-        .with_fence(opts.home.clone(), fence_cell.clone(), net_proxy.clone());
+        .with_fence(opts.home.clone(), fence_cell.clone());
         if let Some(table) = opts.job_table.clone() {
             broker = broker.with_job_table(table);
         }
@@ -660,7 +650,6 @@ impl Engine {
                 parent_channel: opts.parent_channel.clone(),
                 fence: fence_cell,
                 trust_workspace: opts.trust_workspace,
-                net_proxy,
             }))
             .await;
 
@@ -2023,7 +2012,6 @@ struct Hooks {
     parent_channel: Option<ParentChannel>,
     fence: Arc<std::sync::Mutex<FenceMode>>,
     trust_workspace: bool,
-    net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 #[async_trait::async_trait]
@@ -2068,7 +2056,6 @@ impl EngineHooks for Hooks {
         opts.fence = *self.fence.lock().unwrap();
         opts.shared_fence = Some(self.fence.clone());
         opts.trust_workspace = self.trust_workspace;
-        opts.net_proxy = self.net_proxy.clone();
         let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
         // The prompt goes in verbatim; `<agent>` identity facts are appended in `Engine::new`
         // right after any inherited prefix so forked subagents keep KV prefix caching.

@@ -1,27 +1,21 @@
 //! Lightweight local security boundaries for Chicken:
 //! - Workspace trust before auto-executing repo `.mcp.json` or loading repo `AGENTS.md`/`CLAUDE.md`.
 //! - Shared protected-path checks (credentials, keychains, browser profiles, Chicken auth/trust).
-//! - macOS Seatbelt (`sandbox-exec`) wrapping `bash` with credential read/write denial and
-//!   outbound internet blocking (while keeping `$TMPDIR`, localhost, `SSH_AUTH_SOCK`, and local
-//!   IPC sockets working).
-//! - A tiny loopback HTTP/SOCKS5 proxy inside the trusted process that forwards only localhost,
-//!   RFC1918 LAN, and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) destinations while
-//!   rejecting public internet IPs.
+//! - macOS Seatbelt (`sandbox-exec`) wrapping `bash` with credential read/write denial while
+//!   keeping `$TMPDIR`, workspaces, caches, hooks, `~/.zshrc`, `SSH_AUTH_SOCK`, and full network
+//!   working seamlessly.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, lookup_host};
 
-/// Whether local tool execution runs behind the default fence or completely unrestricted (`--yolo`).
+/// Whether local tool execution runs behind the default credential fence or completely
+/// unrestricted (`--yolo` / `/yolo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FenceMode {
-    /// Block protected credential paths and broader internet outbound (allowing localhost,
-    /// Unix sockets like `SSH_AUTH_SOCK`, and LAN/Tailscale via the local proxy).
+    /// Block protected credential paths (keys, tokens, keychains, browser profiles, Chicken auth/trust).
     #[default]
     Standard,
     /// Unrestricted access (explicitly opted into via `--yolo`, `/yolo`, or `CHICKEN_YOLO=1`).
@@ -177,19 +171,12 @@ fn sbpl_escape(s: &str) -> String {
 }
 
 /// Build the macOS Seatbelt (`.sb`) profile for `FenceMode::Standard`:
-/// - Allows normal local reads/writes (workspaces, `$TMPDIR`, toolchains, caches, hooks, zshrc).
+/// - Allows normal local reads/writes (workspaces, `$TMPDIR`, toolchains, caches, hooks, zshrc)
+///   and normal network access (`git clone`, `cargo`, `lake`, etc.).
 /// - Denies read & write to sensitive credential paths (keys, tokens, keychains, browsers, Chicken auth/trust).
-/// - Denies outbound internet while allowing `localhost:*` and Unix sockets (`SSH_AUTH_SOCK`,
-///   local IPC sockets, and the trusted loopback LAN/Tailscale proxy).
 #[cfg(any(target_os = "macos", test))]
 pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
-    let mut out = String::from(
-        "(version 1)\n\
-(allow default)\n\
-(deny network-outbound)\n\
-(allow network-outbound (remote ip \"localhost:*\"))\n\
-(allow network-outbound (remote unix-socket))\n",
-    );
+    let mut out = String::from("(version 1)\n(allow default)\n");
     let mut rules = Vec::new();
     for entry in protected_entries(home, chicken_home) {
         let mut variants = vec![entry.path.clone()];
@@ -213,328 +200,6 @@ pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
         out.push_str(")\n");
     }
     out
-}
-
-// ---------------------------------------------------------------------------------------------
-// Local + LAN + Tailscale loopback proxy (blocks broader internet IPs)
-
-/// True iff `ip` is loopback, RFC1918 private LAN, link-local, or Tailscale (`100.64.0.0/10` /
-/// `fd7a:115c:a1e0::/48` / IPv6 ULA `fc00::/7`). Public internet IPs return `false`.
-pub fn is_local_or_tailscale(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_local_or_tailscale_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_local_or_tailscale_v4(mapped);
-            }
-            v6.is_loopback()
-                || is_ipv6_ula(v6)
-                || is_ipv6_link_local(v6)
-        }
-    }
-}
-
-fn is_local_or_tailscale_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        // Tailscale CGNAT range: 100.64.0.0/10
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)
-}
-
-fn is_ipv6_ula(v6: Ipv6Addr) -> bool {
-    // fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
-    (v6.segments()[0] & 0xfe00) == 0xfc00
-}
-
-fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
-    // fe80::/10
-    (v6.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Loopback HTTP + SOCKS5 proxy run inside the trusted Chicken process.
-/// Sandboxed `bash` processes can talk to localhost, LAN, and Tailscale peers through this
-/// proxy while any public internet destination is rejected.
-pub struct LocalNetProxy {
-    addr: SocketAddr,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for LocalNetProxy {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl LocalNetProxy {
-    pub async fn start() -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("failed to bind local network proxy")?;
-        let addr = listener.local_addr()?;
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let _ = handle_proxy_conn(stream).await;
-                });
-            }
-        });
-        Ok(Self { addr, task })
-    }
-
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    pub fn http_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    pub fn socks5_url(&self) -> String {
-        format!("socks5h://{}", self.addr)
-    }
-}
-
-async fn resolve_allowed_target(host: &str, port: u16) -> Result<SocketAddr> {
-    let addrs: Vec<SocketAddr> = lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup failed for {host}:{port}"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("no addresses resolved for {host}:{port}");
-    }
-    for a in &addrs {
-        if !is_local_or_tailscale(a.ip()) {
-            bail!(
-                "blocked outbound internet connection to {host} ({}) — only localhost, LAN, and Tailscale IPs are allowed (use /yolo or --yolo for internet access)",
-                a.ip()
-            );
-        }
-    }
-    Ok(addrs[0])
-}
-
-async fn handle_proxy_conn(client: TcpStream) -> Result<()> {
-    let mut peek = [0u8; 1];
-    if client.peek(&mut peek).await? == 0 {
-        return Ok(());
-    }
-    if peek[0] == 0x05 {
-        handle_socks5(client).await
-    } else {
-        handle_http_proxy(client).await
-    }
-}
-
-async fn handle_socks5(mut client: TcpStream) -> Result<()> {
-    let mut hdr = [0u8; 2];
-    client.read_exact(&mut hdr).await?;
-    if hdr[0] != 0x05 {
-        bail!("not socks5");
-    }
-    let nmethods = hdr[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    client.read_exact(&mut methods).await?;
-    if !methods.contains(&0x00) {
-        client.write_all(&[0x05, 0xff]).await?;
-        return Ok(());
-    }
-    client.write_all(&[0x05, 0x00]).await?;
-
-    let mut req = [0u8; 4];
-    client.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[1] != 0x01 {
-        // Command not supported (only TCP CONNECT).
-        client
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        return Ok(());
-    }
-    let host = match req[3] {
-        0x01 => {
-            let mut b = [0u8; 4];
-            client.read_exact(&mut b).await?;
-            Ipv4Addr::from(b).to_string()
-        }
-        0x03 => {
-            let mut len = [0u8; 1];
-            client.read_exact(&mut len).await?;
-            let mut b = vec![0u8; len[0] as usize];
-            client.read_exact(&mut b).await?;
-            String::from_utf8(b)?
-        }
-        0x04 => {
-            let mut b = [0u8; 16];
-            client.read_exact(&mut b).await?;
-            Ipv6Addr::from(b).to_string()
-        }
-        _ => {
-            client
-                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            return Ok(());
-        }
-    };
-    let mut port_b = [0u8; 2];
-    client.read_exact(&mut port_b).await?;
-    let port = u16::from_be_bytes(port_b);
-
-    let target = match resolve_allowed_target(&host, port).await {
-        Ok(addr) => addr,
-        Err(_) => {
-            // 0x02 = connection not allowed by ruleset
-            client
-                .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            return Ok(());
-        }
-    };
-    let Ok(mut upstream) = TcpStream::connect(target).await else {
-        // 0x05 = connection refused
-        client
-            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        return Ok(());
-    };
-    client
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
-}
-
-async fn handle_http_proxy(client: TcpStream) -> Result<()> {
-    let mut reader = BufReader::new(client);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    let mut parts = req_line.split_whitespace();
-    let Some(method) = parts.next() else {
-        return Ok(());
-    };
-    let Some(target_raw) = parts.next() else {
-        return Ok(());
-    };
-    let version = parts.next().unwrap_or("HTTP/1.1");
-
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        headers.push(line);
-        if headers.len() > 256 {
-            bail!("too many HTTP headers");
-        }
-    }
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = split_host_port(target_raw, 443)?;
-        let mut client = reader.into_inner();
-        let target = match resolve_allowed_target(&host, port).await {
-            Ok(a) => a,
-            Err(e) => {
-                let body = format!("{e}\n");
-                let resp = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = client.write_all(resp.as_bytes()).await;
-                return Ok(());
-            }
-        };
-        let Ok(mut upstream) = TcpStream::connect(target).await else {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-            return Ok(());
-        };
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        return Ok(());
-    }
-
-    // Plain HTTP proxy request: `GET http://host:port/path HTTP/1.1`
-    let parsed = url::Url::parse(target_raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow!("missing host in proxy URL"))?
-        .trim_matches(|c| c == '[' || c == ']');
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let target = match resolve_allowed_target(host, port).await {
-        Ok(a) => a,
-        Err(e) => {
-            let mut client = reader.into_inner();
-            let body = format!("{e}\n");
-            let resp = format!(
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = client.write_all(resp.as_bytes()).await;
-            return Ok(());
-        }
-    };
-    let Ok(mut upstream) = TcpStream::connect(target).await else {
-        let mut client = reader.into_inner();
-        let _ = client
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
-        return Ok(());
-    };
-    let mut path_q = parsed.path().to_string();
-    if path_q.is_empty() {
-        path_q.push('/');
-    }
-    if let Some(q) = parsed.query() {
-        path_q.push('?');
-        path_q.push_str(q);
-    }
-    upstream
-        .write_all(format!("{method} {path_q} {version}\r\n").as_bytes())
-        .await?;
-    for h in headers {
-        if h.to_ascii_lowercase().starts_with("proxy-connection:") {
-            continue;
-        }
-        upstream.write_all(h.as_bytes()).await?;
-    }
-    upstream.write_all(b"\r\n").await?;
-    let buffered = reader.buffer().to_vec();
-    let mut client = reader.into_inner();
-    if !buffered.is_empty() {
-        upstream.write_all(&buffered).await?;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
-}
-
-fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        let (host, after) = rest
-            .split_once(']')
-            .ok_or_else(|| anyhow!("invalid IPv6 host: {raw}"))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse::<u16>()?,
-            None => default_port,
-        };
-        return Ok((host.to_string(), port));
-    }
-    if let Some((host, p)) = raw.rsplit_once(':') {
-        Ok((host.to_string(), p.parse::<u16>()?))
-    } else {
-        Ok((raw.to_string(), default_port))
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -702,28 +367,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_local_tailscale_and_public_ips() {
-        assert!(is_local_or_tailscale("127.0.0.1".parse().unwrap()));
-        assert!(is_local_or_tailscale("10.0.0.5".parse().unwrap()));
-        assert!(is_local_or_tailscale("172.16.4.2".parse().unwrap()));
-        assert!(is_local_or_tailscale("192.168.1.50".parse().unwrap()));
-        assert!(is_local_or_tailscale("100.64.0.1".parse().unwrap()));
-        assert!(is_local_or_tailscale("100.127.255.254".parse().unwrap()));
-        assert!(is_local_or_tailscale("::1".parse().unwrap()));
-        assert!(is_local_or_tailscale("fd7a:115c:a1e0::2737:e958".parse().unwrap()));
-        assert!(is_local_or_tailscale("::ffff:100.64.233.88".parse().unwrap()));
-
-        // Public internet must be rejected.
-        assert!(!is_local_or_tailscale("1.1.1.1".parse().unwrap()));
-        assert!(!is_local_or_tailscale("8.8.8.8".parse().unwrap()));
-        assert!(!is_local_or_tailscale("100.63.255.255".parse().unwrap()));
-        assert!(!is_local_or_tailscale("100.128.0.1".parse().unwrap()));
-        assert!(!is_local_or_tailscale("140.82.121.4".parse().unwrap()));
-        assert!(!is_local_or_tailscale("2606:4700:4700::1111".parse().unwrap()));
-        assert!(!is_local_or_tailscale("::ffff:1.1.1.1".parse().unwrap()));
-    }
-
-    #[test]
     fn protected_paths_catch_direct_and_symlink_access() {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
@@ -786,57 +429,5 @@ mod tests {
         .unwrap();
         let m2 = inspect_workspace_trust(&repo);
         assert!(!store.is_trusted(&m2));
-    }
-
-    #[tokio::test]
-    async fn local_net_proxy_allows_loopback_and_blocks_public_ips() {
-        // Start a tiny local HTTP server on loopback.
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((mut s, _)) = echo_listener.accept().await {
-                let mut buf = [0u8; 512];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
-                    .await;
-            }
-        });
-
-        let proxy = LocalNetProxy::start().await.unwrap();
-
-        // 1. Plain HTTP to loopback succeeds through proxy.
-        let mut s = TcpStream::connect(proxy.addr()).await.unwrap();
-        s.write_all(
-            format!("GET http://{echo_addr}/hi HTTP/1.1\r\nHost: {echo_addr}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut resp = String::new();
-        s.read_to_string(&mut resp).await.unwrap();
-        assert!(resp.contains("200 OK") && resp.ends_with("hello"), "{resp}");
-
-        // 2. CONNECT to public IP (1.1.1.1:443) is rejected with 403 Forbidden.
-        let mut s2 = TcpStream::connect(proxy.addr()).await.unwrap();
-        s2.write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
-            .await
-            .unwrap();
-        let mut resp2 = String::new();
-        s2.read_to_string(&mut resp2).await.unwrap();
-        assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "{resp2}");
-
-        // 3. SOCKS5 CONNECT to public IP (1.1.1.1:443) is rejected with reply code 0x02.
-        let mut s3 = TcpStream::connect(proxy.addr()).await.unwrap();
-        s3.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-        let mut greeting = [0u8; 2];
-        s3.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [0x05, 0x00]);
-        s3.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb])
-            .await
-            .unwrap();
-        let mut reply = [0u8; 10];
-        s3.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[1], 0x02, "expected ruleset denial 0x02, got {reply:?}");
     }
 }

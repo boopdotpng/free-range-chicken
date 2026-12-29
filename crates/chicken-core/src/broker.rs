@@ -1,5 +1,5 @@
 use crate::patch::{FileDelta, apply_patch_serialized, lock_paths, patch_paths};
-use crate::security::{self, FenceMode, LocalNetProxy};
+use crate::security::{self, FenceMode};
 use crate::session::SessionStore;
 use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
 use anyhow::{Context, Result, anyhow, bail};
@@ -195,9 +195,6 @@ pub struct ToolBroker {
     chicken_home: PathBuf,
     /// Live fence mode shared across parent and subagents so `/yolo` takes effect mid-session.
     fence: Arc<std::sync::Mutex<FenceMode>>,
-    /// Loopback proxy inside the trusted process that allows localhost, LAN, and Tailscale
-    /// while blocking broader internet IPs.
-    net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 /// Per-user-turn counters for the end-of-turn receipt.
@@ -287,7 +284,6 @@ impl ToolBroker {
             stats: TurnStats::default(),
             chicken_home: crate::auth::chicken_home(),
             fence: Arc::new(std::sync::Mutex::new(FenceMode::Standard)),
-            net_proxy: None,
         }
     }
 
@@ -295,20 +291,14 @@ impl ToolBroker {
         mut self,
         chicken_home: PathBuf,
         fence: Arc<std::sync::Mutex<FenceMode>>,
-        net_proxy: Option<Arc<LocalNetProxy>>,
     ) -> Self {
         self.chicken_home = chicken_home;
         self.fence = fence;
-        self.net_proxy = net_proxy;
         self
     }
 
     fn fence_mode(&self) -> FenceMode {
         *self.fence.lock().unwrap()
-    }
-
-    pub fn net_proxy(&self) -> Option<Arc<LocalNetProxy>> {
-        self.net_proxy.clone()
     }
 
     pub fn cancel_gen(&self) -> u64 {
@@ -1054,20 +1044,6 @@ impl ToolBroker {
             .stdin(if stdin_pipe { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if mode == FenceMode::Standard
-            && let Some(proxy) = &self.net_proxy
-        {
-            let http_url = proxy.http_url();
-            let socks_url = proxy.socks5_url();
-            cmd.env("HTTP_PROXY", &http_url)
-                .env("HTTPS_PROXY", &http_url)
-                .env("http_proxy", &http_url)
-                .env("https_proxy", &http_url)
-                .env("ALL_PROXY", &socks_url)
-                .env("all_proxy", &socks_url)
-                .env("NO_PROXY", "localhost,127.0.0.1,::1")
-                .env("no_proxy", "localhost,127.0.0.1,::1");
-        }
 
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
