@@ -92,13 +92,16 @@ impl Component for ComposerView {
             .rows(Self::content_width(width), &self.model.chips)
             .len();
         let max = (cx.screen_height as usize / 3).max(1);
-        rows.min(max) as u16 + 2
+        // Top rule, draft rows, bottom rule, plus 1 breathing row below so the bottom rule clears
+        // rounded macOS terminal corners cleanly.
+        rows.min(max) as u16 + 3
     }
 
     fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
         if area.height < 3 {
             return;
         }
+        let bottom_pad = u16::from(area.height >= 4);
         let width = area.width as usize;
         let content = Self::content_width(area.width);
         self.width = content;
@@ -106,13 +109,13 @@ impl Component for ComposerView {
         let draft = &mut self.model.draft;
         let total = draft.rows(content, chips).len();
         let (crow, ccol) = draft.cursor_pos(chips);
-        let n = (area.height as usize - 2).min(total).max(1);
+        let n = (area.height as usize - 2 - bottom_pad as usize).min(total).max(1);
         let start = crow.saturating_sub(n - 1).min(total - n);
         let rule = Span::styled("─".repeat(width), RULE);
         rule.clone()
             .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
         rule.render(
-            Rect::new(area.x, area.y + area.height - 1, area.width, 1),
+            Rect::new(area.x, area.y + area.height - 1 - bottom_pad, area.width, 1),
             canvas.buf,
         );
         if let Some(rec) = &self.recording {
