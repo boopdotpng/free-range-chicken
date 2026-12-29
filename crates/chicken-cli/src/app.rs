@@ -1120,7 +1120,17 @@ impl App {
         if typing && self.overlay.is_none() {
             self.pane().transcript.scroll = 0;
         }
-        match self.route(&key) {
+        // The first keystroke of a message is the earliest sign a request is coming.
+        let was_empty = self.pane().composer.model.draft.text.is_empty();
+        let outcome = self.route(&key);
+        if was_empty
+            && !self.pane().composer.model.draft.text.is_empty()
+            && self.stack.len() == 1
+            && !self.root().is_running()
+        {
+            self.handle.warm();
+        }
+        match outcome {
             Outcome::Act(action) => self.act(action),
             Outcome::Handled => Next::Stay,
             Outcome::Ignored => self.global_key(&key, armed),

@@ -21,6 +21,9 @@ pub const CODEX_WS_URL: &str = "wss://chatgpt.com/backend-api/codex/responses";
 const WS_BETA_HEADER: &str = "responses_websockets=2026-02-06";
 /// How long to wait for the first event on a WebSocket before trying a fresh SSE request.
 const WS_FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A socket that doesn't answer a ping within this is replaced.
+const PONG_TIMEOUT: Duration = Duration::from_millis(1500);
+const WARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_MAX_AGE: Duration = Duration::from_secs(45 * 60); // rotate before 60m server hard-close
 
 #[derive(Debug, Clone)]
@@ -116,6 +119,9 @@ pub trait ModelClient: Send + Sync {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnOutput>;
 
+    /// Get ready for a request that is probably coming. Best effort; may do nothing.
+    async fn warm(&self, _session_id: &str) {}
+
     /// A client for a subagent. Must not share a WebSocket with the parent, or parallel
     /// subagents would serialize on one connection.
     fn fork(&self) -> Arc<dyn ModelClient>;
@@ -169,6 +175,12 @@ impl ModelClient for CodexModel {
             .await
     }
 
+    async fn warm(&self, session_id: &str) {
+        if let Ok(creds) = crate::auth::load_credentials(&self.http).await {
+            self.wire.warm(&creds, session_id).await;
+        }
+    }
+
     fn fork(&self) -> Arc<dyn ModelClient> {
         Arc::new(CodexModel::new(self.http.clone()))
     }
@@ -184,6 +196,25 @@ pub async fn wait_cancelled(mut rx: watch::Receiver<bool>) {
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// Whether an idle socket is still alive. Between responses the server sends only control
+/// frames, so anything else read here can be dropped.
+async fn answers_ping<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let pong = async {
+        ws.send(WsMessage::Ping(Vec::new().into())).await.ok()?;
+        loop {
+            match ws.next().await? {
+                Ok(WsMessage::Pong(_)) => return Some(()),
+                Ok(WsMessage::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    };
+    matches!(tokio::time::timeout(PONG_TIMEOUT, pong).await, Ok(Some(())))
 }
 
 struct WsState {
@@ -213,6 +244,10 @@ impl CodexWireClient {
             last_input_tokens: Arc::new(Mutex::new(0)),
             turn_state_token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn is_connected(&self) -> bool {
+        self.ws.lock().await.is_some()
     }
 
     pub async fn reset_connection(&self) {
@@ -291,7 +326,10 @@ impl CodexWireClient {
     ) -> Result<TurnOutput> {
         let full_input: Vec<Value> = history.iter().map(|h| h.to_wire_value()).collect();
         // A handoff starts a new history, even when the same model client is reused.
-        let mut session = self.session_id.lock().await;
+        let mut session = tokio::select! {
+            _ = wait_cancelled(cancel_rx.clone()) => return Ok(TurnOutput::cancelled(Vec::new())),
+            session = self.session_id.lock() => session,
+        };
         if session.as_ref() != Some(&cfg.session_id) {
             self.reset_connection().await;
             *session = Some(cfg.session_id.clone());
@@ -313,6 +351,57 @@ impl CodexWireClient {
             .await
     }
 
+    async fn connect(
+        creds: &AuthCredentials,
+        session_id: &str,
+    ) -> std::result::Result<WsState, String> {
+        let header = |v: &str| HeaderValue::from_str(v).map_err(|e| e.to_string());
+        let mut req = CODEX_WS_URL.into_client_request().map_err(|e| e.to_string())?;
+        let h = req.headers_mut();
+        h.insert("Authorization", header(&format!("Bearer {}", creds.access_token))?);
+        h.insert("chatgpt-account-id", header(&creds.account_id)?);
+        h.insert("originator", HeaderValue::from_static(ORIGINATOR));
+        h.insert("OpenAI-Beta", HeaderValue::from_static(WS_BETA_HEADER));
+        h.insert("session-id", header(&clamp_64(session_id))?);
+        h.insert("x-client-request-id", header(&Uuid::now_v7().to_string())?);
+        let started = Instant::now();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(12), connect_async(req))
+            .await
+            .map_err(|_| "ws connect timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+        tracing::debug!("ws connected in {}ms", started.elapsed().as_millis());
+        Ok(WsState {
+            stream,
+            connected_at: Instant::now(),
+            last_response_id: None,
+            last_input_len: 0,
+            last_static_fingerprint: String::new(),
+        })
+    }
+
+    /// Have a live socket ready before the next request: open one, or check that the idle one
+    /// still answers and replace it if not. Skipped while a request is using the socket; a
+    /// request that starts meanwhile waits for this instead of connecting twice.
+    pub async fn warm(&self, creds: &AuthCredentials, session_id: &str) {
+        let Ok(mut session) = self.session_id.try_lock() else { return };
+        if session.as_deref() != Some(session_id) {
+            self.reset_connection().await;
+            *session = Some(session_id.to_owned());
+        }
+        let mut ws = self.ws.lock().await;
+        if let Some(st) = ws.as_mut() {
+            if st.connected_at.elapsed() < WS_MAX_AGE && answers_ping(&mut st.stream).await {
+                return;
+            }
+            *ws = None;
+        }
+        match tokio::time::timeout(WARM_CONNECT_TIMEOUT, Self::connect(creds, session_id)).await {
+            Ok(Ok(st)) => *ws = Some(st),
+            Ok(Err(e)) => tracing::debug!("warm connect failed: {e}"),
+            Err(_) => tracing::debug!("warm connect timed out"),
+        }
+    }
+
     async fn try_websocket(
         &self,
         creds: &AuthCredentials,
@@ -331,48 +420,11 @@ impl CodexWireClient {
         }
 
         if ws_guard.is_none() {
-            let req_id = clamp_64(&cfg.session_id);
-            let mut req = CODEX_WS_URL
-                .into_client_request()
-                .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?;
-            let h = req.headers_mut();
-            h.insert(
-                "Authorization",
-                HeaderValue::from_str(&format!("Bearer {}", creds.access_token))
-                    .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?,
-            );
-            h.insert(
-                "chatgpt-account-id",
-                HeaderValue::from_str(&creds.account_id)
-                    .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?,
-            );
-            h.insert("originator", HeaderValue::from_static(ORIGINATOR));
-            h.insert("OpenAI-Beta", HeaderValue::from_static(WS_BETA_HEADER));
-            h.insert(
-                "session-id",
-                HeaderValue::from_str(&req_id)
-                    .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?,
-            );
-            h.insert(
-                "x-client-request-id",
-                HeaderValue::from_str(&Uuid::now_v7().to_string())
-                    .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?,
-            );
-
-            let (stream, _) = tokio::select! {
+            let connected = tokio::select! {
                 _ = wait_cancelled(cancel_rx.clone()) => return Err(WsAttemptError::Cancelled(Vec::new())),
-                result = tokio::time::timeout(Duration::from_secs(12), connect_async(req)) => result
-                    .map_err(|_| WsAttemptError::FallbackToSse("ws connect timeout".into()))?
-                    .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?,
+                result = Self::connect(creds, &cfg.session_id) => result,
             };
-
-            *ws_guard = Some(WsState {
-                stream,
-                connected_at: Instant::now(),
-                last_response_id: None,
-                last_input_len: 0,
-                last_static_fingerprint: String::new(),
-            });
+            *ws_guard = Some(connected.map_err(WsAttemptError::FallbackToSse)?);
         }
 
         let state = ws_guard.as_mut().unwrap();
@@ -1094,6 +1146,29 @@ pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Resu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_idle_socket_is_kept_only_if_it_answers() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let pair = || async {
+            let (a, b) = tokio::io::duplex(1024);
+            (
+                WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+                WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+            )
+        };
+        // A live peer answers pings just by reading.
+        let (mut client, mut server) = pair().await;
+        let peer = tokio::spawn(async move { while let Some(Ok(_)) = server.next().await {} });
+        assert!(answers_ping(&mut client).await);
+        peer.abort();
+        // One that went away without a word, and one that says nothing at all.
+        let (mut client, server) = pair().await;
+        drop(server);
+        assert!(!answers_ping(&mut client).await);
+        let (mut client, _silent) = pair().await;
+        assert!(!answers_ping(&mut client).await);
+    }
 
     #[tokio::test]
     async fn fragmented_sse_preserves_text_and_dispatches_each_tool_once() {

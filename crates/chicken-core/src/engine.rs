@@ -256,11 +256,19 @@ impl AgentEntry {
 #[derive(Clone)]
 pub struct EngineHandle {
     shared: Arc<Shared>,
+    client: Arc<dyn ModelClient>,
     broker: Arc<ToolBroker>,
     repl: Arc<CodeRepl>,
 }
 
 impl EngineHandle {
+    /// The user started typing: get the connection ready now, so the message they are writing
+    /// doesn't wait for a handshake, or for a socket that died while idle to time out.
+    pub fn warm(&self) {
+        let (client, session_id) = (self.client.clone(), self.session_id());
+        tokio::spawn(async move { client.warm(&session_id).await });
+    }
+
     /// Queue without interrupting the current stream or its tools. False means the caller
     /// still owns the text: the turn closed, was interrupted, or the input was empty.
     pub fn steer(&self, text: impl Into<String>) -> bool {
@@ -540,6 +548,7 @@ impl Engine {
         let has_mcp = !mcp.list_summaries().await.is_empty();
         let handle = EngineHandle {
             shared: shared.clone(),
+            client: opts.model.clone(),
             broker: broker.clone(),
             repl: repl.clone(),
         };
