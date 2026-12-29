@@ -590,6 +590,7 @@ mod tests {
             graphics: Graphics::Halfblocks,
             details: false,
             focus: false,
+            yolo: false,
             dock_focused: false,
             quit_armed: false,
             quit_confirm: None,

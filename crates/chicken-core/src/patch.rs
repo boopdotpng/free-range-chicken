@@ -1288,8 +1288,15 @@ fn fast_syntax_check(path: &Path, content: &str) -> Option<String> {
             .err()
             .map(|e| format!("TOML syntax error: {e}")),
         "py" => {
+            // Run in isolated mode (`-I -B`) so a repo cannot hijack `sys.path` via a local
+            // `ast.py` / `py_compile.py` or leave `__pycache__` artifacts behind.
             let out = std::process::Command::new("python3")
-                .args(["-m", "py_compile"])
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])",
+                ])
                 .arg(path)
                 .output()
                 .ok()?;

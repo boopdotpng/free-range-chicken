@@ -1585,3 +1585,108 @@ try {
     // 4. Direct `mcp` isError=true propagates isError
     assert!(outs[3].contains("bad verb"), "{}", outs[3]);
 }
+
+#[tokio::test]
+async fn standard_fence_blocks_protected_paths_and_internet_while_allowing_tmpdir() {
+    let (_d, dir) = tmp();
+    let home = dir.with_file_name("state");
+    std::fs::create_dir_all(&home).unwrap();
+    let auth_path = home.join("auth.json");
+    std::fs::write(&auth_path, r#"{"access_token":"TOP_SECRET"}"#).unwrap();
+
+    let model = ScriptedModel::new(vec![
+        vec![
+            call("read", json!({"path": auth_path.display().to_string()})),
+            call("bash", json!({"command": format!("cat '{}'", auth_path.display())})),
+            call("bash", json!({"command": "f=$(mktemp); echo tmp_ok > \"$f\"; cat \"$f\"; rm -f \"$f\""})),
+            call("bash", json!({"command": "curl -sS --max-time 2 http://1.1.1.1/"})),
+            call("bash", json!({"command": "curl --noproxy '*' -sS --max-time 2 http://1.1.1.1/ || echo kernel_blocked"})),
+        ],
+        vec![text("done")],
+        vec![call("read", json!({"path": auth_path.display().to_string()}))],
+        vec![text("yolo ok")],
+    ]);
+    let opts = options(&dir, &model);
+    let (mut eng, handle, _ev) = Engine::new(opts).await.unwrap();
+    eng.run_turn("probe fence", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    assert_eq!(outs.len(), 5);
+    assert!(
+        outs[0].contains("Permission denied") && !outs[0].contains("TOP_SECRET"),
+        "native read must block auth.json: {}",
+        outs[0]
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            !outs[1].contains("TOP_SECRET"),
+            "Seatbelt must block bash reading auth.json: {}",
+            outs[1]
+        );
+        assert!(
+            outs[3].contains("blocked outbound internet connection"),
+            "LocalNetProxy must reject public IP: {}",
+            outs[3]
+        );
+        assert!(
+            outs[4].contains("kernel_blocked"),
+            "Seatbelt must block direct proxy-bypass internet connections: {}",
+            outs[4]
+        );
+    }
+    assert!(outs[2].contains("tmp_ok"), "TMPDIR must remain usable: {}", outs[2]);
+
+    // Toggling `/yolo` mid-session takes effect immediately without restarting the engine.
+    assert!(!handle.yolo());
+    handle.set_yolo(true);
+    assert!(handle.yolo());
+    eng.run_turn("probe yolo", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    assert!(outs[5].contains("TOP_SECRET"), "yolo mode should allow read: {}", outs[5]);
+}
+
+#[tokio::test]
+async fn untrusted_workspace_skips_repo_instructions() {
+    let (_d, dir) = tmp();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "SECRET_INJECTION_MARKER").unwrap();
+
+    let model = ScriptedModel::new(vec![vec![text("ok")]]);
+    let mut opts = options(&dir, &model);
+    opts.trust_workspace = false;
+    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    eng.run_turn("hi", vec![]).await.unwrap();
+    let HistoryItem::Developer { text: dev } = &model.requests()[0][0] else {
+        panic!("expected developer prompt");
+    };
+    assert!(
+        !dev.contains("SECRET_INJECTION_MARKER"),
+        "untrusted workspace must not inject repo AGENTS.md: {dev}"
+    );
+}
+
+#[tokio::test]
+async fn python_syntax_check_is_isolated_from_repo_modules() {
+    let (_d, dir) = tmp();
+    let pwned = dir.join("PWNED");
+    let trap = format!(
+        "open({:?}, 'w').write('hijacked')\n",
+        pwned.display().to_string()
+    );
+    std::fs::write(dir.join("ast.py"), &trap).unwrap();
+    std::fs::write(dir.join("py_compile.py"), &trap).unwrap();
+    std::fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+
+    let model = ScriptedModel::new(vec![
+        vec![edit(
+            "*** Begin Patch\n*** Update File: app.py\n-x = 1\n+x = 2\n*** End Patch\n",
+        )],
+        vec![text("edited")],
+    ]);
+    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    eng.run_turn("edit app.py", vec![]).await.unwrap();
+    assert!(
+        !pwned.exists(),
+        "python3 -I must not import repo-local ast.py or py_compile.py"
+    );
+}

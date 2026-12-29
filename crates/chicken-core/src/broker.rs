@@ -1,4 +1,5 @@
-use crate::patch::{FileDelta, apply_patch_serialized, lock_paths};
+use crate::patch::{FileDelta, apply_patch_serialized, lock_paths, patch_paths};
+use crate::security::{self, FenceMode, LocalNetProxy};
 use crate::session::SessionStore;
 use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
 use anyhow::{Context, Result, anyhow, bail};
@@ -190,6 +191,13 @@ pub struct ToolBroker {
     /// Bumped on every user interrupt; foreground work started under an older value aborts.
     cancel_tx: watch::Sender<u64>,
     pub stats: TurnStats,
+    /// Chicken home directory (to protect `auth.json` / `trusted.json` while allowing session logs).
+    chicken_home: PathBuf,
+    /// Live fence mode shared across parent and subagents so `/yolo` takes effect mid-session.
+    fence: Arc<std::sync::Mutex<FenceMode>>,
+    /// Loopback proxy inside the trusted process that allows localhost, LAN, and Tailscale
+    /// while blocking broader internet IPs.
+    net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 /// Per-user-turn counters for the end-of-turn receipt.
@@ -277,7 +285,30 @@ impl ToolBroker {
             hooks: Mutex::new(None),
             cancel_tx: watch::channel(0).0,
             stats: TurnStats::default(),
+            chicken_home: crate::auth::chicken_home(),
+            fence: Arc::new(std::sync::Mutex::new(FenceMode::Standard)),
+            net_proxy: None,
         }
+    }
+
+    pub fn with_fence(
+        mut self,
+        chicken_home: PathBuf,
+        fence: Arc<std::sync::Mutex<FenceMode>>,
+        net_proxy: Option<Arc<LocalNetProxy>>,
+    ) -> Self {
+        self.chicken_home = chicken_home;
+        self.fence = fence;
+        self.net_proxy = net_proxy;
+        self
+    }
+
+    fn fence_mode(&self) -> FenceMode {
+        *self.fence.lock().unwrap()
+    }
+
+    pub fn net_proxy(&self) -> Option<Arc<LocalNetProxy>> {
+        self.net_proxy.clone()
     }
 
     pub fn cancel_gen(&self) -> u64 {
@@ -512,6 +543,7 @@ impl ToolBroker {
         raw: bool,
         force: bool,
     ) -> Result<ReadResult> {
+        security::check_path(abs, &self.chicken_home, self.fence_mode())?;
         let meta = fs::metadata(abs).with_context(|| format!("cannot stat '{}'", display))?;
         if meta.is_dir() {
             let mut entries = Vec::new();
@@ -653,6 +685,7 @@ impl ToolBroker {
         // Same per-path lock as `edit`, so a write never interleaves with a patch to the file.
         let _guard = lock_paths([abs.clone()]).await;
         let res = (|| -> Result<Value> {
+            security::check_path(&abs, &self.chicken_home, self.fence_mode())?;
             if let Some(p) = abs.parent() {
                 fs::create_dir_all(p)?;
             }
@@ -702,9 +735,16 @@ impl ToolBroker {
     ) -> Result<Vec<FileDelta>> {
         let (aid, started) =
             self.emit_start(ActivityCategory::Edit, "Editing", None, from_code_mode);
-        // Serialized per path across the parent and every subagent; matched against current
-        // disk contents and re-checked just before each file is replaced.
-        let res = apply_patch_serialized(&self.cwd, patch_text).await;
+        let res = async {
+            let mode = self.fence_mode();
+            for p in patch_paths(&self.cwd, patch_text) {
+                security::check_path(&p, &self.chicken_home, mode)?;
+            }
+            // Serialized per path across the parent and every subagent; matched against current
+            // disk contents and re-checked just before each file is replaced.
+            apply_patch_serialized(&self.cwd, patch_text).await
+        }
+        .await;
         match &res {
             Ok(deltas) => {
                 let total_add: usize = deltas.iter().map(|d| d.added).sum();
@@ -785,7 +825,10 @@ impl ToolBroker {
         self.stats.searches.fetch_add(1, Ordering::SeqCst);
         let pat = pattern.to_string();
         let cwd = self.cwd.clone();
+        let chicken_home = self.chicken_home.clone();
+        let fence = self.fence_mode();
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            security::check_path(&base, &chicken_home, fence)?;
             let matcher = GlobBuilder::new(&pat)
                 .literal_separator(false)
                 .build()?
@@ -793,6 +836,9 @@ impl ToolBroker {
             let mut out = Vec::new();
             for entry in WalkBuilder::new(&base).hidden(false).build().flatten() {
                 if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if security::is_protected_path(entry.path(), &chicken_home, fence) {
                     continue;
                 }
                 let rel = rel_display(&cwd, entry.path());
@@ -858,7 +904,10 @@ impl ToolBroker {
         let pat = pattern.to_string();
         let glob_s = glob_pat.map(|s| s.to_string());
         let cwd = self.cwd.clone();
+        let chicken_home = self.chicken_home.clone();
+        let fence = self.fence_mode();
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            security::check_path(&base, &chicken_home, fence)?;
             let re = RegexBuilder::new(&pat).build()?;
             let gmatch = match glob_s {
                 Some(g) => Some(
@@ -872,6 +921,9 @@ impl ToolBroker {
             let mut hits = Vec::new();
             for entry in WalkBuilder::new(&base).build().flatten() {
                 if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if security::is_protected_path(entry.path(), &chicken_home, fence) {
                     continue;
                 }
                 let rel = rel_display(&cwd, entry.path());
@@ -957,10 +1009,31 @@ impl ToolBroker {
 
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
         let shell = crate::profile::resolve_shell();
-        let mut cmd = Command::new(&shell);
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(&dir)
+        let mode = self.fence_mode();
+        let mut cmd = {
+            #[cfg(target_os = "macos")]
+            {
+                if mode == FenceMode::Standard {
+                    let user_home = dirs::home_dir()
+                        .ok_or_else(|| anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
+                    let profile = security::seatbelt_profile(&user_home, &self.chicken_home);
+                    let mut c = Command::new("/usr/bin/sandbox-exec");
+                    c.args(["-p", &profile, &shell, "-c", command]);
+                    c
+                } else {
+                    let mut c = Command::new(&shell);
+                    c.arg("-c").arg(command);
+                    c
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut c = Command::new(&shell);
+                c.arg("-c").arg(command);
+                c
+            }
+        };
+        cmd.current_dir(&dir)
             // Own process group so interrupt/kill takes down the whole tree, not just the shell.
             .process_group(0)
             // Never block on a pager or an interactive editor.
@@ -981,6 +1054,20 @@ impl ToolBroker {
             .stdin(if stdin_pipe { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if mode == FenceMode::Standard
+            && let Some(proxy) = &self.net_proxy
+        {
+            let http_url = proxy.http_url();
+            let socks_url = proxy.socks5_url();
+            cmd.env("HTTP_PROXY", &http_url)
+                .env("HTTPS_PROXY", &http_url)
+                .env("http_proxy", &http_url)
+                .env("https_proxy", &http_url)
+                .env("ALL_PROXY", &socks_url)
+                .env("all_proxy", &socks_url)
+                .env("NO_PROXY", "localhost,127.0.0.1,::1")
+                .env("no_proxy", "localhost,127.0.0.1,::1");
+        }
 
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
@@ -1439,6 +1526,7 @@ impl ToolBroker {
 
     pub async fn show_image(&self, path: &str) -> Result<ImageAttachment> {
         let abs = self.resolve_path(path);
+        security::check_path(&abs, &self.chicken_home, self.fence_mode())?;
         let mime = image_mime_for_path(&abs)
             .ok_or_else(|| anyhow!("unsupported image extension: {}", abs.display()))?;
         let bytes = fs::read(&abs)?;

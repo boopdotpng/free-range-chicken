@@ -18,7 +18,7 @@ impl Command {
     /// Enter in the menu runs it at once even though it takes arguments: alone is the usual
     /// use (`/model` opens the picker, `/copy` copies the last reply, `/fast`, `/focus`, `/theme` toggle).
     pub fn runs_alone(&self) -> bool {
-        matches!(self.name, "/model" | "/copy" | "/fast" | "/focus" | "/theme")
+        matches!(self.name, "/model" | "/copy" | "/fast" | "/focus" | "/theme" | "/yolo")
     }
 }
 
@@ -53,6 +53,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "/stats", args: "", about: "usage, context and cache report" },
     Command { name: "/theme", args: "auto|dark|light", about: "switch color scheme; alone, toggle" },
     Command { name: "/voice", args: "", about: "record a voice note (Ctrl+R)" },
+    Command { name: "/yolo", args: "on|off", about: "disable local sandbox and internet fence; alone, toggle" },
     Command { name: "/quit", args: "", about: "leave chicken (Ctrl+D)" },
 ];
 

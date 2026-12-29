@@ -150,7 +150,7 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "bash",
-            "description": "Run a shell command in the project directory, with full access to the machine. Returns the exit code and output. A command still running after timeout_ms (default 10000) keeps running in the background; its result arrives automatically when it exits, waking you even if your turn has ended.",
+            "description": "Run a shell command in the project directory. Returns the exit code and output. A command still running after timeout_ms (default 10000) keeps running in the background; its result arrives automatically when it exits, waking you even if your turn has ended.",
             "strict": false,
             "parameters": {
                 "type": "object",

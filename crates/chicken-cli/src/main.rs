@@ -11,6 +11,7 @@ use anyhow::{Result, ensure};
 use chicken_core::auth;
 use chicken_core::models::{self, ModelInfo};
 use chicken_core::engine::{Engine, EngineOptions, TurnReport};
+use chicken_core::security::{FenceMode, TrustStore, inspect_workspace_trust};
 use chicken_core::testing::{ScriptedModel, call, text};
 use chicken_core::types::{AgentEvent, ReasoningEffort};
 use chicken_core::wire::{CodexModel, ModelClient};
@@ -24,7 +25,7 @@ use std::time::Duration;
 #[command(
     name = "chicken",
     version,
-    about = "Chat with Astra in the current directory. Tools run with your privileges; use trusted projects only."
+    about = "Chat with Astra in the current directory. Protected credential paths and outbound internet are fenced by default (pass --yolo or run /yolo for unrestricted access)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,6 +53,9 @@ struct Cli {
     /// Start in focus mode (pure chat view, hiding tool activity and receipts).
     #[arg(long, global = true)]
     focus: bool,
+    /// Disable local sandbox (allows outbound internet and protected credential paths).
+    #[arg(long, global = true)]
+    yolo: bool,
 }
 
 #[derive(Subcommand)]
@@ -242,12 +246,22 @@ async fn main() -> Result<ExitCode> {
         Arc::new(CodexModel::new(http.clone()))
     };
     let home = auth::chicken_home();
+    let cwd = std::env::current_dir()?;
+    let fence = FenceMode::from_env_or_flag(cli.yolo);
+    let interactive = prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let trust_workspace = if cli.demo {
+        true
+    } else {
+        check_workspace_trust(&cwd, &home, interactive, fence.is_yolo())?
+    };
     let (catalog, model_info, effort) = starting_model(&cli, &http, &home).await?;
-    let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
+    let mut opts = EngineOptions::new(cwd.clone(), model.clone());
     opts.http = http.clone();
     opts.effort = effort;
     opts.model_info = model_info.clone();
-    opts.connect_mcp = !cli.no_mcp && !cli.demo;
+    opts.fence = fence;
+    opts.trust_workspace = trust_workspace;
+    opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
     opts.resume_session = cli.resume.clone();
     let (mut engine, handle, mut events) = Engine::new(opts).await?;
     let Some(prompt) = prompt else {
@@ -268,7 +282,7 @@ async fn main() -> Result<ExitCode> {
                 focus,
             };
             // Carried into a new or resumed thread.
-            let (model_now, effort_now) = (handle.model(), handle.settings().effort);
+            let (model_now, effort_now, yolo_now) = (handle.model(), handle.settings().effort, handle.yolo());
             let result = app::chat(&mut engine, handle, events, chat_opts).await?;
             let resume_session = match result {
                 app::Exit::Quit => {
@@ -294,7 +308,9 @@ async fn main() -> Result<ExitCode> {
             opts.http = http.clone();
             opts.effort = effort_now;
             opts.model_info = model_now;
-            opts.connect_mcp = !cli.no_mcp && !cli.demo;
+            opts.fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
+            opts.trust_workspace = trust_workspace;
+            opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
             opts.resume_session = resume_session;
             (engine, handle, events) = Engine::new(opts).await?;
         }
@@ -344,6 +360,63 @@ async fn main() -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Gate repo-level `.mcp.json` commands and `AGENTS.md`/`CLAUDE.md` behind a one-time
+/// per-workspace trust check keyed by folder + content hash (`~/.chicken/trusted.json`).
+fn check_workspace_trust(
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    interactive: bool,
+    yolo_mode: bool,
+) -> Result<bool> {
+    let manifest = inspect_workspace_trust(cwd);
+    if manifest.is_empty() {
+        return Ok(true);
+    }
+    let store = TrustStore::open(home);
+    if store.is_trusted(&manifest) {
+        return Ok(true);
+    }
+    if !interactive {
+        if yolo_mode {
+            return Ok(true);
+        }
+        eprintln!(
+            "chicken: skipping untrusted repo config in {} (run interactively to trust, or pass --yolo)",
+            manifest.root.display()
+        );
+        return Ok(false);
+    }
+    let mut err = io::stderr().lock();
+    writeln!(err, "\nThis folder has project config that runs commands or adds instructions:")?;
+    writeln!(err, "  root: {}", manifest.root.display())?;
+    if !manifest.mcp_servers.is_empty() {
+        writeln!(err, "  MCP servers (.mcp.json):")?;
+        for (name, target) in &manifest.mcp_servers {
+            writeln!(err, "    • {name}  {target}")?;
+        }
+    }
+    if !manifest.instruction_files.is_empty() {
+        writeln!(err, "  Instructions:")?;
+        for p in &manifest.instruction_files {
+            let shown = p.strip_prefix(&manifest.root).unwrap_or(p);
+            writeln!(err, "    • {}", shown.display())?;
+        }
+    }
+    write!(err, "\nTrust this workspace? [y/N] ")?;
+    err.flush()?;
+    drop(err);
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    if matches!(answer.as_str(), "y" | "yes") {
+        store.trust(&manifest)?;
+        Ok(true)
+    } else {
+        eprintln!("Continuing without project MCP servers or repo instructions.\n");
+        Ok(false)
+    }
 }
 
 /// How long a subagent that just went idle has to deliver its report: it clears its running

@@ -333,6 +333,7 @@ impl App {
             agent,
         } = pane;
         let (session, root, agent) = agents::shown(session, agent.as_deref(), root_session);
+        let yolo = self.handle.yolo();
         let mouse = *mouse;
         let mut bottom_row = None;
         let mut footer_cols = None;
@@ -349,6 +350,7 @@ impl App {
                 graphics,
                 details: *details,
                 focus: *focus,
+                yolo,
                 dock_focused: dock.focused,
                 quit_armed,
                 quit_confirm,
@@ -688,6 +690,7 @@ impl App {
         match name {
             "/fast" => self.fast_command(args),
             "/focus" => self.focus_command(args),
+            "/yolo" => self.yolo_command(args),
             "/model" => self.model_command(),
             "/new" => {
                 if running {
@@ -867,6 +870,28 @@ impl App {
         self.focus = next;
         self.remember();
         self.show_toast(if next { "Focus mode on" } else { "Focus mode off" });
+    }
+
+    /// `/yolo` toggles the local sandbox & internet fence mid-session; `/yolo on|off`.
+    fn yolo_command(&mut self, arg: &str) {
+        let next = match arg.trim().to_ascii_lowercase().as_str() {
+            "" => !self.handle.yolo(),
+            "on" => true,
+            "off" => false,
+            _ => {
+                self.note(
+                    format!("Unknown “{arg}” · /yolo, /yolo on or /yolo off"),
+                    Tone::Muted,
+                );
+                return;
+            }
+        };
+        self.handle.set_yolo(next);
+        self.show_toast(if next {
+            "YOLO mode on (sandbox off)"
+        } else {
+            "YOLO mode off (sandbox on)"
+        });
     }
 
     /// `/fast` toggles fast mode (the `priority` service tier, billed higher); `/fast on|off`
@@ -1246,6 +1271,7 @@ impl App {
         let now = Instant::now();
         let settings = self.handle.settings();
         let model = self.handle.model();
+        let yolo = self.handle.yolo();
         let height = self.screen_height.max(1);
         let Self {
             term,
@@ -1271,6 +1297,7 @@ impl App {
             graphics: term.graphics(),
             details: *details,
             focus: *focus,
+            yolo,
             dock_focused: dock.focused,
             quit_armed: false,
             quit_confirm: None,

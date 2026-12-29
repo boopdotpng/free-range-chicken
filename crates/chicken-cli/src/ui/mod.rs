@@ -62,6 +62,8 @@ pub struct Cx<'a> {
     pub details: bool,
     /// `/focus`: hide tool storylines and settled receipts, leaving pure conversation + live `Working`.
     pub focus: bool,
+    /// `--yolo` / `/yolo`: local sandbox and internet fence disabled.
+    pub yolo: bool,
     /// Keyboard focus is currently in the subagent dock below the composer.
     pub dock_focused: bool,
     pub quit_armed: bool,

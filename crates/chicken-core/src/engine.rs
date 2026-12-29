@@ -26,7 +26,8 @@ use crate::types::{
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
 use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER};
-use crate::workspace::{discover_workspace, git_status_short};
+use crate::security::{FenceMode, LocalNetProxy};
+use crate::workspace::{discover_workspace_filtered, git_status_short};
 use anyhow::{Result, anyhow, bail};
 use chicken_mcp::{McpManager, discover_mcp_configs};
 use serde_json::{Value, json};
@@ -89,6 +90,15 @@ pub struct EngineOptions {
     pub compact: Option<profile::CompactAt>,
     /// Which model to use (from `models::cached_catalog`/`fetch_catalog`).
     pub model_info: crate::models::ModelInfo,
+    /// Local fence mode (`Standard` blocks protected credential paths & broader internet;
+    /// `Yolo` is unrestricted).
+    pub fence: FenceMode,
+    /// Shared live fence cell (inherited by subagents so `/yolo` toggles the whole tree).
+    pub shared_fence: Option<Arc<std::sync::Mutex<FenceMode>>>,
+    /// Whether the user has trusted this workspace's repo-level `.mcp.json` and `AGENTS.md`/`CLAUDE.md`.
+    pub trust_workspace: bool,
+    /// Shared local LAN/Tailscale loopback proxy (inherited by subagents).
+    pub net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 /// Something addressed to this engine by its subagents.
@@ -153,6 +163,10 @@ impl EngineOptions {
             parent_channel: None,
             compact: Some(profile::CompactAt::default()),
             model_info: crate::models::ModelInfo::default_model(),
+            fence: FenceMode::Standard,
+            shared_fence: None,
+            trust_workspace: true,
+            net_proxy: None,
         }
     }
 }
@@ -258,6 +272,7 @@ struct Shared {
     inbox_tx: mpsc::UnboundedSender<InboxItem>,
     inbox_seq: Arc<AtomicU64>,
     wake_notify: Arc<Notify>,
+    fence: Arc<std::sync::Mutex<FenceMode>>,
 }
 
 struct AgentEntry {
@@ -450,6 +465,20 @@ impl EngineHandle {
         s.effort = info.clamp_effort(s.effort);
         *self.shared.model.lock().unwrap() = info;
     }
+
+    /// True when YOLO mode (`--yolo` / `/yolo`) is active and the local sandbox is disabled.
+    pub fn yolo(&self) -> bool {
+        self.shared.fence.lock().unwrap().is_yolo()
+    }
+
+    /// Toggle YOLO mode live for this engine and all of its subagents.
+    pub fn set_yolo(&self, yolo: bool) {
+        *self.shared.fence.lock().unwrap() = if yolo {
+            FenceMode::Yolo
+        } else {
+            FenceMode::Standard
+        };
+    }
 }
 
 pub struct Engine {
@@ -492,6 +521,8 @@ pub struct Engine {
     epoch: u64,
     /// Breaker: compactions in the current turn.
     compactions_this_turn: u32,
+    /// Whether repo-level `AGENTS.md` / `CLAUDE.md` are trusted for this workspace.
+    trust_workspace: bool,
 }
 
 impl Engine {
@@ -512,7 +543,7 @@ impl Engine {
             Some(m) => m,
             None => {
                 let m = Arc::new(McpManager::new(opts.http.clone(), session.logs_dir.clone()));
-                if opts.connect_mcp {
+                if opts.connect_mcp && opts.trust_workspace {
                     let configs = discover_mcp_configs(&opts.cwd);
                     if !configs.is_empty() {
                         let (_, errors) = m.connect_all(configs).await;
@@ -533,7 +564,14 @@ impl Engine {
         } else if let Some(h) = opts.initial_history.clone() {
             h
         } else {
-            base_history(&opts.cwd, &opts.home, &mcp, opts.depth == 0).await
+            base_history(
+                &opts.cwd,
+                &opts.home,
+                &mcp,
+                opts.depth == 0,
+                opts.trust_workspace,
+            )
+            .await
         };
         if !resumed {
             // Appended after any inherited prefix so forked subagents keep KV prefix caching,
@@ -556,13 +594,24 @@ impl Engine {
         let session = Arc::new(Mutex::new(session));
         let (job_tx, job_rx) = mpsc::unbounded_channel();
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        // Always keep the lightweight loopback proxy ready so `/yolo off` works mid-session
+        // even if the thread started in `--yolo`.
+        let net_proxy = match opts.net_proxy.clone() {
+            Some(p) => Some(p),
+            None => Some(Arc::new(LocalNetProxy::start().await?)),
+        };
+        let fence_cell = opts
+            .shared_fence
+            .clone()
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(opts.fence)));
         let mut broker = ToolBroker::new(
             opts.cwd.clone(),
             session.clone(),
             mcp.clone(),
             events_tx.clone(),
             job_tx.clone(),
-        );
+        )
+        .with_fence(opts.home.clone(), fence_cell.clone(), net_proxy.clone());
         if let Some(table) = opts.job_table.clone() {
             broker = broker.with_job_table(table);
         }
@@ -586,6 +635,7 @@ impl Engine {
             inbox_tx,
             inbox_seq: Arc::new(AtomicU64::new(0)),
             wake_notify: Arc::new(Notify::new()),
+            fence: fence_cell.clone(),
         });
 
         let self_name = opts
@@ -608,6 +658,9 @@ impl Engine {
                 job_tx,
                 job_table: broker.job_table(),
                 parent_channel: opts.parent_channel.clone(),
+                fence: fence_cell,
+                trust_workspace: opts.trust_workspace,
+                net_proxy,
             }))
             .await;
 
@@ -649,6 +702,7 @@ impl Engine {
             compactor: None,
             epoch: 0,
             compactions_this_turn: 0,
+            trust_workspace: opts.trust_workspace,
         };
         Ok((engine, handle, events_rx))
     }
@@ -1515,7 +1569,15 @@ impl Engine {
         }
 
         self.history.clear();
-        for item in base_history(&self.cwd, &self.home, &self.mcp, self.depth == 0).await {
+        for item in base_history(
+            &self.cwd,
+            &self.home,
+            &self.mcp,
+            self.depth == 0,
+            self.trust_workspace,
+        )
+        .await
+        {
             self.push(item).await;
         }
         // The same work continues: JS state stays, so the verbatim tail still holds.
@@ -1539,8 +1601,9 @@ async fn base_history(
     home: &std::path::Path,
     mcp: &McpManager,
     company: bool,
+    trust_workspace: bool,
 ) -> Vec<HistoryItem> {
-    let workspace = discover_workspace(cwd);
+    let workspace = discover_workspace_filtered(cwd, trust_workspace);
     let manifest = mcp.compact_manifest().await;
     let system_override = std::fs::read_to_string(home.join("system.md")).ok();
     let prompt =
@@ -1958,6 +2021,9 @@ struct Hooks {
     job_tx: mpsc::UnboundedSender<JobNotification>,
     job_table: Arc<JobTable>,
     parent_channel: Option<ParentChannel>,
+    fence: Arc<std::sync::Mutex<FenceMode>>,
+    trust_workspace: bool,
+    net_proxy: Option<Arc<LocalNetProxy>>,
 }
 
 #[async_trait::async_trait]
@@ -1999,6 +2065,10 @@ impl EngineHooks for Hooks {
         opts.http = self.http.clone();
         opts.depth = self.depth + 1;
         opts.job_table = Some(self.job_table.clone());
+        opts.fence = *self.fence.lock().unwrap();
+        opts.shared_fence = Some(self.fence.clone());
+        opts.trust_workspace = self.trust_workspace;
+        opts.net_proxy = self.net_proxy.clone();
         let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
         // The prompt goes in verbatim; `<agent>` identity facts are appended in `Engine::new`
         // right after any inherited prefix so forked subagents keep KV prefix caching.
