@@ -7,6 +7,12 @@ edition.workspace = true
 name = "chicken"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enable local microphone capture via ALSA/cpal on Linux (requires alsa-lib-devel).
+# On macOS, cpal is always enabled; over SSH on Linux, use `chicken mic-serve` on your Mac.
+local-mic = ["dep:cpal"]
+
 [dependencies]
 chicken-core = { path = "../chicken-core" }
 chicken-view = { path = "../chicken-view" }
@@ -17,7 +23,7 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
-cpal.workspace = true
+cpal = { workspace = true, optional = true }
 crossterm.workspace = true
 futures-util.workspace = true
 image.workspace = true
@@ -29,3 +35,6 @@ tempfile = "3"
 tokio.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal.workspace = true

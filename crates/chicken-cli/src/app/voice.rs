@@ -161,20 +161,29 @@ impl App {
             let _ = p.wait();
             return;
         }
-        if !cfg!(target_os = "macos") {
-            self.note(format!("↳ Saved at {}", path.display()), Tone::Muted);
-            return;
+        let players: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[("afplay", &[])]
+        } else {
+            &[
+                ("pw-play", &[]),
+                ("aplay", &["-q"]),
+                ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+            ]
+        };
+        for (bin, args) in players {
+            if let Ok(child) = Command::new(bin)
+                .args(*args)
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                self.voice.player = Some(child);
+                return;
+            }
         }
-        match Command::new("afplay")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => self.voice.player = Some(child),
-            Err(e) => self.note(format!("↳ Can't play audio: {e}"), Tone::Muted),
-        }
+        self.note(format!("↳ Saved at {}", path.display()), Tone::Muted);
     }
 }
 

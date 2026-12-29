@@ -1016,7 +1016,23 @@ impl ToolBroker {
                     c
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                if mode == FenceMode::Standard
+                    && let Some(bwrap) = security::find_bwrap()
+                    && let Some(user_home) = dirs::home_dir()
+                {
+                    let mut c = Command::new(bwrap);
+                    c.args(security::bwrap_args(&user_home, &self.chicken_home));
+                    c.args(["--", &shell, "-c", command]);
+                    c
+                } else {
+                    let mut c = Command::new(&shell);
+                    c.arg("-c").arg(command);
+                    c
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 let mut c = Command::new(&shell);
                 c.arg("-c").arg(command);

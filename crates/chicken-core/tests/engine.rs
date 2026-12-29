@@ -1614,10 +1614,10 @@ async fn standard_fence_blocks_protected_paths_while_allowing_tmpdir_and_live_yo
         "native read must block auth.json: {}",
         outs[0]
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(
         !outs[1].contains("TOP_SECRET"),
-        "Seatbelt must block bash reading auth.json: {}",
+        "OS sandbox must block bash reading auth.json: {}",
         outs[1]
     );
     assert!(outs[2].contains("tmp_ok"), "TMPDIR must remain usable: {}", outs[2]);

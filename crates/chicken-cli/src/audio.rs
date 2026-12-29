@@ -13,13 +13,24 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use chicken_core::types::AudioAttachment;
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
+use std::io::{Read as _, Write as _};
+#[cfg(any(target_os = "macos", feature = "local-mic", test))]
+use std::net::TcpListener;
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Default loopback address for the SSH mic bridge (`chicken mic-serve` on Mac + `ssh -R 4719:127.0.0.1:4719`).
+pub const DEFAULT_MIC_ADDR: &str = "127.0.0.1:4719";
+const MIC_MAGIC: &[u8; 4] = b"CHKN";
 
 /// Output sample rate sent to the model.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -40,6 +51,7 @@ struct Shared {
     error: Mutex<Option<String>>,
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 pub struct Recording {
     stream: cpal::Stream,
     shared: Arc<Shared>,
@@ -47,6 +59,7 @@ pub struct Recording {
     started: Instant,
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 impl Recording {
     /// Start capturing from the default input device. Device-dependent; not exercised by tests.
     pub fn start() -> Result<Recording> {
@@ -125,6 +138,224 @@ impl Recording {
     }
 }
 
+/// Captures 24 kHz mono i16 PCM from a remote `chicken mic-serve` bridge (e.g. from your Mac's
+/// microphone over `ssh -R 4719:127.0.0.1:4719 <host>`).
+pub struct RemoteRecording {
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    stop_flag: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<Vec<i16>>>,
+    started: Instant,
+}
+
+impl RemoteRecording {
+    pub fn start(addr: &str) -> Result<Self> {
+        let mut stream = TcpStream::connect(addr).map_err(|_| {
+            anyhow!(
+                "no mic bridge at {addr} — run `chicken mic-serve` on your Mac and connect with `ssh -R 4719:127.0.0.1:4719`"
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream
+            .write_all(MIC_MAGIC)
+            .context("sending mic bridge handshake")?;
+        stream.flush()?;
+        let mut status = [0u8; 1];
+        stream
+            .read_exact(&mut status)
+            .context("reading mic bridge handshake")?;
+        if status[0] != 0 {
+            let mut msg = String::new();
+            let _ = stream.read_to_string(&mut msg);
+            bail!(
+                "remote mic error: {}",
+                if msg.trim().is_empty() {
+                    "failed to open microphone on host"
+                } else {
+                    msg.trim()
+                }
+            );
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let mut rx_stream = stream.try_clone()?;
+        let shared = Arc::new(Shared {
+            level: AtomicU32::new(0),
+            samples: AtomicU64::new(0),
+            capped: AtomicBool::new(false),
+            error: Mutex::new(None),
+        });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let shared_t = shared.clone();
+        let stop_t = stop_flag.clone();
+        let reader = std::thread::Builder::new()
+            .name("chicken-remote-mic".into())
+            .spawn(move || {
+                let mut collected = Vec::<i16>::new();
+                let mut buf = [0u8; 4096];
+                let mut carry: Option<u8> = None;
+                let mut floats = Vec::<f32>::with_capacity(2048);
+                while !stop_t.load(Ordering::Relaxed) {
+                    match rx_stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut idx = 0usize;
+                            floats.clear();
+                            if let Some(prev) = carry.take() {
+                                let s = i16::from_le_bytes([prev, buf[0]]);
+                                floats.push(s as f32 / i16::MAX as f32);
+                                if (collected.len() as u64) < MAX_SAMPLES {
+                                    collected.push(s);
+                                }
+                                idx = 1;
+                            }
+                            while idx + 1 < n {
+                                let s = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
+                                floats.push(s as f32 / i16::MAX as f32);
+                                if (collected.len() as u64) < MAX_SAMPLES {
+                                    collected.push(s);
+                                }
+                                idx += 2;
+                            }
+                            if idx < n {
+                                carry = Some(buf[idx]);
+                            }
+                            shared_t
+                                .samples
+                                .store(collected.len() as u64, Ordering::Relaxed);
+                            if (collected.len() as u64) >= MAX_SAMPLES {
+                                shared_t.capped.store(true, Ordering::Relaxed);
+                                shared_t.level.store(0f32.to_bits(), Ordering::Relaxed);
+                                break;
+                            }
+                            shared_t
+                                .level
+                                .store(rms(&floats).to_bits(), Ordering::Relaxed);
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            if !stop_t.load(Ordering::Relaxed) {
+                                *shared_t.error.lock().unwrap() = Some(e.to_string());
+                            }
+                            break;
+                        }
+                    }
+                }
+                collected
+            })?;
+        Ok(Self {
+            stream,
+            shared,
+            stop_flag,
+            reader: Some(reader),
+            started: Instant::now(),
+        })
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed().min(MAX_DURATION)
+    }
+
+    pub fn capped(&self) -> bool {
+        self.shared.capped.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(mut self, save_dir: &Path) -> Result<AudioAttachment> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        let samples = self
+            .reader
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let error = self.shared.error.lock().unwrap().take();
+        finish(&samples, error, save_dir)
+    }
+}
+
+/// Serve the local microphone over loopback TCP for remote SSH sessions (`chicken mic-serve`).
+/// The microphone only opens while a remote client is actively recording and closes the instant
+/// recording stops.
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
+pub fn serve_mic(bind: &str) -> Result<()> {
+    let listener = TcpListener::bind(bind).with_context(|| format!("binding mic bridge on {bind}"))?;
+    eprintln!(
+        "chicken mic-serve listening on {bind}\nForward over SSH with: ssh -R 4719:{bind} <host>"
+    );
+    for conn in listener.incoming() {
+        let Ok(mut stream) = conn else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut magic = [0u8; 4];
+        if stream.read_exact(&mut magic).is_err() || &magic != MIC_MAGIC {
+            continue;
+        }
+        let rec = match Recording::start() {
+            Ok(r) => {
+                if stream.write_all(&[0u8]).is_err() {
+                    continue;
+                }
+                let _ = stream.flush();
+                r
+            }
+            Err(e) => {
+                let _ = stream.write_all(&[1u8]);
+                let _ = stream.write_all(e.to_string().as_bytes());
+                continue;
+            }
+        };
+        eprintln!("· streaming mic…");
+        let Recording { stream: audio_stream, rx, .. } = rec;
+        let mut bytes = Vec::<u8>::with_capacity(4096);
+        // Check periodically whether the remote client closed the socket (recording stopped).
+        let _ = stream.set_nonblocking(true);
+        let mut peer_closed = false;
+        while !peer_closed {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => {
+                    bytes.clear();
+                    for s in chunk {
+                        bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    if stream.write_all(&bytes).is_err() {
+                        peer_closed = true;
+                    }
+                    let _ = stream.set_nonblocking(true);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut probe = [0u8; 1];
+                    match stream.read(&mut probe) {
+                        Ok(0) => peer_closed = true,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => peer_closed = true,
+                        Ok(_) => {}
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = audio_stream.pause();
+        drop(audio_stream);
+        eprintln!("· mic closed");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", feature = "local-mic")))]
+pub fn serve_mic(_bind: &str) -> Result<()> {
+    bail!("mic-serve requires local microphone capture (run it on your Mac, or build Linux with --features local-mic)")
+}
+
 /// Validate captured samples, write `audio-<timestamp>.wav` into `save_dir`, and build the
 /// attachment. Shared by the real and the fake recorder.
 fn finish(samples: &[i16], error: Option<String>, save_dir: &Path) -> Result<AudioAttachment> {
@@ -153,9 +384,11 @@ fn finish(samples: &[i16], error: Option<String>, save_dir: &Path) -> Result<Aud
     })
 }
 
-/// What the app records with: the microphone, or the synthetic stand-in.
+/// What the app records with: local microphone, SSH remote mic bridge, or the synthetic stand-in.
 pub enum Mic {
+    #[cfg(any(target_os = "macos", feature = "local-mic"))]
     Real(Recording),
+    Remote(RemoteRecording),
     Fake(FakeRecording),
 }
 
@@ -164,24 +397,46 @@ impl Mic {
     /// a short, user-facing message.
     pub fn start() -> Result<Mic> {
         match std::env::var("CHICKEN_FAKE_MIC").ok().as_deref() {
-            None | Some("") => Recording::start().map(Mic::Real),
-            Some("deny") => Err(anyhow!(
-                "could not open the microphone: microphone permission denied; {PERMISSION_HINT}"
-            )),
-            Some(_) => Ok(Mic::Fake(FakeRecording::new(Instant::now()))),
+            Some("deny") => {
+                return Err(anyhow!(
+                    "could not open the microphone: microphone permission denied; {PERMISSION_HINT}"
+                ));
+            }
+            Some(s) if !s.is_empty() => return Ok(Mic::Fake(FakeRecording::new(Instant::now()))),
+            _ => {}
+        }
+        if let Ok(addr) = std::env::var("CHICKEN_MIC_ADDR")
+            && !addr.trim().is_empty()
+        {
+            return RemoteRecording::start(addr.trim()).map(Mic::Remote);
+        }
+        if std::env::var_os("SSH_CONNECTION").is_some() {
+            return RemoteRecording::start(DEFAULT_MIC_ADDR).map(Mic::Remote);
+        }
+        #[cfg(any(target_os = "macos", feature = "local-mic"))]
+        {
+            Recording::start().map(Mic::Real)
+        }
+        #[cfg(not(any(target_os = "macos", feature = "local-mic")))]
+        {
+            RemoteRecording::start(DEFAULT_MIC_ADDR).map(Mic::Remote)
         }
     }
 
     pub fn level(&self) -> f32 {
         match self {
+            #[cfg(any(target_os = "macos", feature = "local-mic"))]
             Mic::Real(r) => r.level(),
+            Mic::Remote(r) => r.level(),
             Mic::Fake(f) => f.level_at(Instant::now()),
         }
     }
 
     pub fn elapsed(&self) -> Duration {
         match self {
+            #[cfg(any(target_os = "macos", feature = "local-mic"))]
             Mic::Real(r) => r.elapsed(),
+            Mic::Remote(r) => r.elapsed(),
             Mic::Fake(f) => f.started.elapsed().min(MAX_DURATION),
         }
     }
@@ -189,14 +444,18 @@ impl Mic {
     pub fn capped(&self) -> bool {
         self.elapsed() >= MAX_DURATION
             || match self {
+                #[cfg(any(target_os = "macos", feature = "local-mic"))]
                 Mic::Real(r) => r.capped(),
+                Mic::Remote(r) => r.capped(),
                 Mic::Fake(_) => false,
             }
     }
 
     pub fn stop(self, save_dir: &Path) -> Result<AudioAttachment> {
         match self {
+            #[cfg(any(target_os = "macos", feature = "local-mic"))]
             Mic::Real(r) => r.stop(save_dir),
+            Mic::Remote(r) => r.stop(save_dir),
             Mic::Fake(f) => f.stop_at(Instant::now(), save_dir),
         }
     }
@@ -250,6 +509,7 @@ pub fn level_glyph(rms: f32) -> char {
     BARS[(k * 7.0).round() as usize]
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 fn describe(e: cpal::Error, what: &str) -> anyhow::Error {
     match e.kind() {
         ErrorKind::PermissionDenied => {
@@ -261,6 +521,7 @@ fn describe(e: cpal::Error, what: &str) -> anyhow::Error {
     }
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -294,6 +555,7 @@ where
 }
 
 /// Lives inside the audio callback.
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 struct Sink {
     shared: Arc<Shared>,
     tx: Sender<Vec<i16>>,
@@ -302,6 +564,7 @@ struct Sink {
     mono: Vec<f32>,
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 impl Sink {
     fn push<T>(&mut self, data: &[T])
     where
@@ -336,6 +599,7 @@ impl Sink {
 }
 
 /// Average interleaved frames down to one channel, as f32 in -1..1.
+#[cfg(any(target_os = "macos", feature = "local-mic"))]
 fn downmix_into<T>(data: &[T], channels: usize, out: &mut Vec<f32>)
 where
     T: Sample,
@@ -363,6 +627,7 @@ fn to_i16(s: f32) -> i16 {
 /// Streaming mono resampler. Downsampling averages the input over each output sample's span
 /// (a box filter, enough anti-aliasing for speech); upsampling interpolates linearly. State
 /// carries across `process` calls so buffer boundaries are seamless.
+#[cfg(any(target_os = "macos", feature = "local-mic", test))]
 struct Resampler {
     /// Input samples per output sample.
     step: f64,
@@ -375,6 +640,7 @@ struct Resampler {
     prev: Option<f32>,
 }
 
+#[cfg(any(target_os = "macos", feature = "local-mic", test))]
 impl Resampler {
     fn new(from_hz: u32, to_hz: u32) -> Self {
         Self {
@@ -457,6 +723,7 @@ mod tests {
         out
     }
 
+    #[cfg(any(target_os = "macos", feature = "local-mic"))]
     #[test]
     fn downmix_averages_channels() {
         let mut out = Vec::new();
@@ -567,6 +834,7 @@ mod tests {
         assert!(mid != '▁' && mid != '█', "{mid}");
     }
 
+    #[cfg(any(target_os = "macos", feature = "local-mic"))]
     #[test]
     fn sink_caps_and_reports_level() {
         let shared = Arc::new(Shared {
@@ -589,5 +857,35 @@ mod tests {
         sink.push(&[0.5f32; 100]);
         drop(sink);
         assert_eq!(rx.iter().flatten().count(), 10);
+    }
+
+    #[test]
+    fn remote_recording_streams_pcm_and_writes_wav() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut magic = [0u8; 4];
+            s.read_exact(&mut magic).unwrap();
+            assert_eq!(&magic, MIC_MAGIC);
+            s.write_all(&[0u8]).unwrap();
+            let chunk: Vec<u8> = (0..1200i16)
+                .flat_map(|i| ((i % 200) * 100).to_le_bytes())
+                .collect();
+            let _ = s.write_all(&chunk);
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let rec = RemoteRecording::start(&addr).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(rec.level() > 0.05, "expected non-zero live RMS level");
+        let dir = tempfile::tempdir().unwrap();
+        let att = rec.stop(dir.path()).unwrap();
+        let _ = server.join();
+        assert_eq!(att.format, "wav");
+        assert!(att.duration_ms >= 40, "duration_ms={}", att.duration_ms);
+        let wav = std::fs::read(att.path.unwrap()).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
     }
 }

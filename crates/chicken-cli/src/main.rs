@@ -75,6 +75,13 @@ enum Command {
     },
     /// Check local sign-in availability without requesting inference.
     Status,
+    /// Serve this machine's microphone over loopback TCP for remote SSH sessions
+    /// (`ssh -R 4719:127.0.0.1:4719 <host>`).
+    MicServe {
+        /// Loopback address to listen on.
+        #[arg(long, default_value = audio::DEFAULT_MIC_ADDR)]
+        bind: String,
+    },
 }
 
 /// `--demo` with `CHICKEN_DEMO_AGENTS` set: a background subagent that messages its parent,
@@ -217,6 +224,10 @@ async fn main() -> Result<ExitCode> {
                 "Codex CLI (read-only)"
             };
             println!("ChatGPT credentials available via {source} (not probed).");
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::MicServe { bind }) => {
+            audio::serve_mic(&bind)?;
             return Ok(ExitCode::SUCCESS);
         }
         None => {}

@@ -85,6 +85,22 @@ pub fn protected_entries(home: &Path, chicken_home: &Path) -> Vec<ProtectedEntry
             });
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        for rel in [
+            ".local/share/keyrings",
+            ".config/google-chrome",
+            ".config/chromium",
+            ".config/BraveSoftware",
+            ".mozilla/firefox",
+            ".config/zen",
+        ] {
+            entries.push(ProtectedEntry {
+                path: home.join(rel),
+                is_file: false,
+            });
+        }
+    }
     entries
 }
 
@@ -200,6 +216,71 @@ pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
         out.push_str(")\n");
     }
     out
+}
+
+/// Locate `bwrap` (bubblewrap) on Linux.
+#[cfg(any(target_os = "linux", test))]
+pub fn find_bwrap() -> Option<PathBuf> {
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join("bwrap");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Build `bwrap` arguments for `FenceMode::Standard` on Linux:
+/// - `--dev-bind / /` preserves full device access (`/dev/tenstorrent/*`, `/dev/dri/*`, serial
+///   ports, `$TMPDIR`, workspaces, `SSH_AUTH_SOCK`, and full network).
+/// - Existing protected directories are masked with an empty `0000` tmpfs; existing protected
+///   files are masked with read-only `/dev/null`.
+#[cfg(any(target_os = "linux", test))]
+pub fn bwrap_args(home: &Path, chicken_home: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--dev-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--die-with-parent".into(),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for entry in protected_entries(home, chicken_home) {
+        let mut variants = vec![entry.path.clone()];
+        let canon = resolve_canonical(&entry.path);
+        if canon != entry.path {
+            variants.push(canon);
+        }
+        for p in variants {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let Some(s) = p.to_str() else {
+                continue;
+            };
+            if !seen.insert(s.to_owned()) {
+                continue;
+            }
+            if meta.is_dir() {
+                args.push("--tmpfs".into());
+                args.push(s.to_owned());
+                args.push("--chmod".into());
+                args.push("0000".into());
+                args.push(s.to_owned());
+            } else if meta.is_file() {
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
+                args.push(s.to_owned());
+            }
+        }
+    }
+    args
 }
 
 // ---------------------------------------------------------------------------------------------
