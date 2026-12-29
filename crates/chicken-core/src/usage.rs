@@ -423,6 +423,7 @@ mod tests {
             output_tokens: 100_000,
             reasoning_output_tokens: 40_000,
             total_tokens: 1_100_000,
+            ..Default::default()
         };
         // 200k fresh @ $2.50 = $0.50; 800k cached @ $0.25 = $0.20; 100k out @ $15.00 = $1.50
         let cost = estimate_api_cost("gpt-6.3-astra", &usage, false);

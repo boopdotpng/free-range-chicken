@@ -338,6 +338,7 @@ impl ModelClient for ScriptedModel {
             output_tokens: 50,
             reasoning_output_tokens: 0,
             total_tokens: input_tokens + 50,
+            ..Default::default()
         };
         let _ = event_tx.send(WireEvent::Completed {
             response_id: Some(self.next_id("resp")),

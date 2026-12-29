@@ -25,6 +25,15 @@ pub(super) fn context_percent(ratio: f64) -> String {
     }
 }
 
+/// `850ms`, `1.4s`, `12s`.
+fn seconds(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms}ms"),
+        1000..10_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        _ => format!("{}s", ms / 1000),
+    }
+}
+
 impl Component for StatsPanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
         if area.width < 12 || area.height < 2 {
@@ -136,7 +145,33 @@ impl Component for StatsPanel {
         };
         Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
 
-        // Row 4: Activity summary for the focused thread (excluding directory listings from reads).
+        // Row 4: Output speed, measured from first output to completion of each response.
+        let speed = &cx.session.speed;
+        let speed_line = match speed.average_rate() {
+            Some(avg) => {
+                let mut spans = vec![
+                    Span::styled("Speed     ", dim()),
+                    Span::styled(format!("{avg:.0} tok/s"), ink()),
+                ];
+                if let Some(last) = speed.last_rate {
+                    spans.push(Span::styled(format!(" · last {last:.0}"), muted()));
+                }
+                if let Some(ms) = speed.median_first_output_ms() {
+                    spans.push(Span::styled(
+                        format!(" · {} to first output", seconds(ms)),
+                        muted(),
+                    ));
+                }
+                spans
+            }
+            None => vec![
+                Span::styled("Speed     ", dim()),
+                Span::styled("no timed responses yet", muted()),
+            ],
+        };
+        Line::from(truncate(speed_line, width)).render(row(4), canvas.buf);
+
+        // Row 5: Activity summary for the focused thread (excluding directory listings from reads).
         let (mut reads, mut searches, mut runs, mut run_fails, mut edits) = (0usize, 0, 0, 0, 0);
         for st in cx.session.stretches() {
             for s in &st.steps {
@@ -195,9 +230,9 @@ impl Component for StatsPanel {
             ],
             width,
         ))
-        .render(row(4), canvas.buf);
+        .render(row(5), canvas.buf);
 
-        // Row 5: Model + effort + fast.
+        // Row 6: Model + effort + fast.
         let mut model_spans = vec![
             Span::styled("Model     ", dim()),
             Span::styled(cx.model.display_name.clone(), ink()),
@@ -213,7 +248,7 @@ impl Component for StatsPanel {
                 dim(),
             ));
         }
-        Line::from(truncate(model_spans, width)).render(row(5), canvas.buf);
+        Line::from(truncate(model_spans, width)).render(row(6), canvas.buf);
 
         // Bottom hint.
         Line::styled("esc back", dim()).render(row(panel.height.saturating_sub(1)), canvas.buf);

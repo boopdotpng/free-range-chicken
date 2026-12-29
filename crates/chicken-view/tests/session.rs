@@ -872,3 +872,28 @@ fn yolo_fence_transitions_render_as_dividers_live_and_on_restore() {
         ]
     );
 }
+
+#[test]
+fn speed_weights_timed_responses_and_ignores_untimed_ones() {
+    let usage = |out: u64, first: u64, gen_ms: u64| {
+        json!({"type": "usage_updated", "cache_drop_warning": null, "usage": {
+            "input_tokens": 1000, "cached_input_tokens": 900, "output_tokens": out,
+            "reasoning_output_tokens": 0, "total_tokens": 1000 + out,
+            "first_output_ms": first, "generation_ms": gen_ms}})
+    };
+    let s = replay(&[
+        usage(400, 800, 10_000),
+        // Older events have no timing: counted as usage, not speed.
+        json!({"type": "usage_updated", "cache_drop_warning": null, "usage": {
+            "input_tokens": 1000, "cached_input_tokens": 900, "output_tokens": 50,
+            "reasoning_output_tokens": 0, "total_tokens": 1050}}),
+        usage(200, 1200, 2_000),
+        // Too short to quote on its own, but still part of the average.
+        usage(5, 3000, 500),
+    ]);
+    assert_eq!(s.usage_calls, 4);
+    assert_eq!(s.speed.last_rate, Some(100.0));
+    let avg = s.speed.average_rate().unwrap();
+    assert!((avg - 605.0 / 12.5).abs() < 1e-9, "{avg}");
+    assert_eq!(s.speed.median_first_output_ms(), Some(1200));
+}

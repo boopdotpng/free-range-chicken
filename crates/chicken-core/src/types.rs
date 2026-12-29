@@ -165,9 +165,23 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
+    /// From sending the request (over SSE: from its response headers) to the first output
+    /// item, reasoning included. 0 when unknown.
+    #[serde(default)]
+    pub first_output_ms: u64,
+    /// From the first output item to `response.completed`: the time spent generating
+    /// `output_tokens`. 0 when unknown.
+    #[serde(default)]
+    pub generation_ms: u64,
 }
 
 impl TokenUsage {
+    /// Output tokens per second while generating, if this response was timed.
+    pub fn output_rate(&self) -> Option<f64> {
+        (self.generation_ms > 0 && self.output_tokens > 0)
+            .then(|| self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
+    }
+
     pub fn cache_hit_ratio(&self) -> f64 {
         if self.input_tokens == 0 {
             0.0

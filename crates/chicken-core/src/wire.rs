@@ -739,6 +739,10 @@ struct StreamAccumulator {
     item_texts: HashMap<String, String>,
     item_summaries: HashMap<String, String>,
     tool_partials: HashMap<String, (String, String, bool, String)>, // item_id -> (call_id, name, is_custom, args)
+    /// When the request went out (over SSE, when its headers came back).
+    started: Instant,
+    first_output: Option<Instant>,
+    completed: Option<Instant>,
 }
 
 impl StreamAccumulator {
@@ -753,6 +757,9 @@ impl StreamAccumulator {
             item_texts: HashMap::new(),
             item_summaries: HashMap::new(),
             tool_partials: HashMap::new(),
+            started: Instant::now(),
+            first_output: None,
+            completed: None,
         }
     }
 
@@ -769,6 +776,7 @@ impl StreamAccumulator {
                 }
             }
             "response.output_item.added" => {
+                self.first_output.get_or_insert_with(Instant::now);
                 if let Some(item) = val.get("item") {
                     let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let id = item
@@ -913,6 +921,7 @@ impl StreamAccumulator {
                 }
             }
             "response.completed" | "response.done" => {
+                self.completed = Some(Instant::now());
                 if let Some(resp) = val.get("response") {
                     if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
                         self.response_id = Some(id.to_string());
@@ -1050,7 +1059,11 @@ impl StreamAccumulator {
         }
     }
 
-    fn finish(self) -> (Option<String>, Vec<HistoryItem>, TokenUsage) {
+    fn finish(mut self) -> (Option<String>, Vec<HistoryItem>, TokenUsage) {
+        if let (Some(first), Some(done)) = (self.first_output, self.completed) {
+            self.usage.first_output_ms = first.duration_since(self.started).as_millis() as u64;
+            self.usage.generation_ms = done.duration_since(first).as_millis() as u64;
+        }
         (self.response_id, self.completed_items, self.usage)
     }
 }
@@ -1078,6 +1091,7 @@ fn parse_usage(u: &Value) -> TokenUsage {
         output_tokens,
         reasoning_output_tokens,
         total_tokens,
+        ..Default::default()
     }
 }
 

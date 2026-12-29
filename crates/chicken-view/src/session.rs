@@ -420,6 +420,46 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
 /// Where a call's step lives: (item index, step index).
 type StepAt = (usize, usize);
 
+/// Output speed of the timed responses in one session.
+#[derive(Debug, Clone, Default)]
+pub struct Speed {
+    /// Output tokens per second of the last response long enough to time.
+    pub last_rate: Option<f64>,
+    output_tokens: u64,
+    generation_ms: u64,
+    first_output_ms: Vec<u64>,
+}
+
+impl Speed {
+    /// Below this, a response is mostly fixed overhead and its rate is noise.
+    const MIN_TIMED_TOKENS: u64 = 20;
+
+    fn record(&mut self, usage: &TokenUsage) {
+        if usage.generation_ms == 0 {
+            return;
+        }
+        self.output_tokens += usage.output_tokens;
+        self.generation_ms += usage.generation_ms;
+        self.first_output_ms.push(usage.first_output_ms);
+        if usage.output_tokens >= Self::MIN_TIMED_TOKENS {
+            self.last_rate = usage.output_rate();
+        }
+    }
+
+    /// Output tokens per second across every timed response, weighted by length.
+    pub fn average_rate(&self) -> Option<f64> {
+        (self.generation_ms > 0 && self.output_tokens >= Self::MIN_TIMED_TOKENS)
+            .then(|| self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
+    }
+
+    /// Median wait from sending a request to its first output.
+    pub fn median_first_output_ms(&self) -> Option<u64> {
+        let mut v = self.first_output_ms.clone();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     pub items: Vec<Item>,
@@ -429,6 +469,8 @@ pub struct Session {
     pub total_usage: TokenUsage,
     /// Number of completed model requests in this session.
     pub usage_calls: u64,
+    /// How fast this session's responses arrived.
+    pub speed: Speed,
     pub applied: Option<Applied>,
     /// The model (slug) the last request used, once known: from `ModelApplied`, or for the
     /// first request, from the frontend (`confirm_model`).
@@ -926,6 +968,7 @@ impl Session {
                     .reasoning_output_tokens
                     .saturating_add(usage.reasoning_output_tokens);
                 self.usage_calls += 1;
+                self.speed.record(usage);
                 self.usage = Some(usage.clone());
                 if let Some(warning) = cache_drop_warning {
                     self.note(format!("↳ {warning}"), Tone::Accent);
