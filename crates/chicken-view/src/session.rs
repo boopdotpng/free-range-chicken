@@ -487,8 +487,9 @@ impl Session {
                         Outcome::Ok
                     } else {
                         let reason = activity::failure_reason(step.kind(), settled_label, detail);
+                        let prefix = reason.trim_end_matches('…');
                         step.error_hint = activity::error_hint_line(detail)
-                            .filter(|h| h != &reason);
+                            .filter(|h| !h.starts_with(prefix) && !reason.starts_with(h.trim_end_matches('…')));
                         Outcome::Failed(reason)
                     };
                     step.finish(outcome, now);

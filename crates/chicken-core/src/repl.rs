@@ -12,7 +12,7 @@ use std::time::Instant;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 const REPL_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
-const REPL_OUTPUT_CLIP_BYTES: usize = 8 * 1024;
+const REPL_OUTPUT_CLIP_BYTES: usize = 32 * 1024;
 const INTERRUPTED: &str = "__CHICKEN_ERR__:interrupted by user";
 
 #[derive(Debug, Clone)]

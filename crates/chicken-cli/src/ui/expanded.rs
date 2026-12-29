@@ -1,5 +1,7 @@
-//! `/image N` or Ctrl+O on a chip: one image across the whole screen. Any key closes it.
-use super::theme::MUTED;
+//! Fullscreen image lightbox: opened by clicking any image in the transcript, `/image N`, or
+//! Ctrl+O on an image chip. Click anywhere or press any key to close.
+use super::theme::{DIM, INK, MUTED};
+use super::wrap;
 use super::{Action, Canvas, Component, Cx, Link, Outcome, Overlay, Placement};
 use crate::images::{self, Graphics, Slot};
 use crossterm::event::KeyEvent;
@@ -22,10 +24,15 @@ impl Component for ExpandedImage {
             return;
         }
         Clear.render(area, canvas.buf);
-        let title = Line::from(vec![
-            Span::raw(format!("{} ", self.label)),
-            Span::styled(format!("{} · any key to close", self.path.display()), MUTED),
-        ]);
+        let header_w = area.width.saturating_sub(2) as usize;
+        let title = Line::from(wrap::truncate(
+            vec![
+                Span::styled(self.label.clone(), INK),
+                Span::styled(format!("  {}", self.path.display()), MUTED),
+                Span::styled(" · click or press any key to close", DIM),
+            ],
+            header_w,
+        ));
         title.render(Rect::new(area.x + 1, area.y, area.width - 2, 1), canvas.buf);
         canvas.links.push(Link {
             x: area.x + 1,
@@ -40,17 +47,20 @@ impl Component for ExpandedImage {
             _ => "loading…".into(),
         };
         let blank_interior = thumb.is_some() && cx.graphics != Graphics::Halfblocks;
+        let max_cols = area.width.saturating_sub(4);
+        let max_rows = area.height.saturating_sub(3);
         let lines = images::framed_with(
             thumb.as_deref(),
             &note,
-            area.width - 4,
-            area.height - 4,
+            max_cols,
+            max_rows,
             0,
             blank_interior,
         );
         let h = lines.len() as u16;
         let w = lines.first().map_or(0, |l| l.width()) as u16;
-        let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 2, w, h);
+        let top = area.y + 1 + area.height.saturating_sub(1).saturating_sub(h) / 2;
+        let rect = Rect::new(area.x + area.width.saturating_sub(w) / 2, top, w, h);
         for (i, line) in lines.into_iter().enumerate() {
             line.render(Rect::new(rect.x, rect.y + i as u16, w, 1), canvas.buf);
         }
@@ -71,5 +81,9 @@ impl Component for ExpandedImage {
 impl Overlay for ExpandedImage {
     fn fullscreen(&self) -> bool {
         true
+    }
+
+    fn click(&mut self, _col: u16, _row: u16) -> Outcome {
+        Outcome::Act(Action::Back)
     }
 }

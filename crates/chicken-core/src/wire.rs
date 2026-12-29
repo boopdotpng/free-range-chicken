@@ -1026,6 +1026,70 @@ fn parse_usage(u: &Value) -> TokenUsage {
     }
 }
 
+/// Generate a concise 3–5 word title for a thread from its opening user message using
+/// `gpt-6-luna` (fast, low effort, no tools). Used asynchronously for terminal titles and
+/// `/resume` summaries.
+pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Result<String> {
+    let snippet: String = prompt.trim().chars().take(600).collect();
+    if snippet.is_empty() {
+        anyhow::bail!("empty prompt");
+    }
+    let model = CodexModel::new(http.clone());
+    let cfg = RequestConfig {
+        model: "gpt-6-luna".into(),
+        effort: ReasoningEffort::Low,
+        summary_mode: ReasoningSummaryMode::Off,
+        fast_tier: false,
+        session_id: uuid::Uuid::now_v7().to_string(),
+        tools: Vec::new(),
+    };
+    let input = vec![
+        serde_json::json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{
+                "type": "input_text",
+                "text": "Write a concise 3-5 word title for this coding session based on the user's opening message. Output ONLY the plain title: no quotes, no markdown, no trailing period."
+            }]
+        }),
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": snippet
+            }]
+        }),
+    ];
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let collector = tokio::spawn(async move {
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let WireEvent::TextDelta { delta, .. } = ev {
+                out.push_str(&delta);
+            }
+        }
+        out
+    });
+    model.stream_raw(&cfg, input, tx, cancel_rx).await?;
+    let raw = collector.await.unwrap_or_default();
+    let first = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let cleaned: String = first
+        .trim()
+        .trim_matches(['"', '\'', '`', '*'])
+        .trim_end_matches('.')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        anyhow::bail!("empty title");
+    }
+    Ok(cleaned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

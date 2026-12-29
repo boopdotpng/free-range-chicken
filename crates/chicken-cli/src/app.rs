@@ -17,7 +17,7 @@ mod agents;
 use crate::images::{self, Gallery, Loaded};
 use voice::Voice;
 use crate::mascot;
-use crate::term::{self, Term};
+use crate::term::{self, Progress, Term};
 use crate::ui::commands::CommandMenu;
 use crate::ui::composer::ComposerView;
 use crate::ui::expanded::ExpandedImage;
@@ -62,6 +62,15 @@ mod voice;
 const TICK: Duration = Duration::from_millis(50);
 const PAGE: i32 = 10;
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
+const TOAST_WINDOW: Duration = Duration::from_secs(2);
+
+/// Active in-TUI mouse drag selection `(col, row)` endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    anchor: (u16, u16),
+    focus: (u16, u16),
+    dragging: bool,
+}
 
 /// One screen: a session with its transcript and bottom stack. The main thread is the root;
 /// a pushed pane (e.g. a subagent's live view) shows until Esc pops it.
@@ -159,6 +168,18 @@ pub struct App {
     status_row: Option<u16>,
     /// The screen row of the jobs line last frame (clicked to peek at the log tail).
     jobs_row: Option<u16>,
+    /// Active mouse-drag text selection (highlighted on screen and copied on release).
+    selection: Option<Selection>,
+    /// Brief notice shown right above the composer rule (e.g. `✓ Copied 30 lines`).
+    toast: Option<(String, Instant)>,
+    /// HTTP client for lightweight background calls (e.g. `gpt-6-luna` thread title generation).
+    http: reqwest::Client,
+    /// Current generated (or loaded) thread title, shown in the terminal window title & `/resume`.
+    thread_title: Option<String>,
+    /// Whether we already launched a background title-generation call for this thread.
+    title_requested: bool,
+    /// Delivers generated titles from the background `gpt-6-luna` task.
+    title_tx: mpsc::UnboundedSender<String>,
 }
 
 /// What `chat` needs beyond the engine: the model catalog and where settings live.
@@ -188,6 +209,11 @@ impl App {
 
     fn note(&mut self, text: impl AsRef<str>, tone: Tone) {
         self.root().note(text, tone);
+        self.dirty = true;
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now() + TOAST_WINDOW));
         self.dirty = true;
     }
 
@@ -239,6 +265,11 @@ impl App {
             self.quit_confirm = false;
         }
         let quit_confirm = self.quit_confirm.then_some(bg_count);
+        if self.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.toast = None;
+        }
+        let toast = self.toast.as_ref().map(|(msg, _)| msg.clone());
+        let selection = self.selection;
         let recording = self.voice.view();
         // Disjoint borrows: components draw mutably while `Cx` reads the session.
         let Self {
@@ -290,6 +321,7 @@ impl App {
                 details: *details,
                 quit_armed,
                 quit_confirm,
+                toast: toast.as_deref(),
                 reduced_motion: *reduced_motion,
                 screen_height: area.height,
                 scrolled: transcript.scroll > 0,
@@ -298,7 +330,7 @@ impl App {
                 agent,
             };
             let mut queue = QueueLines;
-            let mut bottom: [&mut dyn Component; 5] = [status, jobs, &mut queue, menu, composer];
+            let mut bottom: [&mut dyn Component; 5] = [&mut queue, jobs, status, menu, composer];
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
             let used = heights.iter().sum::<u16>().min(area.height);
             let main = Rect::new(area.x, area.y, area.width, area.height - used);
@@ -308,9 +340,9 @@ impl App {
             let below = Rect::new(main.x, main.y + head, main.width, main.height - head);
             transcript.render(below, canvas, &cx);
             let mut y = main.bottom();
-            // The status line's text row, for "click to return" and the right-aligned effort badge.
-            status_row = (heights[0] > 0).then(|| y + heights[0] - 1);
-            jobs_row = (heights[1] > 0).then(|| y + heights[0]);
+            // Actual text rows of JobsLine and StatusLine (directly above the composer rule).
+            jobs_row = (heights[1] > 0).then(|| y + heights[0] + heights[1] - 1);
+            status_row = (heights[2] > 0).then(|| y + heights[0] + heights[1] + heights[2] - 1);
             for (c, h) in bottom.iter_mut().zip(&heights) {
                 let h = (*h).min(area.bottom() - y);
                 c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
@@ -327,10 +359,68 @@ impl App {
                 canvas.cursor = None;
                 o.render(rect, canvas, &cx);
             }
+            if let Some(sel) = selection
+                && sel.anchor != sel.focus
+            {
+                paint_selection(canvas.buf, area, sel.anchor, sel.focus);
+            }
         })?;
         self.status_row = status_row;
         self.jobs_row = jobs_row;
+        self.sync_terminal_chrome();
         Ok(())
+    }
+
+    /// Keep Ghostty's window title (OSC 0) and native progress indicator (OSC 9;4) in sync.
+    fn sync_terminal_chrome(&mut self) {
+        let dir_name = self
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "chicken".into());
+        let title = match &self.thread_title {
+            Some(t) => format!("{t} · chicken"),
+            None => format!("chicken · {dir_name}"),
+        };
+        let root = &self.stack[0].session;
+        let active = root.is_running() || self.agents_running() || !root.jobs.is_empty();
+        let trouble = root.open_stretch().is_some_and(|i| {
+            matches!(
+                root.items.get(i).map(|it| &it.block),
+                Some(chicken_view::Block::Stretch(st)) if st.trouble()
+            )
+        });
+        let progress = if trouble {
+            Progress::Error
+        } else if active {
+            Progress::Working
+        } else {
+            Progress::Hidden
+        };
+        let _ = self.term.set_chrome(&title, progress);
+    }
+
+    /// Spawn a one-shot background `gpt-6-luna` request on the first prompt to title the thread.
+    fn maybe_generate_title(&mut self, prompt: &str) {
+        if !self.persist || self.title_requested || self.thread_title.is_some() {
+            return;
+        }
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.title_requested = true;
+        let http = self.http.clone();
+        let home = self.home.clone();
+        let sid = self.handle.session_id();
+        let prompt = trimmed.to_owned();
+        let tx = self.title_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(title) = chicken_core::wire::generate_thread_title(&http, &prompt).await {
+                let _ = chicken_core::session::save_thread_title(&home, &sid, &title);
+                let _ = tx.send(title);
+            }
+        });
     }
 
     /// When the loop must wake without input: the next animation frame, a held prose chunk or
@@ -346,6 +436,7 @@ impl App {
             pane.session.deadline(),
             root.session.deadline(),
             self.quit_until,
+            self.toast.as_ref().map(|(_, until)| *until),
             mascot::CUES.get(root.transcript.pose).map(|c| self.intro + *c),
             (!pane.session.jobs.is_empty()).then(|| now + Duration::from_secs(1)),
             self.voice.deadline(now),
@@ -375,11 +466,14 @@ impl App {
     }
 
     fn event(&mut self, ev: AgentEvent) {
-        // The thread continues in a new session file: new attachments go beside it.
+        // The thread continues in a new session file: new attachments & title go beside it.
         if let AgentEvent::HandoffTriggered { new_session_id, .. }
         | AgentEvent::Compacted { new_session_id, .. } = &ev
         {
             self.attachments = session_attachments(new_session_id);
+            if let Some(title) = &self.thread_title {
+                let _ = chicken_core::session::save_thread_title(&self.home, new_session_id, title);
+            }
         }
         // The engine reports only model switches; the first request names the model itself.
         if let AgentEvent::ModelRequestStarted { .. } = &ev {
@@ -509,10 +603,10 @@ impl App {
         };
         let lines = text.trim_end().lines().count();
         match term::copy_to_clipboard(&text) {
-            Ok(()) => self.note(
-                format!("↳ Copied {lines} line{}", if lines == 1 { "" } else { "s" }),
-                Tone::Muted,
-            ),
+            Ok(()) => self.show_toast(format!(
+                "✓ Copied {lines} line{}",
+                if lines == 1 { "" } else { "s" }
+            )),
             Err(e) => self.note(format!("! Copy: {e:#}"), Tone::Error),
         }
     }
@@ -790,19 +884,74 @@ impl App {
             Event::Key(k) if k.kind != KeyEventKind::Release => k,
             Event::Paste(s) => {
                 self.quit_until = None;
+                self.selection = None;
                 self.paste(&s);
                 return Next::Stay;
             }
             Event::Mouse(m) => {
-                let rows = match m.kind {
-                    MouseEventKind::ScrollUp => WHEEL_ROWS,
-                    MouseEventKind::ScrollDown => -WHEEL_ROWS,
-                    // A click on a `└ agent-1 · …` line opens that agent's view.
-                    MouseEventKind::Down(MouseButton::Left) if self.overlay.is_none() => {
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.selection = None;
+                        self.pane().transcript.scroll_by(WHEEL_ROWS);
+                        self.dirty = true;
+                        return Next::Stay;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.selection = None;
+                        self.pane().transcript.scroll_by(-WHEEL_ROWS);
+                        self.dirty = true;
+                        return Next::Stay;
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        self.selection = Some(Selection {
+                            anchor: (m.column, m.row),
+                            focus: (m.column, m.row),
+                            dragging: true,
+                        });
+                        self.dirty = true;
+                        return Next::Stay;
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(sel) = &mut self.selection
+                            && sel.dragging
+                        {
+                            sel.focus = (m.column, m.row);
+                            self.dirty = true;
+                        }
+                        return Next::Stay;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        let Some(mut sel) = self.selection.take() else {
+                            return Next::Stay;
+                        };
+                        sel.dragging = false;
+                        // Drag selection: keep highlight and copy to clipboard.
+                        if sel.anchor != sel.focus {
+                            let text = self.term.extract_selection(sel.anchor, sel.focus);
+                            self.selection = Some(sel);
+                            if !text.is_empty() && term::copy_to_clipboard(&text).is_ok() {
+                                let n = text.lines().count();
+                                let msg = if n > 1 {
+                                    format!("✓ Copied {n} lines")
+                                } else {
+                                    "✓ Copied".into()
+                                };
+                                self.show_toast(msg);
+                            }
+                            self.dirty = true;
+                            return Next::Stay;
+                        }
+                        // Plain click (no drag): overlay first, then transcript / chrome targets.
+                        self.dirty = true;
+                        if let Some(o) = &mut self.overlay {
+                            return match o.click(m.column, m.row) {
+                                Outcome::Act(a) => self.act(a),
+                                Outcome::Handled | Outcome::Ignored => Next::Stay,
+                            };
+                        }
                         // `↑ Scrolled · click to return`.
                         if self.status_row == Some(m.row) && self.pane().transcript.scroll > 0 {
                             self.pane().transcript.scroll = 0;
-                            self.dirty = true;
                             return Next::Stay;
                         }
                         // Clicking the bottom jobs line peeks at the running job's log tail.
@@ -817,17 +966,20 @@ impl App {
                             let id = id.to_owned();
                             return self.act(Action::OpenJob(Some(id)));
                         }
-                        if self.pane().transcript.toggle_stretch_at(m.row) {
-                            self.dirty = true;
+                        if let Some((label, path)) =
+                            self.pane().transcript.image_at(m.column, m.row)
+                        {
+                            let label = label.to_owned();
+                            let path = path.to_path_buf();
+                            self.gallery.request(&path, None);
+                            self.overlay = Some(Box::new(ExpandedImage { label, path }));
                             return Next::Stay;
                         }
+                        self.pane().transcript.toggle_stretch_at(m.row);
                         return Next::Stay;
                     }
                     _ => return Next::Stay,
-                };
-                self.pane().transcript.scroll_by(rows);
-                self.dirty = true;
-                return Next::Stay;
+                }
             }
             Event::Resize(..) => {
                 self.dirty = true;
@@ -836,6 +988,7 @@ impl App {
             _ => return Next::Stay,
         };
         self.dirty = true;
+        self.selection = None;
         // Pending exit confirmation when background jobs/chicks are running: y kills & exits,
         // n / Esc aborts the exit.
         if self.quit_confirm {
@@ -925,6 +1078,7 @@ impl App {
             details: *details,
             quit_armed: false,
             quit_confirm: None,
+            toast: None,
             reduced_motion: *reduced_motion,
             screen_height: height,
             scrolled: pane.transcript.scroll > 0,
@@ -1102,6 +1256,7 @@ impl App {
         }
         self.pane().transcript.scroll = 0;
         self.root().push_user(&prompt, shown);
+        self.maybe_generate_title(&prompt);
         Some(Start::User(prompt, attachments, audio))
     }
 }
@@ -1118,6 +1273,32 @@ fn cwd_label(cwd: &Path) -> String {
         .and_then(|home| cwd.strip_prefix(home).ok())
         .map_or_else(|| cwd.to_owned(), |p| Path::new("~").join(p));
     clean(&label.to_string_lossy()).replace('\n', " ")
+}
+
+/// Apply a warm selection background across cells between `(col, row)` endpoints.
+fn paint_selection(buf: &mut ratatui::buffer::Buffer, area: Rect, a: (u16, u16), b: (u16, u16)) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let clamp = |(c, r): (u16, u16)| {
+        (
+            c.clamp(area.x, area.right() - 1),
+            r.clamp(area.y, area.bottom() - 1),
+        )
+    };
+    let (a, b) = (clamp(a), clamp(b));
+    let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let style = ratatui::style::Style::new().bg(crate::ui::theme::SELECT_BG);
+    for row in r0..=r1 {
+        let start_c = if row == r0 { c0 } else { area.x };
+        let end_c = if row == r1 { c1 } else { area.right() - 1 };
+        let rect = Rect::new(start_c, row, end_c - start_c + 1, 1);
+        buf.set_style(rect, style);
+    }
 }
 
 async fn sleep_until(at: Option<Instant>) {
@@ -1158,7 +1339,10 @@ pub async fn chat(
     let mouse = std::env::var_os("CHICKEN_NO_MOUSE").is_none();
     let (term, _restore) = Term::enter(mouse)?;
     let (loaded_tx, mut loaded) = mpsc::unbounded_channel();
+    let (title_tx, mut titles) = mpsc::unbounded_channel();
     let cwd = std::env::current_dir()?;
+    let sid = engine.session_id().await;
+    let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
     let mut root = Pane::new(Some(cwd_label(&cwd)));
     root.transcript.pose = 0;
     let restored = root.session.restore(engine.history());
@@ -1172,7 +1356,7 @@ pub async fn chat(
         overlay: None,
         gallery: Gallery::new(loaded_tx),
         handle,
-        attachments: session_attachments(&engine.session_id().await),
+        attachments: session_attachments(&sid),
         cwd,
         details: opts.verbose,
         quit_until: None,
@@ -1189,6 +1373,12 @@ pub async fn chat(
         mouse,
         status_row: None,
         jobs_row: None,
+        selection: None,
+        toast: None,
+        http: opts.http,
+        thread_title: saved_title,
+        title_requested: false,
+        title_tx,
     };
     crate::ui::highlight::preload();
     let mut keys = EventStream::new();
@@ -1223,6 +1413,10 @@ pub async fn chat(
                     // A background command exited or a subagent wrote: wake the model.
                     wake = engine.next_wakeup() => break Idle::Wake(wake),
                     Some(msg) = loaded.recv() => app.loaded(msg),
+                    Some(title) = titles.recv() => {
+                        app.thread_title = Some(title);
+                        app.dirty = true;
+                    }
                     Some(ev) = events.recv() => app.event(ev),
                     _ = sleep_until(deadline) => app.timer(),
                 }
@@ -1261,15 +1455,15 @@ pub async fn chat(
         let result = match start {
             Start::User(prompt, images, audio) => {
                 let run = engine.run_turn_media(&prompt, images, audio);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
             }
             Start::Wake(wake) => {
                 let run = engine.run_wakeup_turn(&wake);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
             }
             Start::Handoff => {
                 let run = engine.ask_for_handoff();
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
             }
         };
         let Some(result) = result else { return Ok(Exit::Quit) };
@@ -1287,6 +1481,7 @@ async fn drive(
     keys: &mut EventStream,
     events: &mut mpsc::UnboundedReceiver<AgentEvent>,
     loaded: &mut mpsc::UnboundedReceiver<Loaded>,
+    titles: &mut mpsc::UnboundedReceiver<String>,
 ) -> Result<Option<Result<TurnReport>>> {
     let result = loop {
         app.draw()?;
@@ -1326,6 +1521,10 @@ async fn drive(
                 }
             }
             Some(msg) = loaded.recv() => app.loaded(msg),
+            Some(title) = titles.recv() => {
+                app.thread_title = Some(title);
+                app.dirty = true;
+            }
             Some(ev) = events.recv() => {
                 app.event(ev);
                 for _ in 0..63 {

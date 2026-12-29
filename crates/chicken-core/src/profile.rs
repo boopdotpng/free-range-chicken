@@ -44,9 +44,9 @@ impl Default for CompactAt {
 pub const CONTEXT_HINT_RATIO: f64 = 0.75;
 
 /// Largest tool output sent back to the model; the full text goes to a log file.
-pub const TOOL_OUTPUT_MAX_BYTES: usize = 24 * 1024;
+pub const TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 /// Shell output budget inside a `bash` tool result.
-pub const BASH_OUTPUT_MAX_BYTES: usize = 12 * 1024;
+pub const BASH_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
 /// Subagents can spawn subagents, but only this deep.
 pub const MAX_SUBAGENT_DEPTH: u32 = 4;

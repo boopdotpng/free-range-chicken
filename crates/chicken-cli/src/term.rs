@@ -2,25 +2,41 @@
 //! ratatui can't express (OSC 8 links, Kitty/iTerm2 images) is written after the diff in the
 //! same update.
 //!
-//! Mouse reporting is button-press only (`?1000`, SGR `?1006`), so the wheel scrolls the
-//! transcript while drags stay with the terminal: hold Shift (Option in iTerm2 and
-//! Terminal.app) to select text natively.
+//! Mouse reporting uses button-event tracking (`?1002`, SGR `?1006`) so clicks, scroll wheel,
+//! and in-TUI drag-to-select (auto-copying to the clipboard) all work directly without needing
+//! a modifier key; holding Shift (or Option) still passes through to native terminal selection.
 use crate::images::{self, Gallery, Graphics};
 use crate::ui::{Canvas, Placement};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::DefaultTerminal;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::io::{self, Write as _};
 
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
+const PROGRESS_CLEAR: &str = "\x1b]9;4;0;\x07";
+const PROGRESS_WORKING: &str = "\x1b]9;4;3;\x07";
+const PROGRESS_ERROR: &str = "\x1b]9;4;2;100\x07";
+
+/// Native terminal progress indicator state (OSC 9;4, supported by Ghostty, iTerm2, Windows Terminal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Hidden,
+    Working,
+    Error,
+}
 
 pub struct Term {
     term: DefaultTerminal,
     graphics: Graphics,
     /// Protocol images currently on screen, with the screen size they were placed at.
     placed: Vec<(Placement, Rect)>,
+    /// Last drawn cell buffer, for extracting mouse-dragged text selections.
+    last_buf: Option<Buffer>,
+    last_title: String,
+    last_progress: Progress,
 }
 
 /// Restores the terminal however the app exits, panics included.
@@ -32,6 +48,8 @@ impl Drop for Restore {
         if let Some(seq) = images::protocol_delete_all(Graphics::detect()) {
             let _ = out.write_all(seq.as_bytes());
         }
+        let _ = out.write_all(PROGRESS_CLEAR.as_bytes());
+        let _ = out.write_all(b"\x1b]0;\x07");
         let _ = out.write_all(MOUSE_OFF.as_bytes());
         let _ = crossterm::execute!(out, EndSynchronizedUpdate, DisableBracketedPaste);
         ratatui::restore();
@@ -52,13 +70,86 @@ impl Term {
                 term,
                 graphics: Graphics::detect(),
                 placed: Vec::new(),
+                last_buf: None,
+                last_title: String::new(),
+                last_progress: Progress::Hidden,
             },
             restore,
         ))
     }
 
+    /// Extract plain text from the last rendered frame between two `(col, row)` endpoints.
+    pub fn extract_selection(&self, a: (u16, u16), b: (u16, u16)) -> String {
+        let Some(buf) = &self.last_buf else {
+            return String::new();
+        };
+        let area = buf.area;
+        if area.width == 0 || area.height == 0 {
+            return String::new();
+        }
+        let clamp = |(c, r): (u16, u16)| {
+            (
+                c.clamp(area.x, area.right() - 1),
+                r.clamp(area.y, area.bottom() - 1),
+            )
+        };
+        let (a, b) = (clamp(a), clamp(b));
+        let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let mut lines = Vec::new();
+        for row in r0..=r1 {
+            let start_c = if row == r0 { c0 } else { area.x };
+            let end_c = if row == r1 { c1 } else { area.right() - 1 };
+            let mut line = String::new();
+            for col in start_c..=end_c {
+                let sym = buf[(col, row)].symbol();
+                if !sym.is_empty() {
+                    line.push_str(sym);
+                }
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        // Trim leading/trailing empty lines from accidental blank-row drags.
+        while lines.first().is_some_and(|l| l.is_empty()) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
     pub fn graphics(&self) -> Graphics {
         self.graphics
+    }
+
+    /// Update the terminal window/tab title (OSC 0) and native progress indicator (OSC 9;4),
+    /// emitting escapes only when either actually changes.
+    pub fn set_chrome(&mut self, title: &str, progress: Progress) -> io::Result<()> {
+        let clean_title: String = title.chars().filter(|c| !c.is_control()).collect();
+        let mut out = String::new();
+        if clean_title != self.last_title {
+            out.push_str(&format!("\x1b]0;{clean_title}\x07"));
+            self.last_title = clean_title;
+        }
+        if progress != self.last_progress {
+            let seq = match progress {
+                Progress::Hidden => PROGRESS_CLEAR,
+                Progress::Working => PROGRESS_WORKING,
+                Progress::Error => PROGRESS_ERROR,
+            };
+            out.push_str(seq);
+            self.last_progress = progress;
+        }
+        if !out.is_empty() {
+            let mut stdout = io::stdout();
+            stdout.write_all(out.as_bytes())?;
+            stdout.flush()?;
+        }
+        Ok(())
     }
 
     pub fn draw(&mut self, gallery: &Gallery, paint: impl FnOnce(Rect, &mut Canvas)) -> io::Result<()> {
@@ -66,6 +157,7 @@ impl Term {
         let mut links = Vec::new();
         let mut placements = Vec::new();
         let mut area = Rect::default();
+        let mut snapshot = None;
         let result = self.term.draw(|frame| {
             area = frame.area();
             let mut canvas = Canvas::new(frame.buffer_mut());
@@ -73,10 +165,14 @@ impl Term {
             let cursor = canvas.cursor;
             links = std::mem::take(&mut canvas.links);
             placements = std::mem::take(&mut canvas.placements);
+            snapshot = Some(frame.buffer_mut().clone());
             if let Some(c) = cursor {
                 frame.set_cursor_position(c);
             }
         });
+        if snapshot.is_some() {
+            self.last_buf = snapshot;
+        }
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
@@ -163,6 +259,8 @@ impl Term {
                 out.write_all(seq.as_bytes())?;
             }
         }
+        out.write_all(PROGRESS_CLEAR.as_bytes())?;
+        self.last_progress = Progress::Hidden;
         out.write_all(MOUSE_OFF.as_bytes())?;
         crossterm::execute!(out, DisableBracketedPaste, crossterm::cursor::Show)?;
         ratatui::try_restore()?;

@@ -16,14 +16,19 @@ const THUMB_ROWS: u16 = 8;
 /// Rows of a message between threads before it is cut short (Ctrl+O shows all).
 const MESSAGE_ROWS: usize = 3;
 
-/// Interior cell box of an inline `Block::Image` frame, relative to the block's first line.
+/// Interior cell box of an inline image frame, relative to the block's first line.
 #[derive(Clone, Debug)]
 pub struct ImageBox {
+    pub label: String,
     pub path: PathBuf,
+    pub tag: u8,
+    pub block_start: usize,
+    pub block_rows: usize,
     pub row_start: usize,
     pub col_start: u16,
     pub cols: u16,
     pub rows: u16,
+    pub ready: bool,
 }
 
 #[derive(Default)]
@@ -41,8 +46,8 @@ pub struct Laid {
     pub jobs: Vec<(usize, String)>,
     /// True for stretches (row 0 is clickable to fold/unfold just that stretch).
     pub stretch: bool,
-    /// Inline protocol image placement box inside the thumbnail frame, once decoded.
-    pub image: Option<ImageBox>,
+    /// Inline image frames inside this block (for Retina placement + click-to-expand).
+    pub images: Vec<ImageBox>,
 }
 
 /// `open`: this block is the session's open stretch, which shows the model's current phase.
@@ -60,10 +65,35 @@ pub fn layout(
         Block::User(text) => paper("❯ ", text, width),
         Block::Steer(text) => paper("↳ ", text, width),
         Block::Assistant(text) => {
-            hanging("● ", Style::new().fg(INK), markdown::render(text, width.saturating_sub(2)))
+            let (md_lines, md_images) =
+                markdown::render_with_images(text, width.saturating_sub(2), gallery);
+            laid.images = md_images
+                .into_iter()
+                .map(|img| ImageBox {
+                    label: img.label,
+                    path: img.path,
+                    tag: img.tag,
+                    block_start: img.block_start,
+                    block_rows: img.block_rows,
+                    row_start: img.row_start,
+                    col_start: img.col_start + 2, // hanging `"● "` / `"  "` indent
+                    cols: img.cols,
+                    rows: img.rows,
+                    ready: img.ready,
+                })
+                .collect();
+            hanging("● ", Style::new().fg(INK), md_lines)
         }
         Block::Stretch(st) => {
-            let s = stretch::layout(st, cx.session, open, width, expanded, cx.now);
+            let s = stretch::layout(
+                st,
+                cx.session,
+                open,
+                width,
+                expanded,
+                cx.now,
+                cx.reduced_motion,
+            );
             laid.live = s.breathing;
             laid.volatile = st.live() || !st.agents.is_empty() || !st.jobs.is_empty();
             laid.agents = s.agents;
@@ -148,7 +178,9 @@ pub fn layout(
                 format!("file://{}", img.link.display()),
             ));
             let (lines, img_box) = image(img, width, gallery);
-            laid.image = img_box;
+            if let Some(b) = img_box {
+                laid.images.push(b);
+            }
             lines
         }
     };
@@ -228,18 +260,27 @@ fn image(img: &ImageRef, width: usize, gallery: &Gallery) -> (Vec<Line<'static>>
     let cols = THUMB_COLS.min(width.saturating_sub(8) as u16);
     let mut img_box = None;
     if cols >= 4 {
-        if let Some(t) = &thumb {
-            let (fit_cols, fit_rows) = images::fit(t.width, t.height, cols, THUMB_ROWS);
-            // Row 0 is `  └ [Image #N]`, row 1 is `    ╭──╮`, rows 2..2+fit_rows are the image.
-            img_box = Some(ImageBox {
-                path: img.path.clone(),
-                row_start: 2,
-                col_start: (indent + 1) as u16,
-                cols: fit_cols,
-                rows: fit_rows,
-            });
-        }
+        let tag = gallery.tag(&img.path);
+        let (fit_cols, fit_rows, ready) = match &thumb {
+            Some(t) => {
+                let (c, r) = images::fit(t.width, t.height, cols, THUMB_ROWS);
+                (c, r, true)
+            }
+            None => (cols, 1, false),
+        };
         lines.extend(images::framed(thumb.as_deref(), &note, cols, THUMB_ROWS, indent));
+        img_box = Some(ImageBox {
+            label: img.label.clone(),
+            path: img.path.clone(),
+            tag,
+            block_start: 0,
+            block_rows: lines.len(),
+            row_start: 2,
+            col_start: (indent + 1) as u16,
+            cols: fit_cols,
+            rows: fit_rows,
+            ready,
+        });
     }
     (lines, img_box)
 }

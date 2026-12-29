@@ -15,16 +15,26 @@ pub struct QueueLines;
 impl Component for QueueLines {
     fn height(&mut self, _width: u16, cx: &Cx) -> u16 {
         let n = cx.session.queue.items.len();
-        if n > QUEUE_ROWS { QUEUE_ROWS as u16 + 1 } else { n as u16 }
+        if n == 0 {
+            return 0;
+        }
+        // One blank row on top keeps queued steers cleanly separated from the transcript.
+        let rows = if n > QUEUE_ROWS { QUEUE_ROWS as u16 + 1 } else { n as u16 };
+        rows + 1
     }
 
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        if area.height <= 1 {
+            return;
+        }
+        let top = area.y + 1;
+        let avail_rows = (area.height - 1) as usize;
         // Steers first: they go out at the next tool boundary, next-turn messages after.
         let mut items: Vec<_> = cx.session.queue.items.iter().collect();
         items.sort_by_key(|q| q.kind == QueueKind::NextTurn);
         let width = area.width.saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN);
         for (r, q) in items.iter().take(QUEUE_ROWS).enumerate() {
-            if r as u16 >= area.height {
+            if r >= avail_rows {
                 return;
             }
             let marker = match q.kind {
@@ -37,12 +47,20 @@ impl Component for QueueLines {
                 Span::styled(marker, RULE),
                 Span::styled(summary(&q.text, room), DIM),
             ]);
-            line.render(Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, area.y + r as u16, width, 1), canvas.buf);
+            line.render(
+                Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, top + r as u16, width, 1),
+                canvas.buf,
+            );
         }
-        if items.len() > QUEUE_ROWS && area.height as usize > QUEUE_ROWS {
+        if items.len() > QUEUE_ROWS && avail_rows > QUEUE_ROWS {
             let more = format!("  +{} more", items.len() - QUEUE_ROWS);
             Line::styled(more, RULE).render(
-                Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, area.y + QUEUE_ROWS as u16, width, 1),
+                Rect::new(
+                    area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
+                    top + QUEUE_ROWS as u16,
+                    width,
+                    1,
+                ),
                 canvas.buf,
             );
         }

@@ -15,6 +15,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Base Kitty image ID for inline transcript thumbnails (offset by item index).
@@ -49,6 +50,8 @@ pub struct TranscriptView {
     job_hits: Vec<(u16, String)>,
     /// (screen row, item index) of stretch header rows drawn last frame, for click-to-unfold.
     stretch_hits: Vec<(u16, usize)>,
+    /// (screen rect, label, path) of inline images drawn last frame, for click-to-expand.
+    image_hits: Vec<(Rect, String, PathBuf)>,
     /// Stretches toggled open/closed individually (XOR with global `cx.details`).
     toggled: HashSet<usize>,
 }
@@ -70,8 +73,17 @@ impl TranscriptView {
             hits: Vec::new(),
             job_hits: Vec::new(),
             stretch_hits: Vec::new(),
+            image_hits: Vec::new(),
             toggled: HashSet::new(),
         }
+    }
+
+    /// The inline image at this screen position, if any (for click-to-expand).
+    pub fn image_at(&self, col: u16, row: u16) -> Option<(&str, &Path)> {
+        self.image_hits
+            .iter()
+            .find(|(r, _, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(_, label, path)| (label.as_str(), path.as_path()))
     }
 
     /// The subagent whose line is on this screen row, if any.
@@ -120,7 +132,14 @@ impl TranscriptView {
             };
             let expanded = cx.details ^ self.toggled.contains(&i);
             let stale = self.cache[i].as_ref().is_none_or(|c| {
-                c.rev != item.rev || c.tag != tag || c.expanded != expanded || c.laid.volatile
+                c.rev != item.rev
+                    || c.tag != tag
+                    || c.expanded != expanded
+                    || c.laid.volatile
+                    || c.laid
+                        .images
+                        .iter()
+                        .any(|img| cx.gallery.tag(&img.path) != img.tag)
             });
             if stale {
                 let open = cx.session.open_stretch() == Some(i);
@@ -250,6 +269,7 @@ impl Component for TranscriptView {
         self.hits.clear();
         self.job_hits.clear();
         self.stretch_hits.clear();
+        self.image_hits.clear();
         if self.scroll > 0 && total > self.total {
             self.scroll += total - self.total;
         }
@@ -301,8 +321,10 @@ impl Component for TranscriptView {
             if item.gap && i > 0 {
                 put(&mut v, &mut y);
             }
-            let mut img_top_sy: Option<u16> = None;
-            let mut img_visible_rows: u16 = 0;
+            let mut img_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
+            let mut img_vis: Vec<u16> = vec![0; cached.laid.images.len()];
+            let mut hit_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
+            let mut hit_bot: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
             for (li, line) in cached.laid.lines.iter().enumerate() {
                 let Some(sy) = put(&mut v, &mut y) else { continue };
                 if li == 0 && cached.laid.stretch {
@@ -314,14 +336,19 @@ impl Component for TranscriptView {
                 if let Some((_, id)) = cached.laid.jobs.iter().find(|(r, _)| *r == li) {
                     self.job_hits.push((sy, id.clone()));
                 }
-                if let Some(img_box) = &cached.laid.image
-                    && li >= img_box.row_start
-                    && li < img_box.row_start + img_box.rows as usize
-                {
-                    if li == img_box.row_start {
-                        img_top_sy = Some(sy);
+                for (k, img_box) in cached.laid.images.iter().enumerate() {
+                    if li >= img_box.row_start && li < img_box.row_start + img_box.rows as usize {
+                        if li == img_box.row_start {
+                            img_top[k] = Some(sy);
+                        }
+                        img_vis[k] += 1;
                     }
-                    img_visible_rows += 1;
+                    if li >= img_box.block_start && li < img_box.block_start + img_box.block_rows {
+                        if hit_top[k].is_none() {
+                            hit_top[k] = Some(sy);
+                        }
+                        hit_bot[k] = Some(sy);
+                    }
                 }
                 if line.style.bg.is_some() {
                     canvas
@@ -350,20 +377,32 @@ impl Component for TranscriptView {
                     });
                 }
             }
-            // Place a crisp Retina Kitty/iTerm2 image whenever all interior rows fit on screen.
-            if cx.graphics != Graphics::Halfblocks
-                && let Some(img_box) = &cached.laid.image
-                && let Some(sy) = img_top_sy
-                && img_visible_rows == img_box.rows
-                && cx.gallery.thumb(&img_box.path).is_some()
-            {
-                let x = area.x + TRANSCRIPT_MARGIN + img_box.col_start;
-                if x + img_box.cols <= area.right() && sy + img_box.rows <= bottom {
-                    canvas.placements.push(Placement {
-                        id: INLINE_IMAGE_BASE + i as u32,
-                        path: img_box.path.clone(),
-                        rect: Rect::new(x, sy, img_box.cols, img_box.rows),
-                    });
+            for (k, img_box) in cached.laid.images.iter().enumerate() {
+                // Record clickable hit box across the image frame & caption.
+                if let (Some(top_y), Some(bot_y)) = (hit_top[k], hit_bot[k]) {
+                    let x = area.x + TRANSCRIPT_MARGIN;
+                    let w = (img_box.col_start + img_box.cols + 2).min(width as u16);
+                    self.image_hits.push((
+                        Rect::new(x, top_y, w, bot_y - top_y + 1),
+                        img_box.label.clone(),
+                        img_box.path.clone(),
+                    ));
+                }
+                // Place a crisp Retina Kitty/iTerm2 image whenever all interior rows fit on screen.
+                if cx.graphics != Graphics::Halfblocks
+                    && img_box.ready
+                    && let Some(sy) = img_top[k]
+                    && img_vis[k] == img_box.rows
+                    && cx.gallery.thumb(&img_box.path).is_some()
+                {
+                    let x = area.x + TRANSCRIPT_MARGIN + img_box.col_start;
+                    if x + img_box.cols <= area.right() && sy + img_box.rows <= bottom {
+                        canvas.placements.push(Placement {
+                            id: INLINE_IMAGE_BASE + (i as u32) * 32 + k as u32,
+                            path: img_box.path.clone(),
+                            rect: Rect::new(x, sy, img_box.cols, img_box.rows),
+                        });
+                    }
                 }
             }
         }
@@ -373,7 +412,7 @@ impl Component for TranscriptView {
             }
             if let Some(sy) = put(&mut v, &mut y) {
                 let mut spans = vec![Span::styled("● ", Style::new().fg(glow))];
-                spans.extend(phase_spans(turn, None, cx.now));
+                spans.extend(phase_spans(turn, cx.now));
                 ratatui::text::Line::from(spans).render(
                     Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                     canvas.buf,

@@ -430,14 +430,33 @@ pub fn edit_diffstat(detail: &str) -> Option<(usize, usize)> {
     any.then_some((add, del))
 }
 
-/// First substantive error line from a failed step's detail (skipping `[stderr]` headers).
+/// First substantive error line from a failed step's detail: prefers lines after `[stderr]`
+/// so stdout file contents (e.g. a failed `sed`/`cat` pipe) are never shown as an error hint.
 pub fn error_hint_line(detail: &str) -> Option<String> {
+    if let Some((_, stderr)) = detail.split_once("[stderr]") {
+        for line in stderr.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                return Some(one_line(t, 80));
+            }
+        }
+    }
+    // Without a [stderr] marker (e.g. cargo test / pytest failure on stdout), look for an actual
+    // diagnostic line rather than printing arbitrary source code output.
     for line in detail.lines() {
         let t = line.trim();
-        if t.is_empty() || t == "[stderr]" || t.starts_with("exit ") {
-            continue;
+        let low = t.to_ascii_lowercase();
+        if !t.is_empty()
+            && (low.contains("error")
+                || low.contains("panic")
+                || low.contains("failed")
+                || low.contains("fatal:")
+                || low.contains("no such file")
+                || low.contains("cannot ")
+                || low.contains("permission denied"))
+        {
+            return Some(one_line(t, 80));
         }
-        return Some(one_line(t, 80));
     }
     None
 }
@@ -455,16 +474,14 @@ pub fn edited_files(detail: &str) -> Vec<String> {
 }
 
 /// A short failure reason from a settled label and detail, without echoing commands.
-pub fn failure_reason(kind: StepKind, settled: &str, detail: &str) -> String {
-    if kind == StepKind::Run || kind == StepKind::Search {
-        if let Some((_, code)) = settled.rsplit_once(" exited ") {
-            return format!("exit {}", code.trim());
-        }
-        if settled.starts_with("Interrupted") {
-            return "interrupted".into();
-        }
+pub fn failure_reason(_kind: StepKind, settled: &str, detail: &str) -> String {
+    if let Some((_, code)) = settled.rsplit_once(" exited ") {
+        return format!("exit {}", code.trim());
     }
-    let line = one_line(detail, 100);
+    if settled.starts_with("Interrupted") {
+        return "interrupted".into();
+    }
+    let line = one_line(detail, 60);
     if line.is_empty() {
         "failed".into()
     } else {
@@ -595,7 +612,16 @@ mod tests {
     #[test]
     fn failure_reasons_hide_commands() {
         assert_eq!(failure_reason(StepKind::Run, "`cargo test` exited 101", "boom"), "exit 101");
+        assert_eq!(
+            failure_reason(StepKind::Read, "`sed -n 1,40p theme.rs` exited 1", "//! palette"),
+            "exit 1"
+        );
         assert_eq!(failure_reason(StepKind::Read, "Read failed: x", "No such file\nmore"), "No such file");
         assert_eq!(failure_reason(StepKind::Edit, "Patch failed", ""), "failed");
+        assert_eq!(
+            error_hint_line("//! Warm palette\n[stderr]\nsed: illegal option"),
+            Some("sed: illegal option".into())
+        );
+        assert_eq!(error_hint_line("//! Warm palette\npub const X = 1;"), None);
     }
 }

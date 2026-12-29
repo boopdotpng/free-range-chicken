@@ -17,10 +17,20 @@ pub struct JobsLine;
 
 impl Component for JobsLine {
     fn height(&mut self, _width: u16, cx: &Cx) -> u16 {
-        u16::from(!cx.session.jobs.is_empty())
+        if cx.session.jobs.is_empty() {
+            0
+        } else if cx.session.queue.items.is_empty() {
+            // Keep one breathing row off the transcript when no queued steers sit above us.
+            2
+        } else {
+            1
+        }
     }
 
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        if area.height == 0 {
+            return;
+        }
         let jobs = &cx.session.jobs;
         let Some(first) = jobs.first() else { return };
         let n = jobs.len();
@@ -49,7 +59,7 @@ impl Component for JobsLine {
         Line::from(truncate(spans, width as usize)).render(
             Rect::new(
                 area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
-                area.y,
+                area.y + area.height - 1,
                 width,
                 1,
             ),

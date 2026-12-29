@@ -17,7 +17,7 @@ pub const BORDER: Color = Color::Rgb(118, 113, 106);
 /// Longest side kept for halfblock fallback rendering (5x any thumbnail, fast to downscale).
 const HALFBLOCK_MAX_PX: u32 = 360;
 /// Longest side kept for Retina protocol images (Kitty/iTerm2).
-const PROTOCOL_MAX_PX: u32 = 1280;
+const PROTOCOL_MAX_PX: u32 = 2048;
 /// Already-PNG files at or below this byte size are sent directly to Kitty/iTerm2 without
 /// re-encoding on the CPU.
 const RAW_PNG_PASSTHROUGH_BYTES: usize = 1_500_000;

@@ -1,8 +1,8 @@
-//! The row above the composer, after a blank one that keeps it off the transcript. Shows
-//! steady interrupt hints while running, the exit confirmation prompt when background tasks are
-//! active, or the scroll-return notice when scrolled up. Live `waiting`/`thinking`/`writing`
-//! phase status lives inline in the transcript so it never jumps from composer to top.
-use super::theme::{ACCENT, DIM, MUTED};
+//! The row directly above the composer's top rule. Shows the exit confirmation prompt when
+//! background tasks are active, a brief `Copied` notice after a mouse drag selection, or the
+//! scroll-return notice when scrolled up. Right-aligned effort/fast status is drawn on the
+//! same row by `Footer`.
+use super::theme::{ACCENT, GREEN, MUTED};
 use super::{Canvas, Component, Cx};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -12,15 +12,24 @@ use ratatui::widgets::Widget;
 pub struct StatusLine;
 
 impl Component for StatusLine {
-    fn height(&mut self, _width: u16, _cx: &Cx) -> u16 {
-        2
+    fn height(&mut self, _width: u16, cx: &Cx) -> u16 {
+        // Keep one breathing row off the transcript when neither queue nor jobs sits above us.
+        if cx.session.queue.items.is_empty() && cx.session.jobs.is_empty() {
+            2
+        } else {
+            1
+        }
     }
 
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        if area.height == 0 {
+            return;
+        }
         let rect = Rect::new(
             area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
             area.y + area.height - 1,
-            area.width.saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN),
+            area.width
+                .saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN),
             1,
         );
         if let Some(n) = cx.quit_confirm {
@@ -35,14 +44,14 @@ impl Component for StatusLine {
             line.render(rect, canvas.buf);
             return;
         }
-        let line = match &cx.session.turn {
-            _ if cx.scrolled && cx.mouse => Line::styled("↑ Scrolled · click to return", MUTED),
-            _ if cx.scrolled => Line::styled("↑ Scrolled · Alt+↓ to return", MUTED),
-            Some(_) if cx.agent.is_none() => Line::from(vec![
-                Span::styled("  esc to interrupt", DIM),
-                Span::styled(" · ctrl+o details", DIM),
-            ]),
-            _ => Line::default(),
+        let line = if let Some(msg) = cx.toast {
+            Line::styled(msg.to_owned(), GREEN)
+        } else if cx.scrolled && cx.mouse {
+            Line::styled("↑ Scrolled · click to return", MUTED)
+        } else if cx.scrolled {
+            Line::styled("↑ Scrolled · Alt+↓ to return", MUTED)
+        } else {
+            Line::default()
         };
         line.render(rect, canvas.buf);
     }

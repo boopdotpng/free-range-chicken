@@ -1499,11 +1499,21 @@ pub fn head_tail_clip(text: &str, max_bytes: usize) -> String {
     let head_end = floor_char_boundary(text, head_len);
     let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_len));
     let omitted = tail_start.saturating_sub(head_end);
-    format!(
-        "{}\n... [omitted {omitted} bytes] ...\n{}",
-        &text[..head_end],
-        &text[tail_start..]
-    )
+    let total_lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let head_lines = text[..head_end].bytes().filter(|&b| b == b'\n').count() + 1;
+    let omitted_lines = text[head_end..tail_start]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let tail_first_line = (head_lines + omitted_lines).min(total_lines);
+    let marker = if total_lines > 2 && omitted_lines > 0 {
+        format!(
+            "... [showing lines 1–{head_lines} and {tail_first_line}–{total_lines} of {total_lines} · omitted {omitted_lines} lines, {omitted} bytes] ..."
+        )
+    } else {
+        format!("... [omitted {omitted} bytes] ...")
+    };
+    format!("{}\n{marker}\n{}", &text[..head_end], &text[tail_start..])
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

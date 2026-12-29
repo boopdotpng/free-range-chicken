@@ -513,6 +513,34 @@ pub struct ThreadSummary {
     pub modified: SystemTime,
 }
 
+/// Save a concise generated title for a session so `/resume` and window titles reuse it.
+pub fn save_thread_title(home: &Path, session_id: &str, title: &str) -> Result<()> {
+    let clean: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .trim_matches(['"', '\'', '`'])
+        .trim_end_matches('.')
+        .trim()
+        .to_owned();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let dir = home.join("sessions").join(session_id);
+    if dir.is_dir() {
+        fs::write(dir.join("title.txt"), clean)?;
+    }
+    Ok(())
+}
+
+/// Load a saved generated title for a session, if one exists.
+pub fn load_thread_title(home: &Path, session_id: &str) -> Option<String> {
+    let raw = fs::read_to_string(home.join("sessions").join(session_id).join("title.txt")).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
     let (meta, reader) = read_header(&path.join("events.jsonl"))?;
     if meta.subagent
@@ -523,6 +551,10 @@ fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
         return Ok(None);
     }
     let modified = reader.get_ref().metadata()?.modified()?;
+    let saved_title = fs::read_to_string(path.join("title.txt"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     // Stop at the opening user message. Tool outputs can dwarf the rest of a thread.
     for line in reader.lines() {
         let event: serde_json::Value = serde_json::from_str(&line?)?;
@@ -531,16 +563,19 @@ fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
             continue;
         }
         let text = item["text"].as_str().unwrap_or_default();
-        let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        return Ok(Some(ThreadSummary {
-            id: meta.session_id,
-            title: if title.is_empty() && item["audio"].as_array().is_some_and(|a| !a.is_empty()) {
+        let fallback = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = saved_title.unwrap_or_else(|| {
+            if fallback.is_empty() && item["audio"].as_array().is_some_and(|a| !a.is_empty()) {
                 "Voice note".into()
-            } else if title.is_empty() {
+            } else if fallback.is_empty() {
                 "Attached image".into()
             } else {
-                title.chars().take(320).collect()
-            },
+                fallback.chars().take(320).collect()
+            }
+        });
+        return Ok(Some(ThreadSummary {
+            id: meta.session_id,
+            title,
             modified,
         }));
     }

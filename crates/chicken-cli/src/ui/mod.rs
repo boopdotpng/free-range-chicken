@@ -62,6 +62,8 @@ pub struct Cx<'a> {
     pub quit_armed: bool,
     /// When set, user tried to exit while N background tasks (jobs/chicks) are still running.
     pub quit_confirm: Option<usize>,
+    /// Transient notice shown right above the composer's top rule (e.g. `✓ Copied 30 lines`).
+    pub toast: Option<&'a str>,
     pub reduced_motion: bool,
     pub screen_height: u16,
     /// The focused transcript is scrolled away from the bottom.
@@ -176,5 +178,9 @@ pub trait Overlay: Component {
     /// Drawn over the whole screen instead of just the transcript area.
     fn fullscreen(&self) -> bool {
         false
+    }
+    /// Left click (without dragging) while this overlay is open. Default ignores it.
+    fn click(&mut self, _col: u16, _row: u16) -> Outcome {
+        Outcome::Ignored
     }
 }

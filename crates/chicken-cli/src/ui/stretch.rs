@@ -1,21 +1,34 @@
 //! A stretch of tool calls.
 //!
-//! Live, it renders a compact **vertical condensed storyline**: a header with one clock, a
-//! color-coded grain-pip EKG strip, up to four chronological beats (consecutive reads/searches
-//! or repeated failures fold into one row, older beats roll up into `┆ N earlier`), and a
-//! single live bottom row (`└`) that peeks at streaming arguments. Settled, it collapses to
-//! the summary line and the quiet grain-pip trail; clicking the stretch header or pressing
-//! Ctrl+O unfolds every step.
-use super::theme::{ACCENT, CHIP, DIM, FAILED, GREEN, INK, MUTED, RULE, SETTLED, STRAW};
+//! Live, it renders a compact **vertical condensed storyline**: a header with inline grain pips
+//! (carrying a gentle traveling golden highlight) and a single block clock, up to four
+//! chronological beats (consecutive reads/searches or repeated failures fold into one row,
+//! older beats roll up into `┆ N earlier`), and a single live bottom row (`└`) peeking at the
+//! active step. Short completed stretches collapse to a single summary line; longer ones retain
+//! their quiet grain-pip trail, and clicking the header or pressing Ctrl+O unfolds every step.
+use super::theme::{
+    ACCENT, CHIP, DIM, FAILED, GREEN, INK, MUTED, RULE, SETTLED, STRAW, blend, pulse_chick,
+};
 use super::wrap;
 use chicken_view::activity::{StepKind, classify_command};
-use chicken_view::format::{bytes_short, took, took_suffix};
+use chicken_view::format::{took, took_suffix};
 use chicken_view::stretch::{Beat, Step};
-use chicken_view::tuning::{self, FAILED_GLYPH, LIVE_PIP, STORYLINE_BEATS};
+use chicken_view::tuning::{self, FAILED_GLYPH, STORYLINE_BEATS};
 use chicken_view::{AgentStatus, Outcome, Phase, Session, Stretch, Turn};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Max grain pips shown inline on the live `Working` header before rolling older ones into `…`.
+const INLINE_PIPS: usize = 16;
+/// Short settled stretches (<= this many steps) collapse to just their summary line.
+const SHORT_SETTLED_STEPS: usize = 3;
+
+fn anim_epoch(now: Instant) -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(|| now)
+}
 
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
@@ -34,35 +47,46 @@ pub fn layout(
     width: usize,
     expanded: bool,
     now: Instant,
+    reduced_motion: bool,
 ) -> Laid {
     let live = st.live();
     let trouble = live && st.trouble();
     let elapsed = took_suffix(st.elapsed(now).as_millis() as u64);
     let mut lines = Vec::new();
-    let header = if live {
+    let dot = if trouble { FAILED } else { MUTED };
+    if live {
         let n = st.steps.len();
         let s = if n == 1 { "" } else { "s" };
-        format!("Working · {n} step{s}{elapsed}")
+        let mut header = vec![
+            Span::styled("● ", dot),
+            Span::styled("Working", Style::new().fg(INK).add_modifier(Modifier::BOLD)),
+        ];
+        if !st.steps.is_empty() {
+            header.push(Span::raw("  "));
+            header.extend(inline_pips(st, now, reduced_motion));
+        }
+        header.push(Span::styled(format!("  {n} step{s}{elapsed}"), MUTED));
+        lines.extend(indented(header, width));
     } else {
         let name = |id: &str| session.agents.get(id).map(chicken_view::AgentView::chick_title);
-        format!("{}{elapsed}", st.summary_named(&name))
-    };
-    let dot = if trouble { FAILED } else { MUTED };
-    let text = if live {
-        Style::new().fg(INK)
-    } else {
-        Style::new().fg(SETTLED)
-    };
-    lines.extend(indented(
-        vec![Span::styled("● ", dot), Span::styled(header, text)],
-        width,
-    ));
-    lines.push(strip(st, width));
+        let header = format!("{}{elapsed}", st.summary_named(&name));
+        lines.extend(indented(
+            vec![Span::styled("● ", dot), Span::styled(header, SETTLED)],
+            width,
+        ));
+        // Collapse short completed activities completely; keep the trail for longer runs or Ctrl+O.
+        if expanded || st.steps.len() > SHORT_SETTLED_STEPS {
+            lines.push(strip(st, width));
+        }
+    }
     if expanded {
         lines.push(legend(width));
         lines.extend(steps(st, width, now));
+        // Avoid duplicating the live step already listed in `steps()`; only show `now_line` when
+        // between steps (e.g. thinking/waiting).
         if live
             && open
+            && st.current().is_none()
             && let Some(turn) = &session.turn
         {
             lines.push(now_line(st, turn, trouble, width, now));
@@ -84,7 +108,7 @@ pub fn layout(
             lines.push(now_line(st, turn, trouble, width, now));
         }
     }
-    let kids = children(st, session, width, now);
+    let kids = children(st, session, width, now, reduced_motion);
     let base = lines.len();
     let agents = kids.agents.into_iter().map(|(r, id)| (base + r, id)).collect();
     let jobs = kids.jobs.into_iter().map(|(r, id)| (base + r, id)).collect();
@@ -110,9 +134,71 @@ fn indented(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Color-coded grain-pip EKG: one uniform-width pip per step, oldest on the left, newest on
-/// the right. Quiet dim dots for exploration, straw for edits, meadow for passing tests/builds,
-/// sky diamonds for chicks/messages, comb red for failures, and a single breathing yolk tip.
+/// Semantic glyph & base color for a completed step pip.
+fn step_pip(step: &Step) -> (char, ratatui::style::Color) {
+    if step.failed() {
+        (FAILED_GLYPH, FAILED)
+    } else if step.live() {
+        ('●', ACCENT)
+    } else {
+        let kind = step.kind();
+        let color = match kind {
+            StepKind::Read | StepKind::Search => DIM,
+            StepKind::Edit => STRAW,
+            StepKind::Agent | StepKind::Message => CHIP,
+            StepKind::Run if is_check_command(step) => GREEN,
+            StepKind::Run | StepKind::Mcp | StepKind::Wait | StepKind::Other => MUTED,
+        };
+        (tuning::glyph(kind), color)
+    }
+}
+
+/// Inline grain pips on the live `Working` header: preserves each completed step's semantic
+/// color while sweeping a gentle traveling golden highlight across the most recent pips,
+/// followed by a calm pause.
+fn inline_pips(st: &Stretch, now: Instant, reduced_motion: bool) -> Vec<Span<'static>> {
+    let total = st.steps.len();
+    let skip = total.saturating_sub(INLINE_PIPS);
+    let mut spans = Vec::new();
+    if skip > 0 {
+        spans.push(Span::styled("…", DIM));
+    }
+    let slice = &st.steps[skip..];
+    let len = slice.len();
+    // Sweep across the last up-to-6 pips over 720ms, then pause 1180ms (1900ms total cycle).
+    let wave_pos: Option<f64> = if reduced_motion || st.trouble() || len == 0 {
+        None
+    } else {
+        let ms = now.saturating_duration_since(anim_epoch(now)).as_millis() % 1900;
+        if ms < 720 {
+            let window = len.min(6) as f64;
+            let start = len as f64 - window;
+            Some(start + (ms as f64 / 720.0) * window)
+        } else {
+            None
+        }
+    };
+    for (i, step) in slice.iter().enumerate() {
+        let (c, base) = step_pip(step);
+        let color = if !step.failed()
+            && let Some(pos) = wave_pos
+        {
+            let dist = (i as f64 - pos).abs();
+            if dist < 1.6 {
+                let k = 0.5 * (1.0 + (dist / 1.6 * std::f64::consts::PI).cos());
+                blend(base, ACCENT, k * 0.65)
+            } else {
+                base
+            }
+        } else {
+            base
+        };
+        spans.push(Span::styled(c.to_string(), Style::new().fg(color)));
+    }
+    spans
+}
+
+/// Settled / expanded grain-pip EKG strip for longer stretches.
 fn strip(st: &Stretch, width: usize) -> Line<'static> {
     let avail = width.saturating_sub(2).max(2);
     let skip = st.steps.len().saturating_sub(avail);
@@ -122,22 +208,7 @@ fn strip(st: &Stretch, width: usize) -> Line<'static> {
     }
     let skip = if skip > 0 { skip + 1 } else { 0 };
     for step in st.steps.iter().skip(skip) {
-        let (c, color) = if step.failed() {
-            (FAILED_GLYPH, FAILED)
-        } else if step.live() {
-            // Steady hollow ring in straw so only the header dot breathes (no duplicate yellow blobs).
-            (LIVE_PIP, STRAW)
-        } else {
-            let kind = step.kind();
-            let color = match kind {
-                StepKind::Read | StepKind::Search => DIM,
-                StepKind::Edit => STRAW,
-                StepKind::Agent | StepKind::Message => CHIP,
-                StepKind::Run if is_check_command(step) => GREEN,
-                StepKind::Run | StepKind::Mcp | StepKind::Wait | StepKind::Other => MUTED,
-            };
-            (tuning::glyph(kind), color)
-        };
+        let (c, color) = step_pip(step);
         spans.push(Span::styled(c.to_string(), Style::new().fg(color)));
     }
     Line::from(spans)
@@ -271,11 +342,10 @@ fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Ve
 }
 
 /// The bottom live row (`└`) of an open stretch: shows the exact active step, peeking at
-/// streaming targets and byte counts while the model writes arguments.
+/// streaming targets while the model writes arguments. The header carries the block's one clock.
 fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant) -> Line<'static> {
     let mut spans = vec![Span::styled("  └ ", ACCENT)];
     let live_step = st.current();
-    let single_step = st.steps.len() <= 1;
 
     if let Some(step) = live_step {
         match step.outcome {
@@ -305,14 +375,6 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                 if running_others > 0 {
                     spans.push(Span::styled(format!(" +{running_others}"), DIM));
                 }
-                // Avoid repeating the exact same clock already shown on a 1-step header.
-                if !single_step {
-                    let from = step.run_started.unwrap_or(step.started);
-                    let ms = now.saturating_duration_since(from).as_millis() as u64;
-                    if let Some(t) = took(ms) {
-                        spans.push(Span::styled(format!(" · {t}"), DIM));
-                    }
-                }
             }
             Outcome::Writing => {
                 spans.push(Span::styled(format!("{:<7} ", "writing"), ACCENT));
@@ -337,22 +399,13 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                 } else {
                     spans.push(Span::styled(kind_noun, MUTED));
                 }
-                if step.written >= 100 {
-                    spans.push(Span::styled(format!(" · {}", bytes_short(step.written)), DIM));
-                }
-                if !single_step {
-                    let ms = now.saturating_duration_since(step.started).as_millis() as u64;
-                    if let Some(t) = took(ms) {
-                        spans.push(Span::styled(format!(" · {t}"), DIM));
-                    }
-                }
             }
             _ => {
-                spans.extend(phase_spans(turn, None, now));
+                spans.extend(phase_spans(turn, now));
             }
         }
     } else {
-        spans.extend(phase_spans(turn, None, now));
+        spans.extend(phase_spans(turn, now));
     }
 
     if trouble {
@@ -361,24 +414,18 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
     Line::from(wrap::truncate(spans, width))
 }
 
-/// `writing · 340 B · 6s`, shared with the status line.
-pub fn phase_spans(turn: &Turn, written: Option<usize>, now: Instant) -> Vec<Span<'static>> {
+/// `writing · 6s`, shared with the inline transcript phase line.
+pub fn phase_spans(turn: &Turn, now: Instant) -> Vec<Span<'static>> {
     let label = match turn.shown {
-        Phase::Waiting => "waiting".to_owned(),
-        Phase::Thinking => "thinking".to_owned(),
-        Phase::Writing => "writing".to_owned(),
-        Phase::Calling(kind) => {
-            let mut s = tuning::writing(kind).to_owned();
-            if let Some(n) = written.filter(|n| *n >= 100) {
-                s.push_str(&format!(" · {}", bytes_short(n)));
-            }
-            s
-        }
-        Phase::Running(kind) => tuning::doing(kind).to_owned(),
-        Phase::Compacting => "compacting".to_owned(),
+        Phase::Waiting => "waiting",
+        Phase::Thinking => "thinking",
+        Phase::Writing => "writing",
+        Phase::Calling(kind) => tuning::writing(kind),
+        Phase::Running(kind) => tuning::doing(kind),
+        Phase::Compacting => "compacting",
     };
     let held = took_suffix(now.saturating_duration_since(turn.shown_since).as_millis() as u64);
-    vec![Span::styled(label, MUTED), Span::styled(held, DIM)]
+    vec![Span::styled(label.to_owned(), MUTED), Span::styled(held, DIM)]
 }
 
 /// Ctrl+O / unfolded stretch: what the grain pips mean.
@@ -462,9 +509,12 @@ fn steps(st: &Stretch, width: usize, now: Instant) -> Vec<Line<'static>> {
             }
         }
         row.push(Span::styled(format!("  {status}"), status_color));
-        let suffix = took_suffix(ms);
-        if !suffix.is_empty() {
-            row.push(Span::styled(suffix, DIM));
+        // Only show per-step duration on settled steps; the header carries the live block clock.
+        if !step.live() {
+            let suffix = took_suffix(ms);
+            if !suffix.is_empty() {
+                row.push(Span::styled(suffix, DIM));
+            }
         }
         if step.job.is_some() {
             row.push(Span::styled(format!(" {}", tuning::BACKGROUND_NOTE), DIM));
@@ -488,10 +538,17 @@ struct Children {
 }
 
 /// Subagents (named chicks) and background jobs started in this stretch, one compact line each.
-fn children(st: &Stretch, session: &Session, width: usize, now: Instant) -> Children {
+fn children(
+    st: &Stretch,
+    session: &Session,
+    width: usize,
+    now: Instant,
+    reduced_motion: bool,
+) -> Children {
     let mut out = Vec::new();
     let mut rows = Vec::new();
     let mut job_rows = Vec::new();
+    let chick_dot = pulse_chick(anim_epoch(now), now, reduced_motion);
     for id in &st.agents {
         let Some(agent) = session.agents.get(id) else {
             continue;
@@ -504,13 +561,22 @@ fn children(st: &Stretch, session: &Session, width: usize, now: Instant) -> Chil
             (AgentStatus::Failed(e), _) => rest.push_str(&format!(" · failed: {e}")),
             (s, _) => rest.push_str(&format!(" · {}", s.label())),
         }
+        if matches!(status, AgentStatus::Running)
+            && let Some(turn) = &agent.session.turn
+        {
+            let ms = now.saturating_duration_since(turn.shown_since).as_millis() as u64;
+            rest.push_str(&took_suffix(ms));
+        }
         let (name_color, rest_color) = if matches!(status, AgentStatus::Failed(_)) {
             (FAILED, FAILED)
         } else {
             (CHIP, MUTED)
         };
         rows.push((out.len(), id.clone()));
-        let lead = if st.live() {
+        // Running background chicks inherit a breathing heartbeat even after the parent settles.
+        let lead = if matches!(status, AgentStatus::Running) {
+            Span::styled("  ◆ ", chick_dot)
+        } else if st.live() {
             Span::styled("  ◆ ", CHIP)
         } else {
             Span::styled("  └ ", RULE)
