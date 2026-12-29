@@ -390,6 +390,18 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
             Tone::Error,
         )),
         UserSource::Context if text.starts_with("<agent>\n") => None,
+        UserSource::Context if text == chicken_core::engine::YOLO_ENABLED_NOTICE => {
+            Some(Block::Divider {
+                text: "yolo on · credential fence off".into(),
+                detail: String::new(),
+            })
+        }
+        UserSource::Context if text == chicken_core::engine::YOLO_DISABLED_NOTICE => {
+            Some(Block::Divider {
+                text: "yolo off · credential fence on".into(),
+                detail: String::new(),
+            })
+        }
         UserSource::Context | UserSource::Legacy => {
             let Some(path) = previous_transcript(text) else {
                 return Some(Block::User(clean(text)));
@@ -1071,6 +1083,15 @@ impl Session {
                     let text = crate::models::applied_note(model, *context_window);
                     self.push(Block::Divider { text, detail: String::new() }, true);
                 }
+            }
+            FenceChanged { yolo } => {
+                self.end_prose(now);
+                let text = if *yolo {
+                    "yolo on · credential fence off"
+                } else {
+                    "yolo off · credential fence on"
+                };
+                self.push(Block::Divider { text: text.into(), detail: String::new() }, true);
             }
             QuestionRequested { .. } => {
                 self.end_prose(now);

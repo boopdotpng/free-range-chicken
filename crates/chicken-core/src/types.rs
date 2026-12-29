@@ -618,6 +618,10 @@ pub enum AgentEvent {
         model: String,
         context_window: u64,
     },
+    /// The local credential fence toggled mid-session (`/yolo on|off`).
+    FenceChanged {
+        yolo: bool,
+    },
     /// The next request would pass the context ceiling, so the turn stopped before sending.
     ContextFull {
         estimated_tokens: u64,

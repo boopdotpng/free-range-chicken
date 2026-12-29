@@ -821,3 +821,54 @@ fn restores_persisted_question_blocks_on_resume() {
     s.restore(&history);
     assert_eq!(labels(&s), ["U: ask me", "Q: Storage=SQLite", "Q: unanswered"]);
 }
+
+#[test]
+fn yolo_fence_transitions_render_as_dividers_live_and_on_restore() {
+    use chicken_core::engine::{YOLO_DISABLED_NOTICE, YOLO_ENABLED_NOTICE};
+    use chicken_core::types::{HistoryItem, UserSource};
+
+    let mut live = Session::new();
+    live.apply(&AgentEvent::FenceChanged { yolo: true });
+    live.apply(&AgentEvent::FenceChanged { yolo: false });
+    assert_eq!(
+        labels(&live),
+        [
+            "D: yolo on · credential fence off",
+            "D: yolo off · credential fence on",
+        ]
+    );
+
+    let history = vec![
+        HistoryItem::User {
+            source: UserSource::Context,
+            text: YOLO_ENABLED_NOTICE.into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![],
+        },
+        HistoryItem::User {
+            source: UserSource::Human,
+            text: "retry".into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![],
+        },
+        HistoryItem::User {
+            source: UserSource::Context,
+            text: YOLO_DISABLED_NOTICE.into(),
+            images: vec![],
+            audio: vec![],
+            questions: vec![],
+        },
+    ];
+    let mut restored = Session::new();
+    restored.restore(&history);
+    assert_eq!(
+        labels(&restored),
+        [
+            "D: yolo on · credential fence off",
+            "U: retry",
+            "D: yolo off · credential fence on",
+        ]
+    );
+}

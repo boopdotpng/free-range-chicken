@@ -136,6 +136,12 @@ impl InboxItem {
     }
 }
 
+/// Facts appended to history when the user toggles `/yolo` mid-session, in the same
+/// `<tag>key: value</tag>` shape as the other context facts. They state what changed, not
+/// what to do about it.
+pub const YOLO_ENABLED_NOTICE: &str = "<environment_update>\ncredential_fence: off (the user ran /yolo)\napplies_to: this session and its subagents\n</environment_update>";
+pub const YOLO_DISABLED_NOTICE: &str = "<environment_update>\ncredential_fence: on (the user turned /yolo off)\napplies_to: this session and its subagents\n</environment_update>";
+
 /// What woke an idle engine: finished background jobs, subagent mail, question answers, or loops.
 #[derive(Debug, Default)]
 pub struct Wakeup {
@@ -300,6 +306,8 @@ struct Shared {
     inbox_seq: Arc<AtomicU64>,
     wake_notify: Arc<Notify>,
     fence: Arc<std::sync::Mutex<FenceMode>>,
+    /// Pending context facts (e.g. `/yolo` transitions) flushed before the next model request.
+    pending_notices: std::sync::Mutex<Vec<String>>,
     /// True once an interactive frontend is attached and able to answer `ask` prompts.
     has_question_ui: AtomicBool,
     question_seq: AtomicU64,
@@ -522,13 +530,54 @@ impl EngineHandle {
         self.shared.fence.lock().unwrap().is_yolo()
     }
 
-    /// Toggle YOLO mode live for this engine and all of its subagents.
+    /// Toggle YOLO mode live for this engine and all of its subagents. A real transition
+    /// queues a context fact so the model knows the fence changed.
     pub fn set_yolo(&self, yolo: bool) {
-        *self.shared.fence.lock().unwrap() = if yolo {
+        let next = if yolo {
             FenceMode::Yolo
         } else {
             FenceMode::Standard
         };
+        let changed = {
+            let mut fence = self.shared.fence.lock().unwrap();
+            if *fence == next {
+                false
+            } else {
+                *fence = next;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let notice = if yolo {
+            YOLO_ENABLED_NOTICE
+        } else {
+            YOLO_DISABLED_NOTICE
+        };
+        self.queue_fence_notice_tree(notice);
+        let _ = self.shared.events_tx.send(AgentEvent::FenceChanged { yolo });
+    }
+
+    fn queue_fence_notice_tree(&self, notice: &str) {
+        {
+            let mut pending = self.shared.pending_notices.lock().unwrap();
+            // Coalesce an undelivered prior fence notice so rapid toggles don't pile up.
+            pending.retain(|n| n != YOLO_ENABLED_NOTICE && n != YOLO_DISABLED_NOTICE);
+            pending.push(notice.to_owned());
+        }
+        self.shared.wake_notify.notify_waiters();
+        let children: Vec<EngineHandle> = self
+            .shared
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .map(|a| a.handle.clone())
+            .collect();
+        for child in children {
+            child.queue_fence_notice_tree(notice);
+        }
     }
 
     /// Tell the engine an interactive UI is listening for `AgentEvent::QuestionRequested`.
@@ -793,6 +842,7 @@ impl Engine {
             inbox_seq: Arc::new(AtomicU64::new(0)),
             wake_notify: Arc::new(Notify::new()),
             fence: fence_cell.clone(),
+            pending_notices: std::sync::Mutex::default(),
             has_question_ui: AtomicBool::new(false),
             question_seq: AtomicU64::new(0),
             question_done_seq: AtomicU64::new(0),
@@ -1217,6 +1267,7 @@ impl Engine {
             UserSource::Human
         };
         let questions = std::mem::take(&mut self.next_turn_questions);
+        self.flush_pending_notices().await;
         self.push(HistoryItem::User {
             source,
             text: text.to_string(),
@@ -1233,6 +1284,7 @@ impl Engine {
         let mut cancelled: bool;
 
         loop {
+            self.flush_pending_notices().await;
             self.maybe_compact(false).await;
             let estimate = self.estimated_next_input();
             if estimate >= self.ceiling() && self.past_ceiling == PastCeiling::No {
@@ -1350,6 +1402,14 @@ impl Engine {
         }
 
         Ok((final_text, cancelled, false))
+    }
+
+    async fn flush_pending_notices(&mut self) {
+        let notices = std::mem::take(&mut *self.shared.pending_notices.lock().unwrap());
+        for text in notices {
+            self.push(HistoryItem::notice(UserSource::Context, text))
+                .await;
+        }
     }
 
     async fn record_user_words(&self, text: &str) {

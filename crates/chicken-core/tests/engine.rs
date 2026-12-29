@@ -1603,6 +1603,7 @@ async fn standard_fence_blocks_protected_paths_while_allowing_tmpdir_and_live_yo
         vec![text("done")],
         vec![call("read", json!({"path": auth_path.display().to_string()}))],
         vec![text("yolo ok")],
+        vec![text("fenced again")],
     ]);
     let opts = options(&dir, &model);
     let (mut eng, handle, _ev) = Engine::new(opts).await.unwrap();
@@ -1622,13 +1623,33 @@ async fn standard_fence_blocks_protected_paths_while_allowing_tmpdir_and_live_yo
     );
     assert!(outs[2].contains("tmp_ok"), "TMPDIR must remain usable: {}", outs[2]);
 
-    // Toggling `/yolo` mid-session takes effect immediately without restarting the engine.
+    // Toggling `/yolo` mid-session takes effect immediately without restarting the engine,
+    // and queues a context fact on both transitions (with no-op toggles ignored).
     assert!(!handle.yolo());
+    handle.set_yolo(false); // no-op: no notice
     handle.set_yolo(true);
     assert!(handle.yolo());
     eng.run_turn("probe yolo", vec![]).await.unwrap();
     let outs = tool_outputs(eng.history());
     assert!(outs[3].contains("TOP_SECRET"), "yolo mode should allow read: {}", outs[3]);
+    let req_texts = user_texts(&model.requests()[2]);
+    assert!(
+        req_texts
+            .iter()
+            .any(|t| *t == chicken_core::engine::YOLO_ENABLED_NOTICE),
+        "enabling /yolo must inject a context fact: {req_texts:?}"
+    );
+
+    handle.set_yolo(false);
+    assert!(!handle.yolo());
+    eng.run_turn("probe fenced again", vec![]).await.unwrap();
+    let req_texts = user_texts(&model.requests()[4]);
+    assert!(
+        req_texts
+            .iter()
+            .any(|t| *t == chicken_core::engine::YOLO_DISABLED_NOTICE),
+        "disabling /yolo must inject a context fact: {req_texts:?}"
+    );
 }
 
 #[tokio::test]
