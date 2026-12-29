@@ -368,8 +368,7 @@ impl AgentView {
 /// `cargo test finished · 8s`, `pytest failed · exit 2 · 12s`: a background command named by
 /// what it runs, never just "background command".
 pub fn job_row(command: &str, exit_code: Option<i32>, duration_ms: u64) -> String {
-    let (_, name) = activity::classify_command(command);
-    let name = if name.is_empty() { one_line(command, 40) } else { name };
+    let name = one_line(&activity::command_line(command), 40);
     let mut text = match crate::format::exit_status(exit_code) {
         None => format!("{name} finished"),
         Some(status) => format!("{name} failed · {status}"),
@@ -1213,9 +1212,10 @@ impl Session {
         let mut command = None;
         let (shown_kind, shown) = match (kind, target.as_deref()) {
             (StepKind::Run, Some(raw)) => {
-                let (kind, name, tidy) = activity::describe_command(raw);
-                command = Some(tidy);
-                (kind, name)
+                let line = activity::command_line(raw);
+                let name = one_line(&line, activity::COMMAND_NAME_CHARS);
+                command = Some(line);
+                (StepKind::Run, name)
             }
             (k, Some(t)) => (k, activity::short_target(k, t)),
             (k, None) => (k, String::new()),

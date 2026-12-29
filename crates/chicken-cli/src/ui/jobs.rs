@@ -3,7 +3,7 @@
 use super::theme::{accent, dim, ink, muted, rule};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
-use chicken_view::activity::classify_command;
+use chicken_view::activity::command_line;
 use chicken_view::format::{clean, one_line, took_suffix};
 use chicken_view::tuning::JOB_GLYPH;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -102,12 +102,7 @@ impl Component for JobLog {
 
         self.selected = self.selected.min(jobs.len() - 1);
         let job = &jobs[self.selected];
-        let (_, name) = classify_command(&job.command);
-        let name = if name.is_empty() {
-            job.command.split_whitespace().next().unwrap_or("command").to_owned()
-        } else {
-            name
-        };
+        let name = command_line(&job.command);
         let ms = cx.now.saturating_duration_since(job.since).as_millis() as u64;
         let count_tag = if jobs.len() > 1 {
             format!(" ({}/{})", self.selected + 1, jobs.len())

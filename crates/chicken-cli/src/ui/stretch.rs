@@ -293,33 +293,13 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// Human-readable block header for a shell command: prefers the model's explicit `description`
-/// (e.g. `"Run all workspace tests"`), falling back to a concise inferred label (`"Ran tests"`,
-/// `"Ran cargo clippy"`, `"Ran git status"`).
-fn bash_block_label(
-    description: Option<&str>,
-    targets: &[String],
-    test_check: bool,
-    is_live: bool,
-) -> String {
-    if let Some(desc) = description.map(str::trim).filter(|d| !d.is_empty()) {
-        return desc.to_owned();
-    }
-    if test_check {
-        return if is_live { "Running tests" } else { "Ran tests" }.into();
-    }
-    if let Some(first) = targets.first().filter(|t| !t.is_empty()) {
-        return if is_live {
-            format!("Running {first}")
-        } else {
-            format!("Ran {first}")
-        };
-    }
-    if is_live {
-        "Running shell command".into()
-    } else {
-        "Ran shell command".into()
-    }
+/// Header for a shell command block: the model's label, if it gave one.
+fn bash_block_label(description: Option<&str>) -> String {
+    description
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or("Shell command")
+        .to_owned()
 }
 
 /// Clean human summary of an exploration beat (reads + searches).
@@ -565,12 +545,7 @@ fn beat_lines(
             }
             return out;
         }
-        let label = bash_block_label(
-            beat.description.as_deref(),
-            &beat.targets,
-            beat.test_check,
-            is_live,
-        );
+        let label = bash_block_label(beat.description.as_deref());
         header.push(Span::styled(label, bold(title_color)));
         header.extend(tail);
         let mut out = vec![Line::from(wrap::truncate(header, width))];
@@ -902,12 +877,7 @@ fn now_lines(
             header.push(Span::styled(one_line(c, cmd_room), ink()));
             None
         } else {
-            let label = bash_block_label(
-                step.description.as_deref(),
-                &step.targets,
-                step.is_test_check(),
-                true,
-            );
+            let label = bash_block_label(step.description.as_deref());
             header.push(Span::styled(label, bold(ink())));
             cmd
         };

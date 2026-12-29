@@ -115,17 +115,17 @@ fn calls_between_prose_form_one_stretch_matched_by_call_id() {
         labels(&s),
         [
             "A: Looking. ",
-            "[Ran cargo test ✗ exit 101 · explored 1 file, 1 search]",
+            "[Ran cargo test -p x ✗ exit 101, rg -n foo ✓ · read lib.rs]",
             "A: Found it. ",
             "[Edited a file]"
         ]
     );
     let st = stretch(&s, 1);
     assert!(!st.live(), "prose closed it");
-    assert_eq!(st.steps[0].targets, ["cargo test"]);
+    assert_eq!(st.steps[0].targets, ["cargo test -p x"]);
     assert_eq!(st.steps[0].reason(), Some("exit 101"));
     assert_eq!(st.steps[1].targets, ["lib.rs"]);
-    assert_eq!(st.steps[2].kind(), StepKind::Search, "rg counts as a search");
+    assert_eq!(st.steps[2].kind(), StepKind::Run, "commands are not parsed");
     assert!(stretch(&s, 3).live());
     assert_eq!(stretch(&s, 3).steps[0].outcome, Outcome::Writing);
 }
@@ -171,12 +171,13 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
     s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
     assert_eq!(stretch(&s, 0).current().unwrap().outcome, Outcome::Running);
 
-    let mut s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > "#)]);
-    assert_eq!(stretch(&s, 0).current().unwrap().preview_target.as_deref(), Some("cat"));
-    s.apply(&ev(delta("c", r#"src/a.rs <<'EOF'\n"#)));
+    // A command is never parsed: it is named by the model's label once that has arrived.
+    let mut s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > src/a.rs"#)]);
+    assert_eq!(stretch(&s, 0).current().unwrap().preview_target, None);
+    s.apply(&ev(delta("c", r#" <<'EOF'\nx\nEOF","description":"Write a.rs"}"#)));
     let step = stretch(&s, 0).current().unwrap();
-    assert_eq!(step.kind(), StepKind::Edit);
-    assert_eq!(step.preview_target.as_deref(), Some("a.rs"));
+    assert_eq!(step.kind(), StepKind::Run);
+    assert_eq!(step.preview_target.as_deref(), Some("Write a.rs"));
 }
 
 #[test]
@@ -259,7 +260,7 @@ fn interrupted_turn_marks_open_steps() {
     ]);
     assert_eq!(
         labels(&s),
-        ["[Ran sleep ✗ interrupted]", "N: Interrupted"]
+        ["[Ran sleep 9 ✗ interrupted]", "N: Interrupted"]
     );
     assert_eq!(stretch(&s, 0).steps[0].reason(), Some("interrupted"));
     assert!(matches!(s.items[1].block, Block::Note(_, Tone::Muted)));
@@ -491,9 +492,9 @@ fn restore_rebuilds_stretches_with_targets() {
     assert_eq!(s.restore(&history), 1);
     assert_eq!(
         labels(&s),
-        ["U: look", "I: [Image #1]", "[Ran bench.py · read main.rs]", "A: Done."]
+        ["U: look", "I: [Image #1]", "[Ran python3 bench.py · read main.rs]", "A: Done."]
     );
-    assert_eq!(stretch(&s, 2).steps[1].targets, ["bench.py"]);
+    assert_eq!(stretch(&s, 2).steps[1].targets, ["python3 bench.py"]);
     assert_eq!(
         s.image(Some("[Image #1]")).unwrap().path.to_str(),
         Some("/s/a.png")
@@ -632,32 +633,6 @@ fn reasoning_summaries_are_never_shown_but_thinking_is() {
 }
 
 #[test]
-fn an_empty_search_is_an_answer_not_a_failure() {
-    let mut events = Vec::new();
-    for i in 0..3 {
-        let (c, a) = (format!("c{i}"), format!("a{i}"));
-        events.push(call(&c, "bash"));
-        events.push(start(&a, &c, "bash", Some("cd /x && rg -n \"old name\" src"), false));
-        events.push(finish(&a, "bash", false, "`cd /x && rg` exited 1", ""));
-    }
-    let s = replay(&events);
-    let st = stretch(&s, 0);
-    assert!(st.steps.iter().all(|s| s.no_match && !s.failed()));
-    assert!(!st.trouble());
-    assert_eq!(st.steps[0].command.as_deref(), Some("rg -n \"old name\" src"));
-    assert_eq!(st.beats(true).len(), 1);
-    // A real error (exit 2, or anything on stderr) still is one.
-    for (settled, detail) in [("`rg` exited 2", ""), ("`rg` exited 1", "[stderr]\nbad regex")] {
-        let s = replay(&[
-            call("c", "bash"),
-            start("a", "c", "bash", Some("rg x"), false),
-            finish("a", "bash", false, settled, detail),
-        ]);
-        assert!(stretch(&s, 0).steps[0].failed(), "{settled} {detail}");
-    }
-}
-
-#[test]
 fn prose_knows_its_voice_and_warms_up_briefly() {
     let said = |phase: &str, t: &str| json!({"type": "text_delta", "phase": phase, "delta": t});
     let t0 = Instant::now();
@@ -709,7 +684,7 @@ fn a_job_that_wakes_the_model_gets_one_compact_row() {
         inbox: vec![],
         loops: vec![],
     });
-    assert_eq!(labels(&s), ["B: cargo test finished · 8s", "B: pytest failed · exit 2"]);
+    assert_eq!(labels(&s), ["B: cargo test --all finished · 8s", "B: pytest -x tests/ failed · exit 2"]);
 }
 
 #[test]

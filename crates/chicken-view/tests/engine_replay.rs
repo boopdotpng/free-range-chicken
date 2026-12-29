@@ -115,7 +115,7 @@ async fn real_run_reduces_to_the_expected_timeline() {
         [
             "U: go",
             "A: Reading both files. ",
-            "[Ran false ✗ exit 1, true · read a.txt, b.txt · started 1 agent]",
+            "[Ran false ✗ exit 1, true ✓ · read a.txt, b.txt · started 1 agent]",
             "A: **All done.**",
         ]
     );

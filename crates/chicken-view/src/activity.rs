@@ -1,5 +1,5 @@
-//! What kind of step a tool call is, and the short targets shown for it. Targets are file or
-//! script names, never commands, patches or output.
+//! What kind of step a tool call is, from the tool's name, and the short targets shown for it.
+//! Shell commands are not parsed: a `bash` step is named by the model's own label.
 pub use crate::format::{file_name, one_line};
 use chicken_core::types::ActivityCategory;
 use serde_json::Value;
@@ -51,793 +51,6 @@ impl StepKind {
     }
 }
 
-/// Programs that search files/text.
-const SEARCHERS: [&str; 6] = ["rg", "grep", "ag", "fd", "find", "git grep"];
-/// Programs that read files or list directories.
-const READERS: [&str; 8] = ["cat", "head", "tail", "sed", "wc", "nl", "ls", "tree"];
-/// Shell preamble / control commands skipped when looking for the substantive command.
-const BOILERPLATE: [&str; 22] = [
-    "cd", "pwd", "export", "set", "unset", "local", "echo", "printf", "sleep", "mktemp", "mkdir",
-    "true", "false", "date", "which", "break", "continue", "[", "[[", ":", ".", "source",
-];
-/// Runners whose first file argument names what runs: `python x.py` shows `x.py`.
-const RUNNERS: [&str; 12] = [
-    "python", "python3", "node", "bash", "sh", "zsh", "uv", "ruby", "deno", "bun", "tsx", "perl",
-];
-/// Tools whose subcommand says what ran: `cargo test`, `git status`.
-const SUBCOMMANDS: [&str; 11] = [
-    "cargo", "git", "npm", "pnpm", "yarn", "go", "make", "docker", "uv", "gh", "tmux",
-];
-
-/// Split a shell command into top-level segments separated by `;`, `&&`, `||`, or newlines,
-/// respecting quotes and `$(...)` nesting.
-fn split_segments(command: &str) -> Vec<&str> {
-    let bytes = command.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut quote: Option<u8> = None;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'\\' if i + 1 < bytes.len() => {
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b';' | b'\n' if depth == 0 => {
-                let seg = command[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                start = i + 1;
-            }
-            b'&' | b'|' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b => {
-                let seg = command[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                i += 2;
-                start = i;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let tail = command[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-/// Tokenize a shell segment into words, keeping quoted strings and `$(...)` intact so
-/// `d=$(mktemp -d ...)` stays a single assignment token rather than splitting into `-d`.
-fn shell_words(seg: &str) -> Vec<&str> {
-    let bytes = seg.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        let mut quote: Option<u8> = None;
-        let mut depth = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'\'' | b'"' => quote = Some(b),
-                b'\\' if i + 1 < bytes.len() => {
-                    i += 2;
-                    continue;
-                }
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b if b.is_ascii_whitespace() && depth == 0 => break,
-                _ => {}
-            }
-            i += 1;
-        }
-        out.push(&seg[start..i]);
-    }
-    out
-}
-
-fn is_env_assign(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Strip shell loop/conditional keyword prefixes (`do`, `then`, `else`, `done`, `fi`,
-/// `for x in ...` preamble) from a segment's word list.
-fn strip_shell_keywords(mut words: Vec<&str>) -> Vec<&str> {
-    loop {
-        while words.first().is_some_and(|w| is_env_assign(w)) {
-            words.remove(0);
-        }
-        match words.first().copied() {
-            Some("do" | "then" | "else" | "!" | "time" | "env") => {
-                words.remove(0);
-            }
-            Some("for" | "while" | "until" | "if" | "elif") => {
-                // Skip header up to `do`/`then` if it sits in the same segment; otherwise empty.
-                if let Some(pos) = words.iter().position(|w| matches!(*w, "do" | "then")) {
-                    words.drain(..=pos);
-                } else {
-                    words.clear();
-                }
-            }
-            _ => break,
-        }
-    }
-    words
-}
-
-/// Extract a file target written by shell redirection (`> file`, `>> file`, `>$d/file`,
-/// or `tee file`), ignoring `/dev/null` and fd duplications like `2>&1`.
-fn redirect_write_target(words: &[&str], program: &str) -> Option<String> {
-    let clean_target = |raw: &str| -> Option<String> {
-        let t = raw.trim_matches(['\'', '"']);
-        if t.is_empty()
-            || t.starts_with('&')
-            || t == "/dev/null"
-            || t.starts_with('-')
-            || t.contains(char::is_whitespace)
-        {
-            return None;
-        }
-        let name = file_name(t);
-        (!name.is_empty() && !name.chars().all(|c| c == '.')).then_some(name)
-    };
-    if program == "tee" {
-        return words[1..].iter().find_map(|w| clean_target(w));
-    }
-    let mut i = 1;
-    while i < words.len() {
-        let w = words[i];
-        if matches!(w, ">" | ">>" | "1>" | "1>>") {
-            if let Some(next) = words.get(i + 1)
-                && let Some(name) = clean_target(next)
-            {
-                return Some(name);
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(rest) = w
-            .strip_prefix(">>")
-            .or_else(|| w.strip_prefix("1>>"))
-            .or_else(|| w.strip_prefix('>'))
-            .or_else(|| w.strip_prefix("1>"))
-            && let Some(name) = clean_target(rest)
-        {
-            return Some(name);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Return the first command before a single unquoted pipe `|` (ignoring `||` and pipes inside
-/// quotes or `$(...)`), so both `cat a.rs | head` and `cat a.rs|head` keep `a.rs` clean.
-fn first_pipe_segment(seg: &str) -> &str {
-    let bytes = seg.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'\\' if i + 1 < bytes.len() => {
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'|' if depth == 0 => {
-                if bytes.get(i + 1) == Some(&b'|') {
-                    i += 2;
-                    continue;
-                }
-                return seg[..i].trim();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    seg
-}
-
-/// Setup / cleanup commands that shouldn't overshadow a substantive follow-up like `cargo test`.
-const SETUP_COMMANDS: [&str; 10] = [
-    "rm", "mv", "cp", "touch", "chmod", "chown", "ln", "kill", "pkill", "wait",
-];
-/// Python `-m <module>` modules worth naming directly (e.g. `python3 -m pytest` → `pytest`).
-const PYTHON_MODULES: [&str; 10] = [
-    "pytest", "unittest", "mypy", "ruff", "flake8", "black", "pip", "venv", "http.server", "json.tool",
-];
-/// Flags of search tools that take a value, so the value isn't mistaken for the pattern.
-const SEARCH_VALUE_FLAGS: [&str; 25] = [
-    "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-j", "-M", "-f", "--glob", "--iglob", "--type",
-    "--type-not", "--max-count", "--context", "--file", "--color", "--exclude-dir", "--exclude",
-    "--include", "--encoding", "-L", "--sort", "--sortr",
-];
-/// `fd` spells its flags differently (`-e rs` is an extension there, a pattern in grep).
-const FD_VALUE_FLAGS: [&str; 6] = ["-e", "-t", "-d", "-E", "-x", "-X"];
-
-/// What a search command looks for: `rg -n "fn layout" src` is `fn layout`. Empty when there is
-/// no pattern (`rg --files`).
-fn search_pattern(program: &str, args: &[&str]) -> String {
-    let show = |w: &str| one_line(w.trim_matches(['\'', '"']), 40);
-    if program == "find" {
-        return args
-            .iter()
-            .position(|w| matches!(*w, "-name" | "-iname" | "-path" | "-ipath" | "-regex"))
-            .and_then(|i| args.get(i + 1))
-            .map(|w| show(w))
-            .unwrap_or_default();
-    }
-    let mut it = args.iter();
-    while let Some(&w) = it.next() {
-        if w == "--files" {
-            return String::new();
-        }
-        if w == "--" {
-            return it.next().map(|w| show(w)).unwrap_or_default();
-        }
-        if !w.starts_with('-') {
-            return show(w);
-        }
-        if program == "fd" {
-            if FD_VALUE_FLAGS.contains(&w) {
-                it.next();
-            }
-            continue;
-        }
-        // `-e PATTERN`, also at the end of a cluster (`-rne PATTERN`).
-        if w == "--regexp" || (!w.starts_with("--") && w.ends_with('e')) {
-            return it.next().map(|w| show(w)).unwrap_or_default();
-        }
-        if SEARCH_VALUE_FLAGS.contains(&w) {
-            it.next();
-        }
-    }
-    String::new()
-}
-
-/// Split a segment at top-level unquoted single pipes `|` (ignoring `||`, quotes, `$(...)`).
-fn split_pipes(seg: &str) -> Vec<&str> {
-    let bytes = seg.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut quote: Option<u8> = None;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'\\' if i + 1 < bytes.len() => {
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'|' if depth == 0 => {
-                if bytes.get(i + 1) == Some(&b'|') {
-                    i += 2;
-                    continue;
-                }
-                let part = seg[start..i].trim();
-                if !part.is_empty() {
-                    out.push(part);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let tail = seg[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-/// If any pipe stage writes a file via `tee <path>` (e.g. `echo x | tee out.txt`), return it.
-fn pipe_tee_target(seg: &str) -> Option<String> {
-    for stage in split_pipes(seg).into_iter().skip(1) {
-        let words = strip_shell_keywords(shell_words(stage));
-        let Some(&raw_prog) = words.first() else { continue };
-        let prog = file_name(raw_prog.trim_matches(['\'', '"']));
-        if prog == "tee"
-            && let Some(target) = redirect_write_target(&words, "tee")
-        {
-            return Some(target);
-        }
-    }
-    None
-}
-
-/// A segment as a person would type it: no env assignments or loop keywords, no `2>&1`, and no
-/// trailing `| tail -20` that only trims what the model reads.
-fn tidy_segment(seg: &str) -> String {
-    let mut stages = split_pipes(seg);
-    while stages.len() > 1 {
-        let last_words = strip_shell_keywords(shell_words(stages.last().expect("non-empty")));
-        if !matches!(last_words.first().copied(), Some("head" | "tail" | "cat")) {
-            break;
-        }
-        stages.pop();
-    }
-    stages
-        .into_iter()
-        .map(|st| {
-            let mut words = strip_shell_keywords(shell_words(st));
-            words.retain(|w| !matches!(*w, "2>&1" | "2>/dev/null"));
-            words.join(" ")
-        })
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-/// Strip heredoc bodies while preserving any commands that follow the closing delimiter.
-fn strip_heredoc_bodies(command: &str) -> String {
-    if !command.contains("<<") {
-        return command.to_owned();
-    }
-    let mut out = Vec::new();
-    let mut end_delim: Option<(String, bool)> = None;
-    for line in command.lines() {
-        if let Some((delim, strip_tabs)) = &end_delim {
-            let check = if *strip_tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-            if check.trim_end() == delim {
-                end_delim = None;
-            }
-            continue;
-        }
-        out.push(line);
-        // Find a top-level `<<` (not `<<<` here-string).
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i + 1 < bytes.len() {
-            if bytes[i] == b'<' && bytes[i + 1] == b'<' {
-                if bytes.get(i + 2) == Some(&b'<') {
-                    i += 3;
-                    continue;
-                }
-                let mut rest = &line[i + 2..];
-                let strip_tabs = if let Some(r) = rest.strip_prefix('-') {
-                    rest = r;
-                    true
-                } else {
-                    false
-                };
-                let rest = rest.trim_start();
-                let delim: String = if let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
-                    rest[1..].split(q).next().unwrap_or("").to_owned()
-                } else {
-                    rest.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | ')'))
-                        .next()
-                        .unwrap_or("")
-                        .trim_start_matches('\\')
-                        .to_owned()
-                };
-                if !delim.is_empty() {
-                    end_delim = Some((delim, strip_tabs));
-                }
-                break;
-            }
-            i += 1;
-        }
-    }
-    out.join("\n")
-}
-
-/// Classify a single shell segment. Returns `(kind, target, is_boilerplate)`.
-fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
-    // Check if a piped stage writes a file via `tee` (e.g. `echo hi | tee out.txt`).
-    if let Some(target) = pipe_tee_target(seg) {
-        return Some((StepKind::Edit, target, false));
-    }
-    // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`
-    // or `cat activity.rs|head`).
-    let primary = first_pipe_segment(seg);
-    let words = strip_shell_keywords(shell_words(primary));
-    let &raw_prog = words.first()?;
-    if matches!(
-        raw_prog,
-        "done" | "fi" | "esac" | "{" | "}" | ")" | "[[" | "[" | "test" | "break" | "continue"
-    ) || raw_prog.starts_with('#')
-    {
-        return None;
-    }
-    // Skip shell function definitions like `t(){ ...`.
-    if raw_prog.contains("()") {
-        return None;
-    }
-    let program = file_name(raw_prog.trim_matches(['\'', '"']));
-    // Heredoc / redirect file creation (`cat > pair.py <<'PY'`, `: > out.txt`, `tee foo.py`) is an edit.
-    if matches!(program.as_str(), "cat" | "tee" | "printf" | "echo" | ":")
-        && let Some(target) = redirect_write_target(&words, &program)
-    {
-        return Some((StepKind::Edit, target, false));
-    }
-    // Bare `:` (POSIX no-op) without a write redirect is never a real command.
-    if program == ":" {
-        return None;
-    }
-    let file_arg = || {
-        let mut iter = words[1..].iter();
-        while let Some(w) = iter.next() {
-            let t = w.trim_matches(['\'', '"']);
-            if matches!(t, "-c" | "-e" | "-m" | "--eval" | "-C") {
-                let _ = iter.next();
-                continue;
-            }
-            if !t.is_empty()
-                && !t.starts_with('-')
-                && !t.starts_with('>')
-                && !t.starts_with('<')
-                && !t.contains(char::is_whitespace)
-                && !t.chars().all(|c| c == '.')
-                && (t.contains('.') || t.contains('/'))
-            {
-                return Some(file_name(t));
-            }
-        }
-        None
-    };
-    // `sed -i` / `sed --in-place` edits a file in place rather than reading it.
-    // The file target is the last path-like argument (skipping the `s/a/b/g` script).
-    if program == "sed"
-        && words[1..].iter().any(|w| {
-            let t = w.trim_matches(['\'', '"']);
-            t == "-i" || t.starts_with("-i") || t == "--in-place" || t.starts_with("--in-place=")
-        })
-    {
-        let target = words[1..]
-            .iter()
-            .rev()
-            .map(|w| w.trim_matches(['\'', '"']))
-            .find(|t| {
-                !t.is_empty()
-                    && !t.starts_with('-')
-                    && !t.starts_with('>')
-                    && !t.starts_with('<')
-                    && !t.starts_with("s/")
-                    && !t.starts_with("y/")
-                    && !t.contains(char::is_whitespace)
-                    && (t.contains('.') || t.contains('/'))
-            })
-            .map(file_name)
-            .unwrap_or_default();
-        return Some((StepKind::Edit, target, false));
-    }
-    let is_boiler = BOILERPLATE.contains(&program.as_str());
-    // `git grep` is a search; `git ls-files` is a directory listing (like `ls`).
-    if program == "git" {
-        let mut i = 1;
-        while i < words.len() {
-            let w = words[i].trim_matches(['\'', '"']);
-            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                i += 2;
-                continue;
-            }
-            if !w.starts_with('-') {
-                if w == "grep" {
-                    let pattern = search_pattern("grep", &words[(i + 1).min(words.len())..]);
-                    return Some((StepKind::Search, pattern, false));
-                }
-                if w == "ls-files" {
-                    return Some((StepKind::Read, "./".into(), false));
-                }
-                break;
-            }
-            i += 1;
-        }
-    }
-    if SEARCHERS.contains(&program.as_str()) {
-        let pattern = search_pattern(&program, &words[1.min(words.len())..]);
-        return Some((StepKind::Search, pattern, false));
-    }
-    if READERS.contains(&program.as_str()) {
-        let target = if matches!(program.as_str(), "ls" | "tree") {
-            // Trailing slashes mark directories, so listings never count as files read.
-            let mut dirs: Vec<String> = words[1..]
-                .iter()
-                .filter(|w| !w.starts_with(['-', '>', '<']) && **w != "2>&1")
-                .map(|w| file_name(w.trim_matches(['\'', '"'])))
-                .filter(|d| !d.is_empty())
-                .map(|d| format!("{d}/"))
-                .collect();
-            dirs.dedup();
-            if dirs.is_empty() {
-                "./".into()
-            } else {
-                dirs.into_iter().take(3).collect::<Vec<_>>().join(", ")
-            }
-        } else {
-            file_arg().unwrap_or_default()
-        };
-        return Some((StepKind::Read, target, false));
-    }
-    // `python3 -m pytest`, `python -m unittest`, etc.
-    if matches!(program.as_str(), "python" | "python3") {
-        let mut iter = words[1..].iter();
-        while let Some(w) = iter.next() {
-            if *w == "-m"
-                && let Some(module) = iter.next()
-            {
-                let m = module.trim_matches(['\'', '"']);
-                if PYTHON_MODULES.contains(&m) || is_check(m) {
-                    return Some((StepKind::Run, m.to_owned(), false));
-                }
-            }
-        }
-    }
-    // `uv run pytest` or `uv run script.py`
-    if program == "uv" {
-        let mut iter = words[1..].iter();
-        if iter.next().is_some_and(|w| *w == "run") {
-            for w in iter {
-                let t = w.trim_matches(['\'', '"']);
-                if t.starts_with('-') || t.is_empty() {
-                    continue;
-                }
-                if t.contains('.') || t.contains('/') {
-                    return Some((StepKind::Run, file_name(t), false));
-                }
-                return Some((StepKind::Run, t.to_owned(), false));
-            }
-        }
-    }
-    if RUNNERS.contains(&program.as_str())
-        && let Some(f) = file_arg()
-    {
-        return Some((StepKind::Run, f, false));
-    }
-    if SUBCOMMANDS.contains(&program.as_str()) {
-        let mut iter = words.iter().skip(1);
-        while let Some(w) = iter.next() {
-            let sub = w.trim_matches(['\'', '"']);
-            if matches!(
-                sub,
-                "-C" | "-c" | "--git-dir" | "--work-tree" | "--manifest-path" | "-p" | "--package"
-            ) {
-                let _ = iter.next();
-                continue;
-            }
-            // Skip cargo toolchain overrides like `+nightly`.
-            if program == "cargo" && sub.starts_with('+') {
-                continue;
-            }
-            if !sub.starts_with('-') && !sub.is_empty() && !sub.contains('/') {
-                // `npm run test` / `pnpm run lint` → `npm test` / `pnpm lint`.
-                if matches!(program.as_str(), "npm" | "pnpm" | "yarn" | "bun") && sub == "run" {
-                    if let Some(script) = iter
-                        .find(|s| !s.starts_with('-'))
-                        .map(|s| s.trim_matches(['\'', '"']))
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some((StepKind::Run, format!("{program} {script}"), false));
-                    }
-                }
-                return Some((StepKind::Run, format!("{program} {sub}"), false));
-            }
-        }
-    }
-    Some((StepKind::Run, program, is_boiler))
-}
-
-/// Priority rank of a classified segment when picking the headline of a compound command:
-/// Edit > test check > other check > substantive Run > setup Run > Read/Search.
-fn segment_rank(kind: StepKind, target: &str) -> u8 {
-    match kind {
-        StepKind::Edit => 5,
-        StepKind::Run if is_test_check(target) => 4,
-        StepKind::Run if is_check(target) => 3,
-        StepKind::Run
-            if SETUP_COMMANDS.contains(&target)
-                || matches!(target, "git add" | "git rm" | "git mv") =>
-        {
-            1
-        }
-        StepKind::Run => 2,
-        StepKind::Read | StepKind::Search => 0,
-        _ => 2,
-    }
-}
-
-/// A shell command's kind and its short name (`cargo test`), used to group and count steps.
-/// For compound Astra commands (`cd repo; export FOO=1; cargo test`), skips preamble
-/// boilerplate (`cd`, `export`, `VAR=...`, `sleep`, `mktemp`, `echo`) to surface the
-/// substantive command.
-pub fn classify_command(command: &str) -> (StepKind, String) {
-    let (kind, target, _) = describe_command(command);
-    (kind, target)
-}
-
-/// [`classify_command`] plus the part of the command that matters, for display:
-/// `cd repo && RUST_LOG=1 cargo test -p x 2>&1 | tail -5` reads `cargo test -p x`.
-pub fn describe_command(command: &str) -> (StepKind, String, String) {
-    // Strip heredoc bodies while preserving commands that follow the closing delimiter.
-    let stripped = strip_heredoc_bodies(command);
-    // Unwrap a single outer subshell `(cd foo && cargo test)` so inner segments are visible.
-    let trimmed = stripped.trim();
-    let inner = trimmed
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    let mut best: Option<(u8, StepKind, String, &str)> = None;
-    let mut fallback: Option<(StepKind, String, &str)> = None;
-    for seg in split_segments(inner) {
-        let Some((kind, target, boiler)) = classify_segment(seg) else {
-            continue;
-        };
-        if boiler {
-            // Never prefer `cd` / `export` / `:` / `.` / `source` boilerplate as a label when a
-            // command is a compound shell script; keep only non-trivial fallbacks.
-            if !matches!(target.as_str(), "cd" | ":" | "." | "source" | "export" | "set" | "unset") {
-                fallback.get_or_insert((kind, target, seg));
-            }
-            continue;
-        }
-        let rank = segment_rank(kind, &target);
-        match &best {
-            None => best = Some((rank, kind, target, seg)),
-            Some((best_rank, ..)) if rank > *best_rank => {
-                best = Some((rank, kind, target, seg));
-            }
-            _ => {}
-        }
-    }
-    match best.map(|(_, k, t, s)| (k, t, s)).or(fallback) {
-        Some((kind, target, seg)) => {
-            let shown = display_command(inner);
-            (kind, target, if shown.is_empty() { tidy_segment(seg) } else { shown })
-        }
-        None => (StepKind::Run, String::new(), one_line(command, 200)),
-    }
-}
-
-/// A compound command as a person would read it: every segment that does something, in
-/// order and with its connector, minus leading `cd`/`export` setup, env assignments, `2>&1`
-/// and trailing `| tail` / `| head`. Astra chains reads, searches and checks into one call,
-/// so showing only the headline segment would hide most of what ran.
-fn display_command(inner: &str) -> String {
-    let base = inner.as_ptr() as usize;
-    let mut out = String::new();
-    let mut prev_end = 0;
-    let mut leading = true;
-    for seg in split_segments(inner) {
-        let start = seg.as_ptr() as usize - base;
-        let sep = inner[prev_end..start].trim();
-        prev_end = start + seg.len();
-        if leading && is_setup_segment(seg) {
-            continue;
-        }
-        leading = false;
-        let shown = display_segment(seg);
-        if shown.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str(match sep {
-                "&&" => " && ",
-                "||" => " || ",
-                _ => "; ",
-            });
-        }
-        out.push_str(&shown);
-    }
-    out
-}
-
-/// `cd repo`, `export X=1`, `set -e`, `d=$(mktemp -d)`: setup before the real work.
-fn is_setup_segment(seg: &str) -> bool {
-    let words: Vec<&str> = shell_words(seg).into_iter().skip_while(|w| is_env_assign(w)).collect();
-    match words.first() {
-        None => true,
-        Some(w) => matches!(*w, "cd" | "pushd" | "export" | "set" | "unset" | "source" | "." | ":"),
-    }
-}
-
-/// One segment without what only shapes the model's view of the output.
-fn display_segment(seg: &str) -> String {
-    let mut stages = split_pipes(seg);
-    while stages.len() > 1 {
-        let last_words = strip_shell_keywords(shell_words(stages.last().expect("non-empty")));
-        if !matches!(last_words.first().copied(), Some("head" | "tail" | "cat")) {
-            break;
-        }
-        stages.pop();
-    }
-    stages
-        .into_iter()
-        .enumerate()
-        .map(|(i, st)| {
-            let mut words = shell_words(st);
-            if i == 0 {
-                let assigns = words.iter().take_while(|w| is_env_assign(w)).count();
-                // A bare assignment is a command of its own; keep it.
-                if assigns < words.len() {
-                    words.drain(..assigns);
-                }
-            }
-            words.retain(|w| !matches!(*w, "2>&1" | "2>/dev/null"));
-            words.join(" ")
-        })
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
 /// Display form of an activity target for a step of this kind.
 pub fn short_target(kind: StepKind, target: &str) -> String {
     match kind {
@@ -887,66 +100,6 @@ fn json_str_field(partial: &str, key: &str) -> Option<String> {
     None
 }
 
-/// First line of a streaming command, and whether the line (or JSON value) is complete.
-fn json_str_first_line(partial: &str, key: &str) -> Option<(String, bool)> {
-    let needle = format!("\"{key}\"");
-    let idx = partial.find(&needle)?;
-    let rest = &partial[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let mut out = String::new();
-    let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => {
-                match bytes[i + 1] {
-                    b'n' => return Some((out, true)),
-                    b't' => out.push('\t'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    other => out.push(other as char),
-                }
-                i += 2;
-            }
-            b'"' => return Some((out, true)),
-            _ => {
-                let ch = rest[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Some((out, false))
-}
-
-/// For a long single-line command we may spend seconds receiving flags and arguments.
-/// Show a known, complete program name, never an unfinished word or a bare script runner
-/// (`sh`, `python3`, `node`) that would flash before the actual script name arrives.
-fn draft_program(command: &str) -> Option<String> {
-    for segment in split_segments(command) {
-        let words = strip_shell_keywords(shell_words(segment));
-        let Some(&program) = words.first() else { continue };
-        if words.len() == 1 && command.ends_with(program) {
-            continue;
-        }
-        let name = file_name(program);
-        if RUNNERS.contains(&name.as_str()) {
-            continue;
-        }
-        if SUBCOMMANDS.contains(&name.as_str())
-            || SEARCHERS.contains(&name.as_str())
-            || READERS.contains(&name.as_str())
-        {
-            return Some(name);
-        }
-    }
-    None
-}
-
 /// Peek at a human-readable `(optional refined StepKind, target)` while a tool call's arguments
 /// are still streaming in. Returns `None` until enough of the argument is complete to avoid
 /// noisy partial strings.
@@ -977,15 +130,11 @@ pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String
                 .filter(|s| !s.is_empty())
                 .map(|s| (None, s))
         }
-        "bash" | "shell" | "exec" => {
-            let (cmd, complete) = json_str_first_line(partial, "command")?;
-            if !complete {
-                // Don't reclassify a partial command: `cat` may yet become a heredoc edit.
-                return draft_program(&cmd).map(|name| (None, name));
-            }
-            let (kind, target) = classify_command(&cmd);
-            (!target.is_empty()).then_some((Some(kind), target))
-        }
+        // The model's own label for the command, once it has arrived whole.
+        "bash" | "shell" | "exec" => json_str_field(partial, "description")
+            .map(|d| one_line(&d, LABEL_CHARS))
+            .filter(|d| !d.is_empty())
+            .map(|d| (None, d)),
         "message" => json_str_field(partial, "to")
             .filter(|s| !s.is_empty())
             .map(|s| (None, s)),
@@ -1181,37 +330,38 @@ pub fn failure_reason(_kind: StepKind, settled: &str, detail: &str) -> String {
     }
 }
 
-/// The shell command inside a recorded call, tidied for display.
+/// The shell command inside a recorded call, for display.
 pub fn command_from_call(name: &str, arguments: &str) -> Option<String> {
     if !matches!(name, "bash" | "shell" | "exec") {
         return None;
     }
     let args: Value = serde_json::from_str(arguments).ok()?;
-    Some(describe_command(args.get("command")?.as_str()?).2)
+    Some(command_line(args.get("command")?.as_str()?))
 }
 
-/// Words that make a command a check: its pass or fail is news, unlike `git status`'s.
-const CHECKS: [&str; 16] = [
-    "test", "tests", "check", "clippy", "build", "lint", "pytest", "tsc", "typecheck", "nextest",
-    "vitest", "jest", "unittest", "mypy", "ruff", "rspec",
-];
-
-/// Test runners specifically (displayed as `testing` / `tested` rather than `checking`).
-const TEST_CHECKS: [&str; 9] = [
-    "test", "tests", "pytest", "nextest", "vitest", "jest", "unittest", "rspec", "mocha",
-];
-
-pub fn is_check(target: &str) -> bool {
-    target
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| CHECKS.contains(&w))
+/// A command as typed, on one line: a multi-line command (a heredoc, a script) shows its first
+/// line and `…`. Commands are never parsed; the model's label says what one is for.
+pub fn command_line(command: &str) -> String {
+    let mut lines = command.trim().lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default().trim();
+    if lines.next().is_some() {
+        format!("{first} …")
+    } else {
+        first.to_owned()
+    }
 }
 
-pub fn is_test_check(target: &str) -> bool {
-    target
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| TEST_CHECKS.contains(&w))
+/// The model's label on a recorded bash call.
+pub fn label_from_call(arguments: &str) -> Option<String> {
+    let args: Value = serde_json::from_str(arguments).ok()?;
+    let label = one_line(args.get("description")?.as_str()?, LABEL_CHARS);
+    (!label.is_empty()).then_some(label)
 }
+
+/// Longest label shown for a command.
+pub const LABEL_CHARS: usize = 72;
+/// Longest command quoted where a short name is wanted (receipts, job rows).
+pub const COMMAND_NAME_CHARS: usize = 40;
 
 /// Raw paths recovered from a recorded call, for disambiguating colliding basenames on resume.
 pub fn paths_from_call(name: &str, arguments: &str) -> Vec<String> {
@@ -1244,10 +394,14 @@ pub fn from_call(name: &str, arguments: &str) -> (StepKind, Vec<String>) {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
     let field = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
     match (kind, name) {
-        (StepKind::Run, "bash" | "shell" | "exec") => {
-            let (kind, target) = classify_command(&field("command").unwrap_or_default());
-            (kind, Some(target).filter(|t| !t.is_empty()).into_iter().collect())
-        }
+        (StepKind::Run, "bash" | "shell" | "exec") => (
+            kind,
+            field("command")
+                .map(|c| one_line(&command_line(&c), COMMAND_NAME_CHARS))
+                .filter(|c| !c.is_empty())
+                .into_iter()
+                .collect(),
+        ),
         (StepKind::Read, _) => (kind, field("path").map(|p| file_name(&p)).into_iter().collect()),
         (StepKind::Agent, _) => (
             kind,
@@ -1283,80 +437,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_classify_without_echoing() {
-        let c = |s| classify_command(s);
-        assert_eq!(c("rg -n foo src/"), (StepKind::Search, "foo".into()));
-        assert_eq!(c("git grep x"), (StepKind::Search, "x".into()));
-        assert_eq!(c("sed -n 1,80p src/engine.rs"), (StepKind::Read, "engine.rs".into()));
-        assert_eq!(c("FOO=1 python3 bench/bench.py --n 3"), (StepKind::Run, "bench.py".into()));
-        assert_eq!(c("cargo test -p chicken-view"), (StepKind::Run, "cargo test".into()));
-        assert_eq!(c("./scripts/run.sh"), (StepKind::Run, "run.sh".into()));
-        assert_eq!(c("pytest -x"), (StepKind::Run, "pytest".into()));
-        // Compound Astra commands skip boilerplate preamble.
-        assert_eq!(
-            c("d=$(mktemp -d /tmp/c.XXX); echo $d; cargo test --workspace"),
-            (StepKind::Run, "cargo test".into())
-        );
-        assert_eq!(
-            c("cd /tmp/codex-rs; rg -n 'instructions'"),
-            (StepKind::Search, "instructions".into())
-        );
-        assert_eq!(
-            c("sleep 3 && cargo --version"),
-            (StepKind::Run, "cargo".into())
-        );
-        assert_eq!(
-            c("export CHICKEN_HOME=/tmp/h; target/debug/chicken --demo"),
-            (StepKind::Run, "chicken".into())
-        );
-        assert_eq!(
-            c("for ref in a b; do curl -sSL https://x; done"),
-            (StepKind::Run, "curl".into())
-        );
-        assert_eq!(c("ls"), (StepKind::Read, "./".into()));
-        assert_eq!(c("ls -la src"), (StepKind::Read, "src/".into()));
-        assert_eq!(c("ls src tests"), (StepKind::Read, "src/, tests/".into()));
-        // Unspaced pipes never leak into filenames, and outer subshells unwrap cleanly.
-        assert_eq!(
-            c("cat crates/chicken-view/src/activity.rs|head -n 20"),
-            (StepKind::Read, "activity.rs".into())
-        );
-        assert_eq!(
-            c("(cd /tmp/work && cargo test)"),
-            (StepKind::Run, "cargo test".into())
-        );
-        // Pure `cd` preamble without a recognized command shouldn't show `ran cd`.
-        assert_eq!(c("cd /tmp/work && [[ -f ok ]]"), (StepKind::Run, String::new()));
-        // In-place sed and piped tee are edits, not reads or boilerplate.
-        assert_eq!(c("sed -i '' 's/a/b/g' src/foo.rs"), (StepKind::Edit, "foo.rs".into()));
-        assert_eq!(c("echo hi | tee out.txt"), (StepKind::Edit, "out.txt".into()));
-        // Test/check runners via python -m, uv run, cargo +nightly, npm run.
-        assert_eq!(c("python3 -m pytest -x"), (StepKind::Run, "pytest".into()));
-        assert_eq!(c("uv run pytest"), (StepKind::Run, "pytest".into()));
-        assert_eq!(c("cargo +nightly test -p x"), (StepKind::Run, "cargo test".into()));
-        assert_eq!(c("npm run lint"), (StepKind::Run, "npm lint".into()));
-        // Compound commands prefer checks/edits over setup/builds, and keep post-heredoc commands.
-        assert_eq!(c("cargo build && cargo test"), (StepKind::Run, "cargo test".into()));
-        assert_eq!(c("rm -rf target && cargo test"), (StepKind::Run, "cargo test".into()));
-        assert_eq!(
-            c("cat > foo.txt <<'EOF'\nhello\nEOF\ncargo test"),
-            (StepKind::Edit, "foo.txt".into())
-        );
-        assert_eq!(
-            c("python3 - <<'PY'\nprint(1)\nPY\ncargo test"),
-            (StepKind::Run, "cargo test".into())
-        );
-        // git -C ... grep is a search, and rg --color never doesn't mistake `never` for pattern.
-        assert_eq!(c("git -C repo grep 'needle'"), (StepKind::Search, "needle".into()));
-        assert_eq!(c("rg --color never needle src"), (StepKind::Search, "needle".into()));
-        // POSIX no-op `:` and `source`/`.` preamble never show up as `ran :`.
-        assert_eq!(c(": > out.txt"), (StepKind::Edit, "out.txt".into()));
-        assert_eq!(c(": && cargo test"), (StepKind::Run, "cargo test".into()));
-        assert_eq!(c(": 'just a comment'"), (StepKind::Run, String::new()));
-        assert_eq!(c(". venv/bin/activate && pytest"), (StepKind::Run, "pytest".into()));
-    }
-
-    #[test]
     fn disambiguates_only_colliding_paths() {
         let map = disambiguate_paths(&[
             "Cargo.toml".into(),
@@ -1368,45 +448,6 @@ mod tests {
         assert_eq!(map["crates/chicken-view/Cargo.toml"], "chicken-view/Cargo.toml");
         assert_eq!(map["crates/chicken-core/Cargo.toml"], "chicken-core/Cargo.toml");
         assert_eq!(map["src/eggs.sh"], "eggs.sh");
-    }
-
-    #[test]
-    fn searches_name_their_pattern() {
-        let p = |s| classify_command(s).1;
-        assert_eq!(p(r#"rg -n "fn layout" crates | head -5"#), "fn layout");
-        assert_eq!(p("rg -g '*.rs' -A 3 TODO src"), "TODO");
-        assert_eq!(p("grep -rne 'a b' ."), "a b");
-        assert_eq!(p("grep -rnE 'a|b' src"), "a|b");
-        assert_eq!(p("rg -- --flag"), "--flag");
-        assert_eq!(p("fd -e rs stretch"), "stretch");
-        assert_eq!(p("find . -type f -name '*.rs'"), "*.rs");
-        assert_eq!(p("rg --files"), "");
-    }
-
-    #[test]
-    fn commands_show_the_part_that_matters() {
-        let d = |s| describe_command(s).2;
-        assert_eq!(
-            d("cd /a/very/long/path && RUST_LOG=1 cargo test -p x 2>&1 | tail -20"),
-            "cargo test -p x"
-        );
-        assert_eq!(d("cat log.json | jq .errors | head -3"), "cat log.json | jq .errors");
-        assert_eq!(d("python3 - <<'PY'\nimport os\nprint(1)\nPY"), "python3 - <<'PY'");
-        // Every segment that does something stays, with its connector.
-        assert_eq!(
-            d("ls -la; git status --short; rg -n -i 'carton'"),
-            "ls -la; git status --short; rg -n -i 'carton'"
-        );
-        assert_eq!(
-            d("cd crates/x; export FOO=1; cargo test --lib && git diff --check 2>&1 | tail -3"),
-            "cargo test --lib && git diff --check"
-        );
-        assert_eq!(
-            d("for f in src/*; do echo \"--- $f\"; cat \"$f\"; done; bash tests/run.sh"),
-            "for f in src/*; do echo \"--- $f\"; cat \"$f\"; done; bash tests/run.sh"
-        );
-        assert!(is_check("cargo test") && is_check("pytest") && is_check("run-tests.sh"));
-        assert!(!is_check("latest.json") && !is_check("git status"));
     }
 
     #[test]
@@ -1424,41 +465,21 @@ mod tests {
             peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/pat"),
             None
         );
+        // Bash shows the model's label once it is complete, never the command.
+        assert_eq!(peek_input("bash", r#"{"description":"Run carton te"#), None);
         assert_eq!(
-            peek_input("bash", r#"{"command":"cd repo && carg"#),
-            None
+            peek_input_target("bash", r#"{"description":"Run carton tests","command":"sh t"#),
+            Some("Run carton tests".into())
         );
-        assert_eq!(
-            peek_input("bash", r#"{"command":"cd repo && cargo test -p"#),
-            Some((None, "cargo".into()))
-        );
-        assert_eq!(
-            peek_input_target("bash", r#"{"command":"cd repo && cargo test -p x"}"#),
-            Some("cargo test".into())
-        );
-        // Multiline bash heredoc peeks the first line immediately before the closing quote arrives.
-        assert_eq!(
-            peek_input(
-                "bash",
-                r#"{"command":"mkdir -p harness-bench; cd harness-bench; cat > pair.py <<'PY'\n#!/usr/bin/env python3"#,
-            ),
-            Some((Some(StepKind::Edit), "pair.py".into()))
-        );
-        assert_eq!(
-            classify_command("cd /tmp/x; cat >> try.py <<'PY'\nhello\nPY"),
-            (StepKind::Edit, "try.py".into())
-        );
-        assert_eq!(
-            classify_command("d=/tmp/x; cat >$d/cap.py <<'PY'\nimport sys\nPY"),
-            (StepKind::Edit, "cap.py".into())
-        );
-        // Polling loops with `[[` skip shell test builtins and value-taking git flags.
-        assert_eq!(
-            classify_command(
-                "cd run; for i in {1..15}; do [[ -f B/change.patch ]] && break; sleep 4; done; date; git -C B/work diff --stat"
-            ),
-            (StepKind::Run, "git diff".into())
-        );
+        assert_eq!(peek_input("bash", r#"{"command":"cargo test -p x"}"#), None);
+    }
+
+    #[test]
+    fn commands_show_as_typed() {
+        assert_eq!(command_line("  cd a && cargo test 2>&1 | tail -5 "), "cd a && cargo test 2>&1 | tail -5");
+        assert_eq!(command_line("python3 - <<'PY'\nprint(1)\nPY"), "python3 - <<'PY' …");
+        assert_eq!(label_from_call(r#"{"command":"ls","description":"List files"}"#), Some("List files".into()));
+        assert_eq!(label_from_call(r#"{"command":"ls"}"#), None);
     }
 
     #[test]
@@ -1481,7 +502,7 @@ mod tests {
             from_call("edit", "*** Begin Patch\n*** Update File: a/b.rs\n@@\n*** Add File: c.rs\n"),
             (StepKind::Edit, vec!["b.rs".into(), "c.rs".into()])
         );
-        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Search, vec!["x".into()]));
+        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Run, vec!["rg x".into()]));
         assert_eq!(from_call("mcp", r#"{"server":"gh","tool":"search"}"#).1, ["gh search"]);
         assert_eq!(from_call("read", "not json"), (StepKind::Read, vec![]));
     }

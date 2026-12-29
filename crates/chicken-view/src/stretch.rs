@@ -143,28 +143,10 @@ impl Step {
         }
     }
 
-    /// Its pass or fail is news: `cargo test`, and also `run.sh` when run as `tests/run.sh`.
+    /// A shell command, whose exit code is news. Commands aren't parsed, so every command's
+    /// pass or fail shows, not just the ones that look like tests.
     pub fn is_check(&self) -> bool {
-        self.kind() == StepKind::Run
-            && self.targets.iter().any(|t| {
-                crate::activity::is_check(t)
-                    || self.command.as_ref().is_some_and(|c| {
-                        c.split_whitespace()
-                            .any(|w| w.ends_with(t.as_str()) && crate::activity::is_check(w))
-                    })
-            })
-    }
-
-    /// Specifically a test runner (`cargo test`, `pytest`, `sh tests/run.sh`), vs build/lint.
-    pub fn is_test_check(&self) -> bool {
-        self.kind() == StepKind::Run
-            && self.targets.iter().any(|t| {
-                crate::activity::is_test_check(t)
-                    || self.command.as_ref().is_some_and(|c| {
-                        c.split_whitespace()
-                            .any(|w| w.ends_with(t.as_str()) && crate::activity::is_test_check(w))
-                    })
-            })
+        self.kind() == StepKind::Run && self.tool != "code"
     }
 
     /// Display targets for `Read`/`Edit` with colliding basenames disambiguated across the stretch.
@@ -331,8 +313,6 @@ pub struct Beat {
     pub description: Option<String>,
     /// See [`Step::is_check`].
     pub check: bool,
-    /// See [`Step::is_test_check`].
-    pub test_check: bool,
     /// A search that came back empty.
     pub no_match: bool,
     /// What a message said or a code program did, for Ctrl+O.
@@ -666,7 +646,6 @@ impl Stretch {
             let ok = done.then(|| !step.failed());
             let took_ms = step.run_ms();
             let check = step.is_check();
-            let test_check = step.is_test_check();
             let raw_targets: Vec<String> = if matches!(kind, StepKind::Read | StepKind::Edit) {
                 step.display_targets(&path_map)
             } else {
@@ -708,8 +687,7 @@ impl Stretch {
                     StepKind::Read => "read",
                     StepKind::Search => "searched",
                     StepKind::Edit => "edited",
-                    StepKind::Run if test_check => "tested",
-                    StepKind::Run if check => "checked",
+                    StepKind::Run if check => "ran",
                     StepKind::Run => "ran",
                     StepKind::Agent => "started",
                     StepKind::Message => "messaged",
@@ -841,7 +819,6 @@ impl Stretch {
                     command: step.command.clone(),
                     description: step.description.clone(),
                     check,
-                    test_check,
                     no_match: step.no_match,
                     notes: step.notes.clone(),
                 });
@@ -1045,7 +1022,7 @@ mod tests {
         st.steps.push(step("edit", "kernel.py", Outcome::Ok, t));
         assert_eq!(
             st.summary(),
-            "Edited kernel.py · ran test.py ✗ exit 1, bench.py · explored 2 files, 2 searches"
+            "Edited kernel.py · ran test.py ✗ exit 1, bench.py ✓ · explored 2 files, 2 searches"
         );
         let lines = st.lines();
         assert_eq!(lines.len(), 3);
@@ -1101,7 +1078,7 @@ mod tests {
         st.steps.push(step("bash", "git diff", Outcome::Ok, t));
         assert_eq!(
             st.summary(),
-            "Edited a.rs +4 −1 · ran cargo clippy ✗ exit 1, git diff +2 · read a.rs"
+            "Edited a.rs +4 −1 · ran cargo clippy ✗ exit 1, git diff ✓ +2 · read a.rs"
         );
         for f in ["b.rs", "c.rs", "d.rs"] {
             st.steps.push(step("edit", f, Outcome::Ok, t));
@@ -1204,7 +1181,7 @@ mod tests {
         assert!(earlier.summary.contains("3 reads"), "{}", earlier.summary);
         assert!(earlier.summary.contains("2 commands (2 failed)"), "{}", earlier.summary);
         assert_eq!(capped.beats.len(), 3);
-        assert_eq!(capped.beats[2].verb, "tested");
+        assert_eq!(capped.beats[2].verb, "ran");
         assert_eq!(capped.beats[2].ok, Some(true));
     }
 

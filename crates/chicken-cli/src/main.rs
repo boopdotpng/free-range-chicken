@@ -550,29 +550,12 @@ fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
     use AgentEvent::*;
     Some(match event {
         ToolActivityFinished {
-            category,
             settled_label,
             detail,
             ok,
             ..
         } => {
-            // `grep`/`rg` exit 1 with empty detail means "no matches", not a failure.
-            let is_empty_search = !ok
-                && category == chicken_core::types::ActivityCategory::Bash
-                && detail.trim().is_empty()
-                && settled_label.ends_with(" exited 1")
-                && settled_label
-                    .split('`')
-                    .nth(1)
-                    .is_some_and(|cmd| {
-                        chicken_view::activity::classify_command(cmd).0
-                            == chicken_view::activity::StepKind::Search
-                    });
-            let mut line = if is_empty_search {
-                format!("  · {} (no matches)", settled_label.trim_end_matches(" exited 1"))
-            } else {
-                format!("  {} {settled_label}", if ok { "✓" } else { "!" })
-            };
+            let mut line = format!("  {} {settled_label}", if ok { "✓" } else { "!" });
             if !detail.is_empty() && (verbose || !ok) {
                 line.push('\n');
                 line.push_str(detail.trim_end());

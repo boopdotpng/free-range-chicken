@@ -6,7 +6,7 @@ use super::theme::{accent, blend, dim, ink, muted};
 use super::{Canvas, Component, Cx, Link, Placement, live, stretch};
 use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
-use chicken_view::activity::{StepKind, classify_command};
+use chicken_view::activity::{StepKind, command_line};
 use chicken_view::tuning::{BANNER_MARGIN, INK_FADE, TRANSCRIPT_MARGIN};
 use chicken_view::Block;
 use ratatui::layout::Rect;
@@ -598,16 +598,7 @@ impl Component for TranscriptView {
                 put(&mut v, &mut y);
             }
             if let Some(sy) = put(&mut v, &mut y) {
-                let (_, name) = classify_command(&job.command);
-                let name = if name.is_empty() {
-                    job.command
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("command")
-                        .to_owned()
-                } else {
-                    name
-                };
+                let name = chicken_view::format::one_line(&command_line(&job.command), 40);
                 let extra = cx.session.jobs.len().saturating_sub(1);
                 self.job_hits.push((sy, job.id.clone()));
                 live::waiting_job(&name, job.since, extra, cx.now, cx.reduced_motion).render(
