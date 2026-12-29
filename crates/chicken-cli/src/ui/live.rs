@@ -2,8 +2,8 @@
 //! elapsed time, and live streamed token count.
 use super::theme::{accent, blend, dim, failed, honey, sunlight};
 use super::wrap;
-use chicken_view::format::{one_line, tokens, took, took_suffix};
-use chicken_view::{Outcome, Session, Stretch, tuning};
+use chicken_view::format::{tokens, took, took_suffix};
+use chicken_view::{Session, Stretch, tuning};
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use std::time::{Duration, Instant};
@@ -59,21 +59,12 @@ pub fn shimmer(
         .collect()
 }
 
-fn label(session: &Session, open: Option<&Stretch>) -> String {
+fn label(session: &Session) -> &'static str {
     if session.is_compacting() {
-        return "Compacting…".into();
+        "Compacting…"
+    } else {
+        "Working…"
     }
-    // If the model voluntarily supplied a short `description` on a running command, surface it.
-    if let Some(step) = open.and_then(Stretch::current)
-        && step.outcome == Outcome::Running
-        && let Some(desc) = step.description.as_deref()
-    {
-        let desc = one_line(desc, 48);
-        if !desc.is_empty() {
-            return desc;
-        }
-    }
-    "Working…".into()
 }
 
 /// The single living frontier pinned at the bottom of the transcript for the entire turn:
@@ -93,7 +84,7 @@ pub fn frontier(
         .unwrap_or(now);
     let age = now.saturating_duration_since(since);
     let streaming = turn.is_some_and(|t| t.streaming(now));
-    let text = label(session, open);
+    let text = label(session);
     let base = if trouble {
         failed()
     } else if reduced {
@@ -103,7 +94,7 @@ pub fn frontier(
     };
 
     let mut spans = vec![sun(age, reduced, trouble), Span::raw(" ")];
-    spans.extend(shimmer(&text, age, base, streaming, reduced));
+    spans.extend(shimmer(text, age, base, streaming, reduced));
 
     let mut meta: Vec<String> = Vec::new();
     if let Some(t) = took(age.as_millis() as u64) {
@@ -154,7 +145,6 @@ pub fn waiting_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chicken_view::stretch::Step;
 
     #[test]
     fn frontier_shows_working_timer_tokens_and_compaction() {
@@ -196,21 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn frontier_uses_optional_description_and_shimmers() {
+    fn frontier_shows_trouble_and_shimmers() {
         let mut session = Session::new();
         let start = Instant::now();
         session.begin_turn(start);
-        let mut st = Stretch::new(start);
-        let mut step = Step::new(Some("c1".into()), "bash", start);
-        step.outcome = Outcome::Running;
-        step.description = Some("Run workspace tests".into());
-        st.steps.push(step);
         let now = start + Duration::from_secs(5);
-        assert_eq!(
-            frontier(&session, Some(&st), false, 80, now, true).to_string(),
-            "✦ Run workspace tests  5s"
-        );
-        let trouble = frontier(&session, Some(&st), true, 80, now, true);
+        let trouble = frontier(&session, None, true, 80, now, true);
         assert!(trouble.to_string().contains("↵ steer · esc stop"));
         assert_eq!(trouble.spans[0].style.fg, Some(failed()));
 

@@ -43,8 +43,6 @@ pub struct Step {
     pub notes: Vec<String>,
     /// The shell command, tidied: no `cd` preamble, env assignments or `| tail`.
     pub command: Option<String>,
-    /// Optional human-readable block label supplied by the model (e.g. "Run workspace tests").
-    pub description: Option<String>,
     /// Patterns a code program looked for, kept apart from the files it touched.
     pub patterns: Vec<String>,
     /// A search that found nothing. `rg` exits 1 for that; it isn't a failure.
@@ -88,7 +86,6 @@ impl Step {
             failed_ops: 0,
             notes: Vec::new(),
             command: None,
-            description: None,
             patterns: Vec::new(),
             no_match: false,
             agent: None,
@@ -309,8 +306,6 @@ pub struct Beat {
     pub image_path: Option<std::path::PathBuf>,
     /// The command as a person would type it, for a shell step.
     pub command: Option<String>,
-    /// Optional human-readable block label supplied by the model (e.g. "Run workspace tests").
-    pub description: Option<String>,
     /// See [`Step::is_check`].
     pub check: bool,
     /// A search that came back empty.
@@ -817,7 +812,6 @@ impl Stretch {
                     agent: step.agent.clone(),
                     image_path: step.image_path.clone(),
                     command: step.command.clone(),
-                    description: step.description.clone(),
                     check,
                     no_match: step.no_match,
                     notes: step.notes.clone(),

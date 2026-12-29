@@ -121,8 +121,7 @@ fn step_lines(beat: &Beat, session: &Session, width: usize) -> Vec<Line<'static>
                     .map(str::to_owned)
                     .or_else(|| (!beat.targets.is_empty()).then(|| beat.targets.join(", ")))
                     .unwrap_or_else(|| "command".into());
-                let label = beat.description.as_deref().unwrap_or("Bash");
-                (label, cmd)
+                ("Bash", cmd)
             }
             StepKind::Agent => (
                 "Agent",
