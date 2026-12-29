@@ -287,8 +287,8 @@ pub fn resolve_shell() -> String {
 const NOTABLE_TOOLS: &[&str] = &[
     "rg", "fd", "ast-grep",
     "jq", "yq", "duckdb", "sqlite3", "xsv",
-    "uv", "uvx", "python3", "pipx",
-    "node", "bun", "deno", "pnpm", "yarn", "npm",
+    "uv", "pipx",
+    "bun", "deno", "pnpm", "yarn", "npm",
     "cargo", "rustc", "go", "zig", "swift", "ruby", "java",
     "just", "make", "cmake", "ninja",
     "ffmpeg", "ffprobe", "magick", "convert", "sox",
@@ -331,44 +331,6 @@ pub fn available_cli_tools() -> String {
     found.join(", ")
 }
 
-/// Read the current git branch (or short detached commit hash) directly from `.git/HEAD`
-/// without spawning `git`.
-fn detect_git_branch(cwd: &Path) -> Option<String> {
-    let mut cur = Some(cwd);
-    while let Some(dir) = cur {
-        let dot_git = dir.join(".git");
-        let head_path = if dot_git.is_dir() {
-            dot_git.join("HEAD")
-        } else if dot_git.is_file() {
-            // Worktree or submodule: `.git` is `gitdir: <path>`.
-            let raw = std::fs::read_to_string(&dot_git).ok()?;
-            let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
-            let resolved = if Path::new(gitdir).is_absolute() {
-                std::path::PathBuf::from(gitdir)
-            } else {
-                dir.join(gitdir)
-            };
-            resolved.join("HEAD")
-        } else {
-            cur = dir.parent();
-            continue;
-        };
-        let head = std::fs::read_to_string(head_path).ok()?;
-        let head = head.trim();
-        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-            return Some(branch.to_owned());
-        }
-        if let Some(ref_name) = head.strip_prefix("ref: ") {
-            return Some(ref_name.to_owned());
-        }
-        if head.len() >= 7 {
-            return Some(head[..7].to_owned());
-        }
-        return None;
-    }
-    None
-}
-
 /// The one line about manner, and it is a fact, not an instruction: Astra goes silent for dozens
 /// of calls because nothing tells it anyone is there. When and how to speak is left to it.
 pub const COMPANY: &str = "The user is here with you while you work, reading along as you go. \
@@ -398,9 +360,6 @@ pub fn developer_prompt(
     }
 
     let fence_label = if fence.is_yolo() { "yolo" } else { "standard" };
-    let git_line = detect_git_branch(cwd)
-        .map(|b| format!("git: {b}\n"))
-        .unwrap_or_default();
     let tools = available_cli_tools();
     let tools_line = if tools.is_empty() {
         String::new()
@@ -408,13 +367,12 @@ pub fn developer_prompt(
         format!("notable_tools: {tools}\n")
     };
     out.push_str(&format!(
-        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n{}{}credential_fence: {}\n</environment>\n",
+        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n{}credential_fence: {}\n</environment>\n",
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         chrono::Local::now().format("%Y-%m-%d"),
         resolve_shell(),
-        git_line,
         tools_line,
         fence_label,
     ));

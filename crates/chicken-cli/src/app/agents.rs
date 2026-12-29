@@ -107,6 +107,7 @@ impl App {
             quit_armed: false,
             quit_confirm: None,
             toast: None,
+            stash: self.stash.as_slice(),
             reduced_motion: self.reduced_motion,
             screen_height: self.screen_height,
             scrolled: pane.transcript.scroll > 0,

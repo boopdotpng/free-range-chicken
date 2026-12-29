@@ -262,6 +262,7 @@ impl Component for ComposerView {
             KeyCode::Char('v') if ctrl => return Outcome::Act(Action::PasteImage),
             KeyCode::Char('r') if ctrl => return Outcome::Act(Action::ToggleRecording),
             KeyCode::Char('g') if ctrl => return Outcome::Act(Action::EditDraft),
+            KeyCode::Char('s') if ctrl => return Outcome::Act(Action::StashOrPop),
             // Ctrl/Alt/Cmd+Down: back to the bottom of the transcript (the app's).
             KeyCode::Down if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => {
                 return Outcome::Ignored;

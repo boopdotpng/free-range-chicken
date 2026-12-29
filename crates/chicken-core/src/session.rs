@@ -559,6 +559,55 @@ pub fn load_thread_title(home: &Path, session_id: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// An image or voice note attached to a stashed prompt (`Ctrl+S`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StashedMedia {
+    /// Display label inside `StashedPrompt::text`, e.g. `[Image #1]` or `[Audio #1 0:08]`.
+    pub label: String,
+    /// `"image"` or `"audio"`.
+    pub kind: String,
+    pub path: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// A draft stashed on a thread via `Ctrl+S` and persisted across exit & `/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StashedPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<StashedMedia>,
+}
+
+/// Persist a thread's LIFO prompt stash to `<session_dir>/stash.json` (removing the file when empty).
+pub fn save_thread_stash(home: &Path, session_id: &str, stash: &[StashedPrompt]) -> Result<()> {
+    let dir = home.join("sessions").join(session_id);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let path = dir.join("stash.json");
+    if stash.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    let body = serde_json::to_string_pretty(stash)?;
+    fs::write(path, body)?;
+    Ok(())
+}
+
+/// Load a thread's saved prompt stash, if any.
+pub fn load_thread_stash(home: &Path, session_id: &str) -> Vec<StashedPrompt> {
+    let path = home.join("sessions").join(session_id).join("stash.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
 /// Cumulative token usage and call count recorded in `telemetry.sqlite` for `session_id`
 /// (including any child subagent sessions). Used to seed `/usage` on `/resume`.
 pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
@@ -800,5 +849,37 @@ mod tests {
         let reloaded = store.load_history().unwrap();
         let part = &reloaded[0].to_wire_value()["content"][1];
         assert_eq!(part["type"], "input_text");
+    }
+
+    #[test]
+    fn stash_round_trips_and_cleans_up_when_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("proj");
+        let store = SessionStore::open(home.path(), None, &cwd, "m", None).unwrap();
+        assert!(load_thread_stash(home.path(), &store.session_id).is_empty());
+
+        let items = vec![
+            StashedPrompt {
+                text: "first draft".into(),
+                media: vec![],
+            },
+            StashedPrompt {
+                text: "check [Image #1]".into(),
+                media: vec![StashedMedia {
+                    label: "[Image #1]".into(),
+                    kind: "image".into(),
+                    path: "/tmp/shot.png".into(),
+                    mime: "image/png".into(),
+                    duration_ms: 0,
+                    bytes: 0,
+                }],
+            },
+        ];
+        save_thread_stash(home.path(), &store.session_id, &items).unwrap();
+        assert_eq!(load_thread_stash(home.path(), &store.session_id), items);
+
+        save_thread_stash(home.path(), &store.session_id, &[]).unwrap();
+        assert!(!store.session_dir.join("stash.json").exists());
+        assert!(load_thread_stash(home.path(), &store.session_id).is_empty());
     }
 }

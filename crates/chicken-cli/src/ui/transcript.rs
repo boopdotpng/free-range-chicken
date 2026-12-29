@@ -644,6 +644,7 @@ mod tests {
             quit_armed: false,
             quit_confirm: None,
             toast: None,
+            stash: &[],
             reduced_motion: true,
             screen_height: area.height,
             scrolled: false,

@@ -29,6 +29,7 @@ use crate::ui::picker::ResumeOverlay;
 use crate::ui::preview::ImagePreview;
 use crate::ui::question::QuestionPrompt;
 use crate::ui::queue::QueueLines;
+use crate::ui::stash::StashLine;
 use crate::ui::stats::StatsPanel;
 use crate::ui::status::StatusLine;
 use crate::ui::transcript::TranscriptView;
@@ -37,6 +38,7 @@ use crate::ui::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use anyhow::Result;
 use chicken_core::engine::{Engine, EngineHandle, TurnReport, Wakeup};
 use chicken_core::models::ModelInfo;
+use chicken_core::session::{StashedMedia, StashedPrompt};
 use chicken_core::types::{AgentEvent, AudioAttachment, ImageAttachment, ReasoningEffort};
 use chicken_view::commands;
 use chicken_view::models as view_models;
@@ -192,6 +194,10 @@ pub struct App {
     selection: Option<Selection>,
     /// Brief notice shown right above the composer rule (e.g. `✓ Copied 30 lines`).
     toast: Option<(String, Instant)>,
+    /// Prompts stashed on this thread via `Ctrl+S` (LIFO, persisted in `stash.json`).
+    stash: Vec<StashedPrompt>,
+    /// Screen row of the `› Stashed:` line drawn last frame, for click-to-restore.
+    stash_row: Option<u16>,
     /// HTTP client for lightweight background calls (e.g. `gpt-6-luna` thread title generation).
     http: reqwest::Client,
     /// Current generated (or loaded) thread title, shown in the terminal window title & `/resume`.
@@ -316,6 +322,7 @@ impl App {
             focus,
             reduced_motion,
             mouse,
+            stash,
             ..
         } = self;
         let graphics = term.graphics();
@@ -346,6 +353,7 @@ impl App {
         let mouse = *mouse;
         let mut bottom_row = None;
         let mut footer_cols = None;
+        let mut stash_row = None;
         let mut screen_height = self.screen_height;
         let mut overlay_rect = None;
         term.draw(gallery, |area, canvas: &mut Canvas| {
@@ -364,6 +372,7 @@ impl App {
                 quit_armed,
                 quit_confirm,
                 toast: toast.as_deref(),
+                stash: stash.as_slice(),
                 reduced_motion: *reduced_motion,
                 screen_height: area.height,
                 scrolled: transcript.scroll > 0,
@@ -372,13 +381,14 @@ impl App {
                 agent,
             };
             let mut queue = QueueLines;
-            // Above composer: queued steers and `/` menu (0 rows when inactive).
+            let mut stash_line = StashLine::default();
+            // Above composer: queued steers, stashed prompt indicator, and `/` menu (0 rows when inactive).
             // While an `ask` question is active, it cleanly takes the composer's slot.
             // Below composer/question: status/footer bar, then the persistent subagent dock.
             let mut bottom: Vec<&mut dyn Component> = if let Some(q) = question.as_mut() {
                 vec![q, status, dock]
             } else {
-                vec![&mut queue, menu, composer, status, dock]
+                vec![&mut queue, &mut stash_line, menu, composer, status, dock]
             };
             let status_idx = bottom.len() - 2;
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
@@ -407,6 +417,7 @@ impl App {
                 }
                 y += h;
             }
+            stash_row = stash_line.row;
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
             if let Some(o) = overlay {
                 let rect = if o.fullscreen() { area } else { main };
@@ -424,6 +435,7 @@ impl App {
         })?;
         self.bottom_row = bottom_row;
         self.footer_cols = footer_cols;
+        self.stash_row = stash_row;
         self.screen_height = screen_height;
         self.overlay_rect = overlay_rect;
         self.sync_terminal_chrome();
@@ -535,6 +547,13 @@ impl App {
             self.attachments = session_attachments(new_session_id);
             if let Some(title) = &self.thread_title {
                 let _ = chicken_core::session::save_thread_title(&self.home, new_session_id, title);
+            }
+            if self.persist && !self.stash.is_empty() {
+                let _ = chicken_core::session::save_thread_stash(
+                    &self.home,
+                    new_session_id,
+                    &self.stash,
+                );
             }
         }
         // The engine reports only model switches; the first request names the model itself.
@@ -974,6 +993,127 @@ impl App {
         }
     }
 
+    /// Persist the thread's prompt stash to `<session_dir>/stash.json`.
+    fn persist_stash(&self) {
+        if !self.persist {
+            return;
+        }
+        let sid = self.handle.session_id();
+        let _ = chicken_core::session::save_thread_stash(&self.home, &sid, &self.stash);
+    }
+
+    /// `Ctrl+S`: stash the current draft if non-empty, else pop the top stashed prompt.
+    /// Stashes stay parked across turns, quits, and `/resume` until explicitly restored.
+    fn stash_or_pop(&mut self) {
+        let has_draft = !self.pane().composer.model.draft.text.trim().is_empty();
+        if has_draft {
+            let entry = self.take_draft_as_stash();
+            self.stash.push(entry);
+            self.persist_stash();
+            let n = self.stash.len();
+            self.show_toast(if n > 1 {
+                format!("Stashed prompt ({n})")
+            } else {
+                "Stashed prompt".into()
+            });
+        } else if let Some(entry) = self.stash.pop() {
+            self.restore_stashed_prompt(entry);
+            self.persist_stash();
+            self.show_toast("Restored stashed prompt");
+        } else {
+            self.show_toast("Nothing to stash");
+        }
+    }
+
+    /// Clicking the `› Stashed:` line pops the top stash (stashing any typed draft first so
+    /// nothing is ever lost).
+    fn click_stash(&mut self) {
+        let Some(top) = self.stash.pop() else {
+            return;
+        };
+        if !self.pane().composer.model.draft.text.trim().is_empty() {
+            let current = self.take_draft_as_stash();
+            self.stash.push(current);
+        }
+        self.restore_stashed_prompt(top);
+        self.persist_stash();
+        self.show_toast("Restored stashed prompt");
+    }
+
+    fn take_draft_as_stash(&mut self) -> StashedPrompt {
+        let composer = &mut self.pane().composer.model;
+        let raw = composer.take();
+        let mut media = Vec::new();
+        for img in composer.images_in(&raw) {
+            let path = if img.saved.is_file() {
+                img.saved.clone()
+            } else {
+                img.src.clone()
+            };
+            media.push(StashedMedia {
+                label: format!("[Image #{}]", img.n),
+                kind: "image".into(),
+                path: path.display().to_string(),
+                mime: img.mime.to_owned(),
+                duration_ms: 0,
+                bytes: 0,
+            });
+        }
+        for a in composer.audio_in(&raw) {
+            media.push(StashedMedia {
+                label: format!("[Audio #{} {}]", a.n, a.clock()),
+                kind: "audio".into(),
+                path: a.path.display().to_string(),
+                mime: String::new(),
+                duration_ms: a.duration_ms,
+                bytes: a.bytes,
+            });
+        }
+        let text = composer.expand(&raw);
+        StashedPrompt { text, media }
+    }
+
+    fn restore_stashed_prompt(&mut self, entry: StashedPrompt) {
+        let mut text = entry.text;
+        let mut thumb_paths = Vec::new();
+        {
+            let composer = &mut self.pane().composer.model;
+            composer.set("");
+            for m in entry.media {
+                let p = PathBuf::from(&m.path);
+                if !p.is_file() {
+                    continue;
+                }
+                let chip_idx = match m.kind.as_str() {
+                    "image" => {
+                        let mime = images::mime_for(&p).unwrap_or("image/png");
+                        thumb_paths.push(p.clone());
+                        Some(composer.add_image(p.clone(), p, mime))
+                    }
+                    "audio" => Some(composer.add_audio(p, m.duration_ms, m.bytes)),
+                    _ => None,
+                };
+                if let Some(idx) = chip_idx {
+                    let marker = char::from_u32(0xF0000 + idx as u32)
+                        .map(|c| c.to_string())
+                        .unwrap_or_default();
+                    if text.contains(&m.label) {
+                        text = text.replacen(&m.label, &marker, 1);
+                    } else {
+                        if !text.is_empty() && !text.ends_with(' ') {
+                            text.push(' ');
+                        }
+                        text.push_str(&marker);
+                    }
+                }
+            }
+            composer.set(&text);
+        }
+        for p in thumb_paths {
+            self.gallery.request(&p, None);
+        }
+    }
+
     /// The one place actions take effect.
     fn act(&mut self, action: Action) -> Next {
         self.dirty = true;
@@ -999,6 +1139,7 @@ impl App {
             Action::RestoreSteers if self.pane().agent.is_some() => {}
             Action::RestoreSteers => self.restore_steers(),
             Action::EditDraft => return Next::EditDraft,
+            Action::StashOrPop => self.stash_or_pop(),
             Action::PasteImage => {
                 let dir = self.attachments.clone();
                 let n = self.pane().composer.model.next_image_number();
@@ -1184,6 +1325,10 @@ impl App {
                             Outcome::Ignored => {}
                         }
                         // Unified bottom bar beneath the composer rule.
+                        if self.stash_row == Some(m.row) {
+                            self.click_stash();
+                            return Next::Stay;
+                        }
                         if self.bottom_row == Some(m.row) {
                             if let Some((x0, x1)) = self.footer_cols
                                 && m.column >= x0
@@ -1363,6 +1508,7 @@ impl App {
             focus,
             reduced_motion,
             mouse,
+            stash,
             ..
         } = self;
         let (pane, root_session) = agents::focus(stack);
@@ -1382,6 +1528,7 @@ impl App {
             quit_armed: false,
             quit_confirm: None,
             toast: None,
+            stash: stash.as_slice(),
             reduced_motion: *reduced_motion,
             screen_height: height,
             scrolled: pane.transcript.scroll > 0,
@@ -1701,6 +1848,11 @@ pub async fn chat(
     let cwd = std::env::current_dir()?;
     let sid = engine.session_id().await;
     let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
+    let saved_stash = if opts.demo {
+        Vec::new()
+    } else {
+        chicken_core::session::load_thread_stash(&opts.home, &sid)
+    };
     let mut root = Pane::new(Some(cwd_label(&cwd)));
     let reduced_motion = std::env::var_os("CHICKEN_REDUCED_MOTION").is_some();
     if !reduced_motion {
@@ -1755,6 +1907,8 @@ pub async fn chat(
         overlay_rect: None,
         selection: None,
         toast: None,
+        stash: saved_stash,
+        stash_row: None,
         http: opts.http,
         thread_title: saved_title,
         title_requested: false,

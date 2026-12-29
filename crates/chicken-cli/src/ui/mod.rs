@@ -31,6 +31,7 @@ pub mod picker;
 pub mod preview;
 pub mod question;
 pub mod queue;
+pub mod stash;
 pub mod stats;
 pub mod status;
 pub mod stretch;
@@ -73,6 +74,8 @@ pub struct Cx<'a> {
     pub quit_confirm: Option<usize>,
     /// Transient notice shown right above the composer's top rule (e.g. `✓ Copied 30 lines`).
     pub toast: Option<&'a str>,
+    /// Prompts stashed on this thread via `Ctrl+S` (LIFO, oldest first).
+    pub stash: &'a [chicken_core::session::StashedPrompt],
     pub reduced_motion: bool,
     pub screen_height: u16,
     /// The focused transcript is scrolled away from the bottom.
@@ -133,6 +136,8 @@ pub enum Action {
     RestoreSteers,
     /// Ctrl+G: edit the draft in Vim.
     EditDraft,
+    /// Ctrl+S: stash the current draft (if non-empty) or pop the top stashed prompt (if empty).
+    StashOrPop,
     /// Ctrl+V: read an image from the clipboard.
     PasteImage,
     ToggleDetails,
