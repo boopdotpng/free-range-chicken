@@ -45,6 +45,9 @@ pub fn workspace() -> std::io::Result<tempfile::TempDir> {
 pub fn script() -> Vec<Vec<Step>> {
     use Step::{Reasoning, Sleep};
     let bash = |command: &str| call("bash", json!({ "command": command }));
+    let bash_labeled = |command: &str, desc: &str| {
+        call("bash", json!({ "command": command, "description": desc }))
+    };
     let read = |path: &str| call("read", json!({ "path": path }));
     vec![
         vec![
@@ -61,7 +64,7 @@ pub fn script() -> Vec<Vec<Step>> {
             read("tests/run.sh"),
             bash("grep -rn \"CARTON_SIZE\" src"),
         ],
-        vec![Sleep(500), bash("sh tests/run.sh")],
+        vec![Sleep(500), bash_labeled("sh tests/run.sh", "Run carton tests")],
         vec![
             Reasoning(String::new()),
             Sleep(900),
@@ -69,7 +72,7 @@ pub fn script() -> Vec<Vec<Step>> {
             edit(
                 "*** Begin Patch\n*** Update File: src/eggs.sh\n@@\n cartons() {\n-  echo $(( $1 / 12 ))\n+  # A part-filled carton is still a carton.\n+  echo $(( ($1 + 11) / 12 ))\n }\n*** End Patch",
             ),
-            bash("sh tests/run.sh"),
+            bash_labeled("sh tests/run.sh", "Re-run carton tests"),
         ],
         vec![
             Sleep(900),

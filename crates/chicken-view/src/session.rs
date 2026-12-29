@@ -756,7 +756,7 @@ impl Session {
                 from_code_mode,
             } => {
                 let kind = StepKind::from_activity(*category, label);
-                self.activity_started(activity_id, call_id, kind, target, *from_code_mode, now);
+                self.activity_started(activity_id, call_id, kind, label, target, *from_code_mode, now);
             }
             ToolActivityFinished {
                 activity_id,
@@ -1142,6 +1142,7 @@ impl Session {
         activity_id: &str,
         call_id: &Option<String>,
         kind: StepKind,
+        label: &str,
         target: &Option<String>,
         from_code_mode: bool,
         now: Instant,
@@ -1188,6 +1189,12 @@ impl Session {
                 step.base = shown_kind;
             }
             step.command = command;
+            if kind == StepKind::Run {
+                let trimmed = label.trim();
+                if !trimmed.is_empty() && trimmed != "Running" && trimmed != "x" {
+                    step.description = Some(one_line(trimmed, 72));
+                }
+            }
             step.outcome = Outcome::Running;
             step.run_started = Some(now);
         }
@@ -1533,6 +1540,15 @@ impl Session {
                     step.targets = targets;
                     step.paths = activity::paths_from_call(name, arguments);
                     step.command = activity::command_from_call(name, arguments);
+                    if matches!(name.as_str(), "bash" | "shell" | "exec")
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments)
+                        && let Some(desc) = v.get("description").and_then(|d| d.as_str())
+                    {
+                        let desc = one_line(desc, 72);
+                        if !desc.is_empty() {
+                            step.description = Some(desc);
+                        }
+                    }
                     if name == "code" {
                         let code_src = serde_json::from_str::<serde_json::Value>(arguments)
                             .ok()

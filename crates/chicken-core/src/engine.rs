@@ -2088,7 +2088,12 @@ impl ToolExec {
         let timeout = args.get("timeout_ms").and_then(Value::as_u64);
         let cwd = args.get("cwd").and_then(Value::as_str);
         let stdin_pipe = args.get("stdin").and_then(Value::as_bool).unwrap_or(false);
-        match self.broker.bash_run(command, cwd, timeout, stdin_pipe, false).await {
+        let description = args.get("description").and_then(Value::as_str);
+        match self
+            .broker
+            .bash_run(command, cwd, timeout, stdin_pipe, false, description)
+            .await
+        {
             Ok(r) => {
                 let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
                 let clipped = r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES;

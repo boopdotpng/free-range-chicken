@@ -326,7 +326,10 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                         let cwd = opts.get("cwd").and_then(|v| v.as_str());
                         let timeout_ms = opts.get("timeout_ms").and_then(|v| v.as_u64());
                         let stdin_pipe = opts.get("stdin").and_then(|v| v.as_bool()).unwrap_or(false);
-                        match b.bash_run(&cmd, cwd, timeout_ms, stdin_pipe, true).await {
+                        match b
+                            .bash_run(&cmd, cwd, timeout_ms, stdin_pipe, true, None)
+                            .await
+                        {
                             Ok(r) => Ok::<String, rquickjs::Error>(
                                 serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()),
                             ),

@@ -1154,6 +1154,7 @@ impl ToolBroker {
         timeout_ms: Option<u64>,
         stdin_pipe: bool,
         from_code_mode: bool,
+        description: Option<&str>,
     ) -> Result<BashResult> {
         let dir = cwd_override
             .map(|c| self.resolve_path(c))
@@ -1161,9 +1162,13 @@ impl ToolBroker {
         let grace = Duration::from_millis(timeout_ms.unwrap_or(10_000));
         let gen0 = self.cancel_gen();
         let short_cmd = truncate_one_line(command, 72);
+        let start_label = description
+            .map(|d| truncate_one_line(d, 72))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "Running".to_owned());
         let (aid, started) = self.emit_start(
             ActivityCategory::Bash,
-            "Running",
+            start_label,
             // Enough for a frontend to find the real command behind a `cd …; export …` preamble.
             Some(command.trim().chars().take(600).collect()),
             from_code_mode,

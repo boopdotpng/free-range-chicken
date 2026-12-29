@@ -43,6 +43,8 @@ pub struct Step {
     pub notes: Vec<String>,
     /// The shell command, tidied: no `cd` preamble, env assignments or `| tail`.
     pub command: Option<String>,
+    /// Optional human-readable block label supplied by the model (e.g. "Run workspace tests").
+    pub description: Option<String>,
     /// Patterns a code program looked for, kept apart from the files it touched.
     pub patterns: Vec<String>,
     /// A search that found nothing. `rg` exits 1 for that; it isn't a failure.
@@ -86,6 +88,7 @@ impl Step {
             failed_ops: 0,
             notes: Vec::new(),
             command: None,
+            description: None,
             patterns: Vec::new(),
             no_match: false,
             agent: None,
@@ -317,11 +320,15 @@ pub struct Beat {
     pub diffstat: Option<(usize, usize)>,
     pub took_ms: Option<u64>,
     pub background: bool,
+    /// Background job ID when this beat started a detached job (for click-to-peek).
+    pub job: Option<String>,
     pub agent: Option<String>,
     /// Image path when this beat included reading an image (for click-to-expand).
     pub image_path: Option<std::path::PathBuf>,
     /// The command as a person would type it, for a shell step.
     pub command: Option<String>,
+    /// Optional human-readable block label supplied by the model (e.g. "Run workspace tests").
+    pub description: Option<String>,
     /// See [`Step::is_check`].
     pub check: bool,
     /// See [`Step::is_test_check`].
@@ -833,9 +840,11 @@ impl Stretch {
                     diffstat: step.diffstat,
                     took_ms,
                     background,
+                    job: step.job.clone(),
                     agent: step.agent.clone(),
                     image_path: step.image_path.clone(),
                     command: step.command.clone(),
+                    description: step.description.clone(),
                     check,
                     test_check,
                     no_match: step.no_match,
