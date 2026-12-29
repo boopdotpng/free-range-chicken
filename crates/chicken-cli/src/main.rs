@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod demo;
 mod images;
 mod mascot;
 mod settings;
@@ -10,7 +11,7 @@ use anyhow::{Result, ensure};
 use chicken_core::auth;
 use chicken_core::models::{self, ModelInfo};
 use chicken_core::engine::{Engine, EngineOptions, TurnReport};
-use chicken_core::testing::{ScriptedModel, call, code, text};
+use chicken_core::testing::{ScriptedModel, call, text};
 use chicken_core::types::{AgentEvent, ReasoningEffort};
 use chicken_core::wire::{CodexModel, ModelClient};
 use clap::{Parser, Subcommand};
@@ -226,30 +227,13 @@ async fn main() -> Result<ExitCode> {
         prompt.as_ref().is_none_or(|p| !p.trim().is_empty()),
         "empty prompt"
     );
+    let demo_workspace;
     let model: Arc<dyn ModelClient> = if cli.demo && std::env::var_os("CHICKEN_DEMO_AGENTS").is_some() {
         Arc::new(ScriptedModel::with_token_delay(demo_with_agent(), Duration::from_millis(40)))
     } else if cli.demo {
-        Arc::new(ScriptedModel::with_token_delay(
-            vec![
-                vec![
-                    text(
-                        "Checking the workspace. I'll read the manifest and the readme, e.g. to find the crates, then list the directory.",
-                    ),
-                    call("read", serde_json::json!({ "path": "Cargo.toml" })),
-                    call("read", serde_json::json!({ "path": "README.md" })),
-                    call("bash", serde_json::json!({ "command": "ls" })),
-                    call("bash", serde_json::json!({ "command": "sleep 3 && cargo --version" })),
-                ],
-                vec![
-                    text("Now one batch in QuickJS."),
-                    code("const entries = await read('.')\nentries.split('\\n').filter(line => line.includes('Cargo')).join('\\n')"),
-                ],
-                vec![text(
-                    "Offline demo complete. Everything ran through the real engine and broker.\n\n```sh\ncargo run -p chicken-cli -- --demo\n```\nThat's all.",
-                )],
-            ],
-            Duration::from_millis(75),
-        ))
+        demo_workspace = demo::workspace()?;
+        std::env::set_current_dir(demo_workspace.path().join("coop"))?;
+        Arc::new(ScriptedModel::with_token_delay(demo::script(), Duration::from_millis(30)))
     } else {
         auth::load_credentials(&http).await?;
         Arc::new(CodexModel::new(http.clone()))
