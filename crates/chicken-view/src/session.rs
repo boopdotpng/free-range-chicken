@@ -467,6 +467,11 @@ impl Session {
         self.turn.is_some()
     }
 
+    /// The model can keep working during a background summary, or pause to wait for it.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting || self.turn.as_ref().is_some_and(|t| t.shown == Phase::Compacting)
+    }
+
     /// The stretch calls are joining right now, if any.
     pub fn open_stretch(&self) -> Option<usize> {
         self.stretch

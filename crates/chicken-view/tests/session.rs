@@ -504,7 +504,7 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     let t0 = Instant::now();
     s.begin_turn(t0);
     let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
-    // Background: the model keeps working; only a flag for the footer.
+    // Background: the model keeps working; the clock still shows the flag.
     s.usage = Some(Default::default());
     s.apply_at(&ev(json!({"type": "compaction_started", "background": true})), t0);
     assert!(s.compacting);
@@ -518,7 +518,7 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     );
     assert!(!s.compacting);
     assert!(s.usage.is_none(), "the old context meter must not survive a swap");
-    // Foreground: the footer also reflects the wait.
+    // Foreground: the clock also reflects the wait.
     let t1 = t0 + Duration::from_secs(1);
     s.apply_at(&ev(json!({"type": "compaction_started", "background": false})), t1);
     assert!(!s.compacting);

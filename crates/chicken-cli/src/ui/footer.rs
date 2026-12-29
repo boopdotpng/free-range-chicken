@@ -1,13 +1,13 @@
 //! Right-aligned status badge on the 1-row bottom bar directly underneath the composer's
 //! bottom rule (matching Claude Code's placement, inset 2 cols so rounded corners never clip):
-//! `compacting…`, `⚡ fast` in yolk when on, pending model transitions,
+//! `⚡ fast` in yolk when on, pending model transitions,
 //! and the model and effort (`6.3 Astra high`), or the quit prompt.
 use super::status::BOTTOM_INSET;
 use super::theme::{accent, dim, muted, rule};
 use super::{Canvas, Component, Cx};
 use chicken_core::engine::Settings;
 use chicken_view::controls::{EffortShown, Shown, effort_shown};
-use chicken_view::tuning::{COMPACTING, EFFORT_PENDING};
+use chicken_view::tuning::EFFORT_PENDING;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -28,12 +28,6 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         return vec![Span::styled("Press Ctrl+C again to quit", accent())];
     }
     let mut spans = Vec::new();
-    if cx.session.compacting
-        || cx.session.turn.as_ref().is_some_and(|t| t.shown == chicken_view::Phase::Compacting)
-    {
-        spans.push(Span::styled(COMPACTING, dim()));
-        spans.push(Span::styled(" · ", rule()));
-    }
     if cx.settings.fast {
         spans.push(Span::styled("⚡ fast", Style::new().fg(accent())));
         spans.push(Span::styled(" · ", rule()));

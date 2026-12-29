@@ -1,6 +1,7 @@
 //! One sun and one clock, from submit through the last tool. The storyline below names
 //! actual work; pauses between steps don't need a label of their own.
-use super::theme::{accent, blend, dim, failed, honey, sunlight};
+use super::theme::{accent, blend, dim, failed, honey, muted, sunlight};
+use chicken_view::Session;
 use chicken_view::format::{took, took_suffix};
 use chicken_view::tuning;
 use ratatui::text::{Line, Span};
@@ -21,11 +22,21 @@ fn sun(age: Duration, reduced: bool, trouble: bool) -> Span<'static> {
     Span::styled(glyph.to_string(), color)
 }
 
-pub fn heading(since: Instant, now: Instant, reduced: bool, trouble: bool) -> Line<'static> {
+pub fn heading(
+    session: &Session,
+    since: Instant,
+    now: Instant,
+    reduced: bool,
+    trouble: bool,
+) -> Line<'static> {
     let age = now.saturating_duration_since(since);
     let mut spans = vec![sun(age, reduced, trouble)];
     if let Some(t) = took(age.as_millis() as u64) {
         spans.push(Span::styled(format!("  {t}"), dim()));
+    }
+    if session.is_compacting() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(tuning::COMPACTING, muted()));
     }
     Line::from(spans)
 }
@@ -56,12 +67,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_sun_and_turn_clock_show_between_steps() {
+    fn compaction_sits_beside_the_turn_clock() {
+        let mut session = Session::new();
         let start = Instant::now();
-        assert_eq!(heading(start, start, true, false).to_string(), "✦");
+        session.begin_turn(start);
+        let now = start + Duration::from_secs(40);
+        for background in [true, false] {
+            session.apply_at(&chicken_core::types::AgentEvent::CompactionStarted { background }, now);
+            assert_eq!(heading(&session, start, now, true, false).to_string(), "✦  40s  compacting…");
+        }
+    }
+
+    #[test]
+    fn only_the_sun_and_turn_clock_show_between_steps() {
+        let session = Session::new();
+        let start = Instant::now();
+        assert_eq!(heading(&session, start, start, true, false).to_string(), "✦");
         let now = start + Duration::from_secs(18);
-        let still = heading(start, now, true, false);
-        let trouble = heading(start, now, true, true);
+        let still = heading(&session, start, now, true, false);
+        let trouble = heading(&session, start, now, true, true);
         assert_eq!(still.to_string(), "✦  18s");
         assert_eq!(trouble.to_string(), still.to_string());
         assert_eq!(trouble.spans[0].style.fg, Some(failed()));

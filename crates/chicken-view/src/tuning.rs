@@ -118,5 +118,5 @@ pub const TRANSCRIPT_MARGIN: u16 = 0;
 pub const WHEEL_ROWS: i32 = 1;
 /// Rows of the `/` command menu before it scrolls.
 pub const COMMAND_ROWS: usize = 6;
-/// On the composer rule while a background context compaction runs.
+/// Beside the turn clock while context compaction runs.
 pub const COMPACTING: &str = "compacting…";

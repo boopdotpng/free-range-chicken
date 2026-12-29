@@ -8,7 +8,7 @@ use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
 use chicken_view::activity::{StepKind, classify_command};
 use chicken_view::tuning::{BANNER_MARGIN, INK_FADE, TRANSCRIPT_MARGIN};
-use chicken_view::{Block, Phase};
+use chicken_view::Block;
 use ratatui::layout::Rect;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Stylize};
@@ -252,13 +252,7 @@ impl TranscriptView {
         if cx.reduced_motion {
             return Pose::Idle;
         }
-        if cx.session.compacting
-            || cx
-                .session
-                .turn
-                .as_ref()
-                .is_some_and(|t| t.shown == Phase::Compacting)
-        {
+        if cx.session.is_compacting() {
             return Pose::Nap;
         }
         if let Some(i) = cx.session.open_stretch()
@@ -508,7 +502,7 @@ impl Component for TranscriptView {
                 put(&mut v, &mut y);
             }
             if let Some(sy) = put(&mut v, &mut y) {
-                live::heading(turn.started, cx.now, cx.reduced_motion, false).render(
+                live::heading(cx.session, turn.started, cx.now, cx.reduced_motion, false).render(
                     Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                     canvas.buf,
                 );

@@ -151,7 +151,7 @@ pub fn warm(color: Color, glow: f64) -> Color {
 /// Keep the same sun and clock when the first step arrives.
 pub fn header(st: &Stretch, trouble: bool, cx: &Cx) -> Line<'static> {
     let since = cx.session.turn.as_ref().map_or(st.started, |t| t.started);
-    live::heading(since, cx.now, cx.reduced_motion, trouble)
+    live::heading(cx.session, since, cx.now, cx.reduced_motion, trouble)
 }
 
 fn earlier_line(summary: &str, width: usize) -> Line<'static> {
