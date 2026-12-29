@@ -47,6 +47,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "/handoff", args: "[note]", about: "write a handoff and start a fresh thread" },
     Command { name: "/kill", args: "", about: "stop background commands" },
     Command { name: "/model", args: "", about: "pick model and effort" },
+    Command { name: "/new", args: "", about: "start a fresh thread" },
+    Command { name: "/resume", args: "", about: "switch to another thread here" },
     Command { name: "/stats", args: "", about: "usage, context and cache report" },
     Command { name: "/voice", args: "", about: "record a voice note (Ctrl+R)" },
     Command { name: "/quit", args: "", about: "leave chicken (Ctrl+D)" },

@@ -1,13 +1,15 @@
-//! `chicken resume`: search this directory's threads by opening prompt.
-use super::theme::{ACCENT, MUTED};
+//! `chicken resume` and in-TUI `/resume`: search this directory's threads by opening prompt.
+use super::theme::{ACCENT, DIM, INK, MUTED, PAPER, RULE, STRAW};
+use super::wrap::truncate;
+use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::session::ThreadSummary;
 use chicken_view::format::clean;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Clear, Widget};
 use unicode_width::UnicodeWidthStr;
 
 pub struct ThreadPicker<'a> {
@@ -145,3 +147,155 @@ pub async fn pick_thread(threads: &[ThreadSummary]) -> anyhow::Result<Option<Str
         }
     }
 }
+
+/// Compact bottom-anchored `/resume` overlay inside the TUI, matching `/model`, `/stats`, and
+/// `The flock`.
+pub struct ResumeOverlay {
+    threads: Vec<ThreadSummary>,
+    current: String,
+    query: String,
+    selected: usize,
+}
+
+impl ResumeOverlay {
+    pub fn new(threads: Vec<ThreadSummary>, current: String) -> Self {
+        Self {
+            threads,
+            current,
+            query: String::new(),
+            selected: 0,
+        }
+    }
+
+    fn matches(&self) -> Vec<&ThreadSummary> {
+        let needle = self.query.to_lowercase();
+        self.threads
+            .iter()
+            .filter(|t| {
+                needle.is_empty()
+                    || t.title.to_lowercase().contains(&needle)
+                    || t.id.contains(&needle)
+            })
+            .collect()
+    }
+}
+
+impl Component for ResumeOverlay {
+    fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
+        if area.width < 28 || area.height < 7 {
+            return;
+        }
+        let matches: Vec<usize> = {
+            let needle = self.query.to_lowercase();
+            self.threads
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    needle.is_empty()
+                        || t.title.to_lowercase().contains(&needle)
+                        || t.id.contains(&needle)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let max_list = area.height.saturating_sub(6).min(10) as usize;
+        let list_rows = matches.len().max(1).min(max_list);
+        // top rule + search + blank + list + blank + hint
+        let panel_h = (list_rows as u16 + 6).min(area.height);
+        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+        Clear.render(panel, canvas.buf);
+
+        let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
+        let width = panel.width.saturating_sub(4) as usize;
+
+        Span::styled("─".repeat(panel.width as usize), RULE)
+            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
+        Line::from(vec![
+            Span::styled("─ ", RULE),
+            Span::styled("Resume ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ])
+        .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+
+        // Search line.
+        Line::from(vec![
+            Span::styled("Search  ", DIM),
+            Span::styled(self.query.clone(), INK),
+        ])
+        .render(row(1), canvas.buf);
+        let cx_pos = (panel.x + 2 + 8 + self.query.width() as u16).min(panel.right().saturating_sub(2));
+        canvas.cursor = Some((cx_pos, panel.y + 1));
+
+        if matches.is_empty() {
+            Span::styled("  No matching threads", MUTED).render(row(3), canvas.buf);
+        } else {
+            let start = self
+                .selected
+                .saturating_sub(list_rows.saturating_sub(1))
+                .min(matches.len().saturating_sub(list_rows));
+            for (i, &ti) in matches.iter().skip(start).take(list_rows).enumerate() {
+                let thread = &self.threads[ti];
+                let active = start + i == self.selected;
+                let is_cur = thread.id == self.current;
+                let sy = panel.y + 3 + i as u16;
+                if active {
+                    canvas
+                        .buf
+                        .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(PAPER));
+                }
+                let spans = vec![
+                    Span::styled(if active { "❯ " } else { "  " }, ACCENT),
+                    Span::styled(if is_cur { "● " } else { "  " }, STRAW),
+                    Span::styled(format!("{:<8} ", age(thread)), DIM),
+                    Span::styled(
+                        clean(&thread.title),
+                        if active {
+                            Style::new().fg(INK).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(MUTED)
+                        },
+                    ),
+                ];
+                let mut line = Line::from(truncate(spans, width));
+                if active {
+                    line = line.style(Style::new().bg(PAPER));
+                }
+                line.render(Rect::new(panel.x + 2, sy, width as u16, 1), canvas.buf);
+            }
+        }
+
+        Line::styled("type to filter · ↑↓ select · ↵ resume · esc cancel", DIM)
+            .render(row(panel.height.saturating_sub(1)), canvas.buf);
+    }
+
+    fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Outcome::Ignored;
+        }
+        match key.code {
+            KeyCode::Esc => return Outcome::Act(Action::Back),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected += 1,
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(thread) = self.matches().get(self.selected) {
+                    if thread.id == self.current {
+                        return Outcome::Act(Action::Back);
+                    }
+                    return Outcome::Act(Action::OpenThread(thread.id.clone()));
+                }
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                self.query.push(c);
+                self.selected = 0;
+            }
+            _ => {}
+        }
+        Outcome::Handled
+    }
+}
+
+impl Overlay for ResumeOverlay {}

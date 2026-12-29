@@ -277,20 +277,23 @@ async fn main() -> Result<ExitCode> {
                 demo: cli.demo,
                 verbose: cli.verbose,
             };
-            // Carried into a continued subagent thread.
+            // Carried into a new or resumed thread.
             let (model_now, effort_now) = (handle.model(), handle.settings().effort);
-            let result = app::chat(&mut engine, handle, events, chat_opts).await;
-            eprintln!("chicken resume {}", engine.session_id().await);
-            // The user chose to continue a closed subagent's thread in place of this one.
-            let Some(thread) = result? else {
-                return Ok(ExitCode::SUCCESS);
+            let result = app::chat(&mut engine, handle, events, chat_opts).await?;
+            let resume_session = match result {
+                app::Exit::Quit => {
+                    eprintln!("chicken resume {}", engine.session_id().await);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                app::Exit::NewThread => None,
+                app::Exit::OpenThread(thread) => Some(thread),
             };
             let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
             opts.http = http.clone();
             opts.effort = effort_now;
             opts.model_info = model_now;
             opts.connect_mcp = !cli.no_mcp && !cli.demo;
-            opts.resume_session = Some(thread);
+            opts.resume_session = resume_session;
             (engine, handle, events) = Engine::new(opts).await?;
         }
     };

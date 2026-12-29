@@ -24,6 +24,7 @@ use crate::ui::expanded::ExpandedImage;
 use crate::ui::footer::Footer;
 use crate::ui::jobs::{JobLog, JobsLine};
 use crate::ui::models::ModelList;
+use crate::ui::picker::ResumeOverlay;
 use crate::ui::preview::ImagePreview;
 use crate::ui::queue::QueueLines;
 use crate::ui::stats::StatsPanel;
@@ -103,10 +104,19 @@ enum Next {
     Handoff,
     /// Context full: go on past the ceiling.
     PastCeiling,
-    /// Leave this thread for a closed subagent's (session ID).
+    /// Start a fresh thread in place (`/new`).
+    NewThread,
+    /// Leave this thread for another thread's session ID (`/resume` or closed chick).
     OpenThread(String),
     /// Confirmed exit (kill any remaining background tasks before leaving).
     Quit,
+}
+
+/// Why `chat` returned: leave chicken, start a fresh thread, or switch to another thread.
+pub enum Exit {
+    Quit,
+    NewThread,
+    OpenThread(String),
 }
 
 /// How the next turn starts.
@@ -507,13 +517,50 @@ impl App {
         }
     }
 
-    /// A known slash command, at any time. `/handoff` needs the engine itself, so mid-turn it
-    /// says so instead of reaching the model.
+    /// `/resume` opens a bottom-anchored thread picker for this directory.
+    fn resume_command(&mut self) {
+        if self.root().is_running() {
+            self.note("↳ /resume runs between turns · Esc stops this one", Tone::Muted);
+            return;
+        }
+        if self.background_task_count() > 0 {
+            self.note(
+                "↳ Background tasks are running · /kill first before switching threads",
+                Tone::Muted,
+            );
+            return;
+        }
+        match chicken_core::session::recent_threads(&self.home, &self.cwd) {
+            Ok(threads) if threads.is_empty() => {
+                self.note("No saved threads in this directory yet", Tone::Muted);
+            }
+            Ok(threads) => {
+                let current = self.handle.session_id();
+                self.overlay = Some(Box::new(ResumeOverlay::new(threads, current)));
+            }
+            Err(e) => self.note(format!("! Resume: {e:#}"), Tone::Error),
+        }
+    }
+
+    /// A known slash command, at any time. `/handoff` and `/new` need the engine between turns.
     fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
         let running = self.root().is_running();
         match name {
             "/fast" => self.fast_command(args),
             "/model" => self.model_command(),
+            "/new" => {
+                if running {
+                    self.note("↳ /new runs between turns · Esc stops this one", Tone::Muted);
+                } else if self.background_task_count() > 0 {
+                    self.note(
+                        "↳ Background tasks are running · /kill first before starting a new thread",
+                        Tone::Muted,
+                    );
+                } else {
+                    return Next::NewThread;
+                }
+            }
+            "/resume" => self.resume_command(),
             "/stats" => self.overlay = Some(Box::new(StatsPanel)),
             "/copy" => self.copy_command(args),
             "/voice" => self.toggle_recording(),
@@ -1086,18 +1133,18 @@ enum Idle {
     Wake(Wakeup),
     Handoff,
     PastCeiling,
+    NewThread,
     OpenThread(String),
     Quit,
 }
 
-/// The interactive chat. Returns when the user quits, or with a closed subagent's thread ID
-/// when the user chose to continue that thread instead.
+/// The interactive chat. Returns why it exited: quit, `/new`, or `/resume` / subagent thread.
 pub async fn chat(
     engine: &mut Engine,
     handle: EngineHandle,
     mut events: mpsc::UnboundedReceiver<AgentEvent>,
     opts: ChatOptions,
-) -> Result<Option<String>> {
+) -> Result<Exit> {
     let fresh_catalog = Arc::new(Mutex::new(None));
     if !opts.demo {
         // Refresh the catalog quietly; `/model` picks it up when it lands.
@@ -1162,6 +1209,7 @@ pub async fn chat(
                             Next::Stay => {}
                             Next::Send(raw) => break Idle::Send(raw),
                             Next::Quit => break Idle::Quit,
+                            Next::NewThread => break Idle::NewThread,
                             Next::OpenThread(id) => break Idle::OpenThread(id),
                             Next::Handoff => break Idle::Handoff,
                             Next::PastCeiling => break Idle::PastCeiling,
@@ -1184,12 +1232,13 @@ pub async fn chat(
         let start = match idle {
             Idle::Quit => {
                 app.shutdown_background().await;
-                return Ok(None);
+                return Ok(Exit::Quit);
             }
-            Idle::OpenThread(id) => return Ok(Some(id)),
+            Idle::NewThread => return Ok(Exit::NewThread),
+            Idle::OpenThread(id) => return Ok(Exit::OpenThread(id)),
             Idle::Send(raw) if matches!(raw.trim(), "/quit" | "/exit") => {
                 app.shutdown_background().await;
-                return Ok(None);
+                return Ok(Exit::Quit);
             }
             Idle::Send(raw) => match app.command(engine, &raw).await {
                 Some(start) => start,
@@ -1223,7 +1272,7 @@ pub async fn chat(
                 drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
             }
         };
-        let Some(result) = result else { return Ok(None) };
+        let Some(result) = result else { return Ok(Exit::Quit) };
         app.finish_turn(&result);
     }
 }
