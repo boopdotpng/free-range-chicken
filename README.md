@@ -32,5 +32,3 @@ Press Enter during a turn to queue a note, or ↑ to pull unsent notes back for 
 Three reads look like one line that changes from “Reading 3 files…” to “Read 3 files.” The reads actually start while the model is still generating. You can type through the whole thing without the prompt jumping around.
 
 That’s [what we want to borrow](FINDINGS.md#claude-codes-renderer-what-to-yoink): a scrollable fullscreen transcript, stable Markdown, grouped activity you can expand, and a composer that stays responsive. A steer should reach the current task, a follow-up should wait, and stopping the foreground shouldn’t kill detached work.
-
-##
