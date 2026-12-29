@@ -181,7 +181,7 @@ impl Component for StatusLine {
             return;
         }
 
-        if !cx.quit_armed
+        if cx.quit_armed.is_none()
             && let Some(label) = context_label(cx.session, cx.model.context_window)
             && label.width() <= width as usize
         {

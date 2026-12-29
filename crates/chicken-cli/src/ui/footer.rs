@@ -24,8 +24,13 @@ pub struct Footer {
 }
 
 fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> {
-    if cx.quit_armed {
-        return vec![Span::styled("Press Ctrl+C again to quit", accent())];
+    if let Some(key) = cx.quit_armed {
+        let label = if key == 'd' {
+            "Press Ctrl+D again to quit"
+        } else {
+            "Press Ctrl+C again to quit"
+        };
+        return vec![Span::styled(label, accent())];
     }
     let mut spans = Vec::new();
     if let Some((added, removed)) = cx.root.session_diffstat() {

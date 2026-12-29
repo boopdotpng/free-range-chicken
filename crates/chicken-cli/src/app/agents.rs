@@ -104,7 +104,7 @@ impl App {
             focus: self.focus,
             yolo: self.handle.yolo(),
             dock_focused: true,
-            quit_armed: false,
+            quit_armed: None,
             quit_confirm: None,
             toast: None,
             stash: self.stash.as_slice(),

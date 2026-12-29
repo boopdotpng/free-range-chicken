@@ -70,7 +70,7 @@ pub struct Cx<'a> {
     pub yolo: bool,
     /// Keyboard focus is currently in the subagent dock below the composer.
     pub dock_focused: bool,
-    pub quit_armed: bool,
+    pub quit_armed: Option<char>,
     /// When set, user tried to exit while N background tasks (jobs/chicks) are still running.
     pub quit_confirm: Option<usize>,
     /// Transient notice shown right above the composer's top rule (e.g. `✓ Copied 30 lines`).

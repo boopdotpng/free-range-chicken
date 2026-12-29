@@ -164,7 +164,7 @@ pub struct App {
     attachments: PathBuf,
     details: bool,
     focus: bool,
-    quit_until: Option<Instant>,
+    quit_until: Option<(char, Instant)>,
     /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
     quit_confirm: bool,
     reduced_motion: bool,
@@ -202,6 +202,9 @@ pub struct App {
     toast: Option<(String, Instant)>,
     /// Prompts stashed on this thread via `Ctrl+S` (LIFO, persisted in `stash.json`).
     stash: Vec<StashedPrompt>,
+    /// Tracks an untouched prompt just popped by `Ctrl+S` (`(raw_draft_text, remaining_to_cycle)`)
+    /// so repeated `Ctrl+S` cycles through all stashed prompts instead of bouncing on the top one.
+    stash_browse: Option<(String, usize)>,
     /// Screen row of the `› Stashed:` line drawn last frame, for click-to-restore.
     stash_row: Option<u16>,
     /// HTTP client for lightweight background calls (e.g. `gpt-6-luna` thread title generation).
@@ -310,7 +313,9 @@ impl App {
         self.last_draw = now;
         let settings = self.handle.settings();
         let model = self.handle.model();
-        let quit_armed = self.quit_until.is_some_and(|t| now < t);
+        let quit_armed = self
+            .quit_until
+            .and_then(|(k, t)| (now < t).then_some(k));
         let bg_count = self.background_task_count();
         if self.quit_confirm && bg_count == 0 {
             self.quit_confirm = false;
@@ -524,7 +529,7 @@ impl App {
             active.then(|| now + cadence),
             pane.session.deadline(),
             root.session.deadline(),
-            self.quit_until,
+            self.quit_until.map(|(_, t)| t),
             self.toast.as_ref().map(|(_, until)| *until),
             mascot::CUES.get(root.transcript.pose).map(|c| self.intro + *c),
             (!pane.session.jobs.is_empty() || !root.session.loops.is_empty())
@@ -541,7 +546,7 @@ impl App {
         for pane in &mut self.stack {
             pane.session.tick(now);
         }
-        if self.quit_until.is_some_and(|t| now >= t) {
+        if self.quit_until.is_some_and(|(_, t)| now >= t) {
             self.quit_until = None;
         }
         let root = &mut self.stack[0];
@@ -1154,11 +1159,45 @@ impl App {
         let _ = chicken_core::session::save_thread_stash(&self.home, &sid, &self.stash);
     }
 
-    /// `Ctrl+S`: stash the current draft if non-empty, else pop the top stashed prompt.
+    /// `Ctrl+S`: stash a typed draft, pop the top stash when empty, or cycle through remaining
+    /// stashed prompts on repeated `Ctrl+S` while the restored draft is untouched.
     /// Stashes stay parked across turns, quits, and `/resume` until explicitly restored.
     fn stash_or_pop(&mut self) {
-        let has_draft = !self.pane().composer.model.draft.text.trim().is_empty();
+        let draft_text = self.pane().composer.model.draft.text.clone();
+        let has_draft = !draft_text.trim().is_empty();
         if has_draft {
+            if let Some((saved, remaining)) = self.stash_browse.take()
+                && saved == draft_text
+            {
+                let current = self.take_draft_as_stash();
+                if remaining > 0
+                    && let Some(next) = self.stash.pop()
+                {
+                    self.stash.insert(0, current);
+                    self.restore_stashed_prompt(next);
+                    let next_text = self.pane().composer.model.draft.text.clone();
+                    let left = remaining - 1;
+                    self.stash_browse = Some((next_text, left));
+                    self.persist_stash();
+                    self.show_toast(if left > 0 {
+                        format!("Restored stash ({left} more · Ctrl+S next)")
+                    } else {
+                        "Restored oldest stash · Ctrl+S to re-stash".into()
+                    });
+                    return;
+                }
+                // Walked through every stashed item: put it back cleanly in original order.
+                self.stash.insert(0, current);
+                self.persist_stash();
+                let n = self.stash.len();
+                self.show_toast(if n > 1 {
+                    format!("Returned to stash ({n})")
+                } else {
+                    "Stashed prompt".into()
+                });
+                return;
+            }
+            self.stash_browse = None;
             let entry = self.take_draft_as_stash();
             self.stash.push(entry);
             self.persist_stash();
@@ -1169,27 +1208,42 @@ impl App {
                 "Stashed prompt".into()
             });
         } else if let Some(entry) = self.stash.pop() {
+            let left = self.stash.len();
             self.restore_stashed_prompt(entry);
+            let restored_text = self.pane().composer.model.draft.text.clone();
+            self.stash_browse = Some((restored_text, left));
             self.persist_stash();
-            self.show_toast("Restored stashed prompt");
+            self.show_toast(if left > 0 {
+                format!("Restored stash ({left} more · Ctrl+S next)")
+            } else {
+                "Restored stashed prompt".into()
+            });
         } else {
+            self.stash_browse = None;
             self.show_toast("Nothing to stash");
         }
     }
 
-    /// Clicking the `› Stashed:` line pops the top stash (stashing any typed draft first so
-    /// nothing is ever lost).
+    /// Clicking the `› Stashed:` line pops the top stash (parking any draft at the bottom of the
+    /// stash so repeated clicks cycle through every stashed prompt without losing anything).
     fn click_stash(&mut self) {
         let Some(top) = self.stash.pop() else {
             return;
         };
         if !self.pane().composer.model.draft.text.trim().is_empty() {
             let current = self.take_draft_as_stash();
-            self.stash.push(current);
+            self.stash.insert(0, current);
         }
+        let left = self.stash.len();
         self.restore_stashed_prompt(top);
+        let restored_text = self.pane().composer.model.draft.text.clone();
+        self.stash_browse = Some((restored_text, left));
         self.persist_stash();
-        self.show_toast("Restored stashed prompt");
+        self.show_toast(if left > 0 {
+            format!("Restored stash ({left} more · Ctrl+S next)")
+        } else {
+            "Restored stashed prompt".into()
+        });
     }
 
     fn take_draft_as_stash(&mut self) -> StashedPrompt {
@@ -1617,7 +1671,10 @@ impl App {
                 _ => return Next::Stay,
             }
         }
-        let armed = self.quit_until.take().is_some_and(|t| Instant::now() < t);
+        let armed = self
+            .quit_until
+            .take()
+            .and_then(|(k, t)| (Instant::now() < t).then_some(k));
         if let Some(next) = self.context_choice(&key) {
             return next;
         }
@@ -1703,7 +1760,7 @@ impl App {
             focus: *focus,
             yolo,
             dock_focused: dock.focused,
-            quit_armed: false,
+            quit_armed: None,
             quit_confirm: None,
             toast: None,
             stash: stash.as_slice(),
@@ -1729,7 +1786,7 @@ impl App {
     }
 
     /// Keys no component took.
-    fn global_key(&mut self, key: &KeyEvent, armed: bool) -> Next {
+    fn global_key(&mut self, key: &KeyEvent, armed: Option<char>) -> Next {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let running = self.root().is_running();
         match key.code {
@@ -1748,15 +1805,20 @@ impl App {
             {
                 self.pane().transcript.scroll = 0;
             }
-            KeyCode::Char('d') if ctrl => return self.request_quit(),
+            KeyCode::Char('d') if ctrl => {
+                if armed == Some('d') {
+                    return self.request_quit();
+                }
+                self.quit_until = Some(('d', Instant::now() + QUIT_WINDOW));
+            }
             KeyCode::Char('c') if ctrl => {
-                if armed {
+                if armed == Some('c') {
                     return self.request_quit();
                 }
                 if running {
                     self.handle.cancel();
                 }
-                self.quit_until = Some(Instant::now() + QUIT_WINDOW);
+                self.quit_until = Some(('c', Instant::now() + QUIT_WINDOW));
             }
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => self.step_effort(1),
@@ -2099,6 +2161,7 @@ pub async fn chat(
         selected_text: String::new(),
         toast: None,
         stash: saved_stash,
+        stash_browse: None,
         stash_row: None,
         http: opts.http,
         thread_title: saved_title,

@@ -645,7 +645,7 @@ mod tests {
             focus: false,
             yolo: false,
             dock_focused: false,
-            quit_armed: false,
+            quit_armed: None,
             quit_confirm: None,
             toast: None,
             stash: &[],
