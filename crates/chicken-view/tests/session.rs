@@ -100,7 +100,7 @@ fn calls_between_prose_form_one_stretch_matched_by_call_id() {
         labels(&s),
         [
             "A: Looking. ",
-            "[Ran cargo test ✗ exit 101 · explored 1 file, 1 search]",
+            "[Tested cargo test ✗ exit 101 · explored 1 file, 1 search]",
             "A: Found it. ",
             "[Edited a file]"
         ]
@@ -134,7 +134,7 @@ fn code_programs_are_one_step_of_their_main_kind() {
         st.steps[0].notes,
         ["Read a.rs"]
     );
-    assert_eq!(st.summary(), "Read a.rs, b.rs");
+    assert_eq!(st.summary(), "Explored 2 files, 1 search");
 }
 
 #[test]
@@ -149,7 +149,8 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
         delta("p", &"x".repeat(2048)),
     ]);
     let step = stretch(&s, 0).current().unwrap();
-    assert_eq!(step.preview_target.as_deref(), Some("const entries = await read('.')"));
+    // Raw JS lines don't flicker into the live target while streaming.
+    assert_eq!(step.preview_target, None);
     assert!(step.written > 2048);
     assert_eq!(step.outcome, Outcome::Writing);
     s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
@@ -535,9 +536,10 @@ fn restored_checks_only_show_a_pass_for_a_recorded_success() {
     ])).unwrap();
     let mut s = Session::new();
     s.restore(&history);
-    assert_eq!(stretch(&s, 0).summary(), "Ran cargo test ✗ exit 101, cargo check ✓");
-    assert_eq!(stretch(&s, 2).summary(), "Ran cargo test");
+    assert_eq!(stretch(&s, 0).summary(), "Checked cargo test ✗ exit 101, cargo check ✓");
+    assert_eq!(stretch(&s, 2).summary(), "Tested cargo test");
     assert_eq!(stretch(&s, 2).beats(false)[0].ok, None);
+    assert_eq!(stretch(&s, 0).steps[0].run_ms(), Some(1200));
 }
 
 #[test]

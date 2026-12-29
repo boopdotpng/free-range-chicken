@@ -176,7 +176,11 @@ impl ModelClient for ScriptedModel {
         }
         self.inner.requests.lock().unwrap().push(history.to_vec());
         let first_user = history.iter().find_map(|h| match h {
-            HistoryItem::User { text, .. } => Some(text.clone()),
+            HistoryItem::User { source, text, .. }
+                if *source != crate::types::UserSource::Context =>
+            {
+                Some(text.clone())
+            }
             _ => None,
         });
         let steps = {

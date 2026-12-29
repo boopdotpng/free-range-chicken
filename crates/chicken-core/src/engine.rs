@@ -10,11 +10,12 @@
 //!   and their notifications survive.
 //! - Background jobs that finish during a turn are reported to the model at the next boundary;
 //!   ones that finish while idle wait in `pending_job_notifications`.
-//! - `handoff(note)` (model) or `Engine::handoff` (user) continues in a fresh session.
+//! - Automatic background compaction (and user `/compact`) rolls over into a fresh session
+//!   while keeping JS state and background jobs alive.
 
 use crate::broker::{
-    EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker, clip_shell_output,
-    head_tail_clip, truncate_one_line,
+    EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker, WaitRequest,
+    clip_shell_output, head_tail_clip, truncate_one_line,
 };
 use crate::profile::{self, ToolMode};
 use crate::repl::CodeRepl;
@@ -24,23 +25,42 @@ use crate::types::{
     TokenUsage, UserSource, WireToolCall,
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
-use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER, HANDOFF_HEADER};
+use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER};
 use crate::workspace::{discover_workspace, git_status_short};
 use anyhow::{Result, anyhow, bail};
 use chicken_mcp::{McpManager, discover_mcp_configs};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 const MODEL_RETRIES: u32 = 3;
 
+/// Back-channel from a subagent to its parent engine.
+#[derive(Clone)]
+pub struct ParentChannel {
+    pub inbox: mpsc::UnboundedSender<InboxItem>,
+    pub from: String,
+    pub parent_name: String,
+    pub inbox_seq: Arc<AtomicU64>,
+    pub wake_notify: Arc<Notify>,
+}
+
+impl ParentChannel {
+    fn send(&self, item: InboxItem) -> std::result::Result<(), mpsc::error::SendError<InboxItem>> {
+        self.inbox.send(item)?;
+        self.inbox_seq.fetch_add(1, Ordering::SeqCst);
+        self.wake_notify.notify_waiters();
+        Ok(())
+    }
+}
+
 pub struct EngineOptions {
     pub cwd: PathBuf,
-    /// Session storage, telemetry and system.md. Inherited by handoffs and subagents.
+    /// Session storage, telemetry and system.md. Inherited by compactions and subagents.
     pub home: PathBuf,
     pub model: Arc<dyn ModelClient>,
     pub effort: ReasoningEffort,
@@ -62,8 +82,8 @@ pub struct EngineOptions {
     pub job_table: Option<Arc<JobTable>>,
     /// Set for subagents: links the child's thread to its parent's.
     pub parent: Option<ParentLink>,
-    /// Set for subagents: where `message("parent", ..)` goes, and the name it's signed with.
-    pub parent_inbox: Option<(mpsc::UnboundedSender<InboxItem>, String)>,
+    /// Set for subagents: where `message("parent", ..)` and completion wakeups go.
+    pub parent_channel: Option<ParentChannel>,
     /// Automatic compaction thresholds; `None` turns it off (the turn then pauses at the
     /// ceiling and the user chooses). The default scales with the model's context window.
     pub compact: Option<profile::CompactAt>,
@@ -130,7 +150,7 @@ impl EngineOptions {
             prompt_cache_key: None,
             job_table: None,
             parent: None,
-            parent_inbox: None,
+            parent_channel: None,
             compact: Some(profile::CompactAt::default()),
             model_info: crate::models::ModelInfo::default_model(),
         }
@@ -145,12 +165,12 @@ pub struct TurnReport {
     pub elapsed_ms: u64,
     pub summary: String,
     /// The turn stopped before a request that would pass the context ceiling. Nothing was
-    /// lost; the frontend offers: `ask_for_handoff`, `handoff(note)` or `allow_past_ceiling`.
+    /// lost; the frontend offers `/compact`, `allow_past_ceiling`, or `/new`.
     pub context_full: bool,
 }
 
 /// A summary of `history[..covered]`, being written or ready. Stale once `epoch` changes
-/// (a handoff or compaction replaced the history it covers).
+/// (a compaction replaced the history it covers).
 enum Compactor {
     Running {
         epoch: u64,
@@ -172,9 +192,10 @@ impl Compactor {
     }
 }
 
-enum Rollover {
-    Handoff { note: String, by_model: bool },
-    Compaction { item: HistoryItem, covered: usize, waited_ms: u64 },
+struct CompactionRollover {
+    item: HistoryItem,
+    covered: usize,
+    waited_ms: u64,
 }
 
 /// Asks the model for a compaction of `history` (one request with a trigger item appended).
@@ -197,8 +218,7 @@ async fn compact_history(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PastCeiling {
     No,
-    ThisTurn,
-    UntilHandoff,
+    UntilCompaction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -221,11 +241,10 @@ struct Steer {
     audio: Vec<AudioAttachment>,
 }
 
-/// State shared between the engine, its handle and the subagent/handoff hooks.
+/// State shared between the engine, its handle and the subagent/wait hooks.
 struct Shared {
     input: std::sync::Mutex<TurnInput>,
     cancel_tx: watch::Sender<bool>,
-    pending_handoff: std::sync::Mutex<Option<String>>,
     /// Committed history, for forked subagents.
     history_snapshot: std::sync::Mutex<Vec<HistoryItem>>,
     settings: std::sync::Mutex<Settings>,
@@ -237,6 +256,8 @@ struct Shared {
     agents: std::sync::Mutex<HashMap<String, AgentEntry>>,
     agent_seq: AtomicU64,
     inbox_tx: mpsc::UnboundedSender<InboxItem>,
+    inbox_seq: Arc<AtomicU64>,
+    wake_notify: Arc<Notify>,
 }
 
 struct AgentEntry {
@@ -245,6 +266,8 @@ struct AgentEntry {
     handle: EngineHandle,
     /// Wakes the idle subagent with a new turn. Dropping it ends the subagent.
     mailbox: mpsc::UnboundedSender<String>,
+    /// True from spawn / wake delivery until the subagent finishes its turn and reports.
+    active: Arc<AtomicBool>,
     /// Set when the user stopped this subagent alone, so the parent hears why.
     stopped: Arc<AtomicBool>,
 }
@@ -252,6 +275,7 @@ struct AgentEntry {
 impl AgentEntry {
     /// Into the running turn at its next step, or as a new turn if it's idle.
     fn deliver(&self, text: String) {
+        self.active.store(true, Ordering::SeqCst);
         if !self.handle.steer(text.clone()) {
             let _ = self.mailbox.send(text);
         }
@@ -297,6 +321,8 @@ impl EngineHandle {
             return false;
         }
         input.steers.push(Steer { text, images, audio });
+        drop(input);
+        self.shared.wake_notify.notify_waiters();
         true
     }
 
@@ -502,14 +528,25 @@ impl Engine {
         };
 
         let resumed = opts.resume_session.is_some();
-        let history = if resumed {
+        let mut history = if resumed {
             session.load_history()?
         } else if let Some(h) = opts.initial_history.clone() {
             h
         } else {
             base_history(&opts.cwd, &opts.home, &mcp, opts.depth == 0).await
         };
-            if !resumed {
+        if !resumed {
+            // Appended after any inherited prefix so forked subagents keep KV prefix caching,
+            // while giving the child accurate facts about its identity and environment.
+            if let Some(pc) = &opts.parent_channel {
+                history.push(HistoryItem::notice(
+                    UserSource::Context,
+                    format!(
+                        "<agent>\nname: {}\nparent: {}\nfinal_response_recipient: parent\nworkspace: shared\njavascript_context: independent\n</agent>",
+                        pc.from, pc.parent_name
+                    ),
+                ));
+            }
             for item in &history {
                 session.append_history(item)?;
             }
@@ -535,7 +572,6 @@ impl Engine {
         let shared = Arc::new(Shared {
             input: std::sync::Mutex::default(),
             cancel_tx: watch::channel(false).0,
-            pending_handoff: std::sync::Mutex::new(None),
             history_snapshot: std::sync::Mutex::new(history.clone()),
             model: std::sync::Mutex::new(opts.model_info.clone()),
             settings: std::sync::Mutex::new(Settings {
@@ -548,7 +584,15 @@ impl Engine {
             agents: std::sync::Mutex::default(),
             agent_seq: AtomicU64::new(1),
             inbox_tx,
+            inbox_seq: Arc::new(AtomicU64::new(0)),
+            wake_notify: Arc::new(Notify::new()),
         });
+
+        let self_name = opts
+            .parent_channel
+            .as_ref()
+            .map(|p| p.from.clone())
+            .unwrap_or_else(|| "main".into());
 
         broker
             .set_hooks(Arc::new(Hooks {
@@ -559,10 +603,11 @@ impl Engine {
                 mcp: mcp.clone(),
                 http: opts.http.clone(),
                 depth: opts.depth,
+                self_name,
                 events_tx: events_tx.clone(),
                 job_tx,
                 job_table: broker.job_table(),
-                parent_inbox: opts.parent_inbox.clone(),
+                parent_channel: opts.parent_channel.clone(),
             }))
             .await;
 
@@ -731,27 +776,60 @@ impl Engine {
         running
     }
 
-    /// User-initiated handoff: continue in a fresh context with `note`.
-    pub async fn handoff(&mut self, note: &str) -> Result<()> {
-        self.roll_over(Rollover::Handoff { note: note.to_string(), by_model: false })
-            .await
+    /// User-initiated compaction (`/compact`): summarize the conversation now and roll over to a
+    /// compacted context while keeping JS state and background jobs alive.
+    pub async fn compact(&mut self) -> Result<()> {
+        if !self.has_messages() {
+            bail!("nothing to compact yet");
+        }
+        let waited = Instant::now();
+        let ready = match self.compactor.take() {
+            Some(Compactor::Ready { epoch, covered, item })
+                if epoch == self.epoch && covered == self.history.len() =>
+            {
+                Some((covered, item))
+            }
+            Some(Compactor::Running { epoch, covered, task })
+                if epoch == self.epoch && covered == self.history.len() =>
+            {
+                self.emit(AgentEvent::CompactionStarted { background: false });
+                match task.await {
+                    Ok(Ok(item)) => Some((covered, item)),
+                    _ => None,
+                }
+            }
+            Some(Compactor::Running { task, .. }) => {
+                task.abort();
+                None
+            }
+            _ => None,
+        };
+        let (covered, item) = match ready {
+            Some(r) => r,
+            None => {
+                self.emit(AgentEvent::CompactionStarted { background: false });
+                let covered = self.history.len();
+                let item = compact_history(
+                    self.model.fork(),
+                    self.build_config(),
+                    self.history.clone(),
+                )
+                .await?;
+                (covered, item)
+            }
+        };
+        let waited_ms = waited.elapsed().as_millis() as u64;
+        self.roll_over(CompactionRollover {
+            item,
+            covered,
+            waited_ms,
+        })
+        .await
     }
 
-    /// The user's choice at the ceiling: one more turn past it, asking the model to hand off.
-    pub async fn ask_for_handoff(&mut self) -> Result<TurnReport> {
-        self.past_ceiling = PastCeiling::ThisTurn;
-        self.next_turn_is_wake = true;
-        let text = format!(
-            "[context: {}k of {}k tokens. The user asks you to call handoff(note) now, with what a fresh context needs to continue.]",
-            self.estimated_next_input() / 1000,
-            self.ceiling() / 1000
-        );
-        self.run_turn(&text, Vec::new()).await
-    }
-
-    /// The user's choice at the ceiling: keep going past it, at 2x cost, until the next handoff.
+    /// The user's choice at the ceiling: keep going past it, at 2x cost, until the next compaction.
     pub fn allow_past_ceiling(&mut self) {
-        self.past_ceiling = PastCeiling::UntilHandoff;
+        self.past_ceiling = PastCeiling::UntilCompaction;
     }
 
     /// Tokens the next request would send: the last request's total plus everything added
@@ -864,10 +942,6 @@ impl Engine {
             self.maybe_compact(true).await;
         }
         self.shared.input.lock().unwrap().running = false;
-        self.shared.pending_handoff.lock().unwrap().take();
-        if self.past_ceiling == PastCeiling::ThisTurn {
-            self.past_ceiling = PastCeiling::No;
-        }
         if let Err(e) = &res {
             self.emit(AgentEvent::Error {
                 message: format!("{e:#}"),
@@ -977,15 +1051,7 @@ impl Engine {
             for item in out.items {
                 self.push(item).await;
             }
-            let n_results = results.len();
-            for (idx, (call_id, is_custom, mut result)) in results.into_iter().enumerate() {
-                if idx + 1 == n_results {
-                    let transcript = self.session.lock().await.transcript_path.clone();
-                    if let Some(hint) = profile::context_hint(self.context_tokens(), self.ceiling(), &transcript) {
-                        result.output.push_str("\n\n");
-                        result.output.push_str(&hint);
-                    }
-                }
+            for (call_id, is_custom, result) in results {
                 self.push(HistoryItem::ToolOutput {
                     call_id,
                     is_custom,
@@ -1005,11 +1071,7 @@ impl Engine {
                 break;
             }
 
-            let handoff_note = self.shared.pending_handoff.lock().unwrap().take();
-            let continuing = had_tool_calls || handoff_note.is_some();
-            if let Some(note) = handoff_note {
-                self.roll_over(Rollover::Handoff { note, by_model: true }).await?;
-            }
+            let continuing = had_tool_calls;
 
             if had_tool_calls {
                 // Finished jobs and subagent mail go to the model now.
@@ -1333,7 +1395,7 @@ impl Engine {
             };
             if let Some((covered, item)) = ready {
                 let waited_ms = waited.elapsed().as_millis() as u64;
-                match self.roll_over(Rollover::Compaction { item, covered, waited_ms }).await {
+                match self.roll_over(CompactionRollover { item, covered, waited_ms }).await {
                     Ok(()) => self.compactions_this_turn += 1,
                     Err(e) => tracing::warn!("could not switch to the compacted context: {e:#}"),
                 }
@@ -1370,11 +1432,12 @@ impl Engine {
         self.emit(AgentEvent::CompactionStarted { background: true });
     }
 
-    /// Replace the history with a fresh context in a new session file: after a handoff (the
-    /// note), or a compaction (the summary item plus everything after its snapshot, verbatim).
-    async fn roll_over(&mut self, how: Rollover) -> Result<()> {
+    /// Replace the history with a compacted context in a new session file: the summary item,
+    /// verbatim user words across the session chain, and everything after the snapshot.
+    async fn roll_over(&mut self, how: CompactionRollover) -> Result<()> {
+        const MAX_CARRIED_USER_WORDS: usize = 24;
         let tokens_before = self.estimated_next_input();
-        let (prev_transcript, prev_conversation, mut recent, prev_origin) = {
+        let (prev_transcript, prev_conversation, all_user_words, prev_origin) = {
             let s = self.session.lock().await;
             (
                 s.transcript_path.clone(),
@@ -1384,22 +1447,20 @@ impl Engine {
             )
         };
         // The chain's first request: carried from the last rollover, or this context's first.
-        let origin = prev_origin.or_else(|| recent.first().cloned());
-        let tail: Vec<HistoryItem> = match &how {
-            Rollover::Compaction { covered, .. } => self.history[(*covered).min(self.history.len())..]
-                .iter()
-                .filter(|i| !matches!(i, HistoryItem::Reasoning { .. }))
-                .cloned()
-                .collect(),
-            Rollover::Handoff { .. } => Vec::new(),
-        };
+        let origin = prev_origin.or_else(|| all_user_words.first().cloned());
+        let tail: Vec<HistoryItem> = self.history[how.covered.min(self.history.len())..]
+            .iter()
+            .filter(|i| !matches!(i, HistoryItem::Reasoning { .. }))
+            .cloned()
+            .collect();
         // Messages already in the verbatim tail need not be repeated in the facts.
+        let mut recent = all_user_words.clone();
         recent.retain(|w| {
             !tail.iter().any(|i| matches!(i, HistoryItem::User { text, .. } if *text == w.text))
         });
         let mut live = self.broker.running_job_lines().await;
         for a in self.shared.agents.lock().unwrap().values() {
-            let state = if a.handle.shared.input.lock().unwrap().running { "working" } else { "idle" };
+            let state = if a.active.load(Ordering::SeqCst) { "working" } else { "idle" };
             live.push(format!("subagent {} · {state}", a.name));
         }
         let git = git_status_short(&self.cwd);
@@ -1416,15 +1477,23 @@ impl Engine {
         if let Some(o) = &origin {
             new_session.set_origin(o)?;
         }
-        let (header, note, by_model) = match &how {
-            Rollover::Handoff { note, by_model } => (HANDOFF_HEADER, Some(note.as_str()), *by_model),
-            Rollover::Compaction { .. } => (COMPACTION_HEADER, None, false),
-        };
+        // Carry a bounded rolling record of actual human utterances across successive compactions
+        // so later compactions keep the user's real objective even when message 1 wasn't the task.
+        let mut carried: Vec<UserWords> = all_user_words
+            .into_iter()
+            .filter(|w| origin.as_ref().is_none_or(|o| o.text != w.text))
+            .collect();
+        if carried.len() > MAX_CARRIED_USER_WORDS {
+            carried.drain(..carried.len() - MAX_CARRIED_USER_WORDS);
+        }
+        for w in &carried {
+            let _ = new_session.record_user_words(w);
+        }
         let facts = handoff_message(&HandoffFacts {
-            header,
+            header: COMPACTION_HEADER,
             origin: origin.as_ref(),
-            note,
-            note_by_model: by_model,
+            note: None,
+            note_by_model: false,
             recent: &recent,
             live: &live,
             git_status: git.as_deref(),
@@ -1449,32 +1518,18 @@ impl Engine {
         for item in base_history(&self.cwd, &self.home, &self.mcp, self.depth == 0).await {
             self.push(item).await;
         }
-        match how {
-            Rollover::Handoff { .. } => {
-                // A handoff is a fresh start: no JS state, no read history.
-                self.repl.reset().await;
-                self.broker.clear_read_cache().await;
-                self.push(HistoryItem::notice(UserSource::Context, facts)).await;
-                self.emit(AgentEvent::HandoffTriggered {
-                    new_session_id: new_id,
-                    prev_transcript_path: prev_transcript.display().to_string(),
-                });
-            }
-            Rollover::Compaction { item, waited_ms, .. } => {
-                // The same work continues: JS state stays, so the verbatim tail still holds.
-                self.push(item).await;
-                self.push(HistoryItem::notice(UserSource::Context, facts)).await;
-                for i in tail {
-                    self.push(i).await;
-                }
-                self.emit(AgentEvent::Compacted {
-                    new_session_id: new_id,
-                    prev_transcript_path: prev_transcript.display().to_string(),
-                    waited_ms,
-                    tokens_before,
-                });
-            }
+        // The same work continues: JS state stays, so the verbatim tail still holds.
+        self.push(how.item).await;
+        self.push(HistoryItem::notice(UserSource::Context, facts)).await;
+        for i in tail {
+            self.push(i).await;
         }
+        self.emit(AgentEvent::Compacted {
+            new_session_id: new_id,
+            prev_transcript_path: prev_transcript.display().to_string(),
+            waited_ms: how.waited_ms,
+            tokens_before,
+        });
         Ok(())
     }
 }
@@ -1650,10 +1705,9 @@ impl ToolExec {
             "agent" => self.agent(&tc).await,
             "mcp" => self.mcp(&tc).await,
             "message" => self.message(&tc).await,
-            "handoff" => self.handoff(&tc).await,
             "code" => self.code(&tc).await,
             other => ToolResult::error(format!(
-                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, handoff, mcp, code."
+                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, mcp, code."
             )),
         };
         if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
@@ -1713,7 +1767,8 @@ impl ToolExec {
         };
         let timeout = args.get("timeout_ms").and_then(Value::as_u64);
         let cwd = args.get("cwd").and_then(Value::as_str);
-        match self.broker.bash_run(command, cwd, timeout, false).await {
+        let stdin_pipe = args.get("stdin").and_then(Value::as_bool).unwrap_or(false);
+        match self.broker.bash_run(command, cwd, timeout, stdin_pipe, false).await {
             Ok(r) => {
                 let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
                 let clipped = r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES;
@@ -1809,17 +1864,6 @@ impl ToolExec {
         }
     }
 
-    async fn handoff(&self, tc: &WireToolCall) -> ToolResult {
-        let note = match parse_args(&tc.arguments) {
-            Ok(a) => a.get("note").and_then(Value::as_str).unwrap_or("").to_string(),
-            Err(e) => return ToolResult::error(e),
-        };
-        match self.broker.trigger_handoff(note, false).await {
-            Ok(msg) => ToolResult::ok(msg),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
     async fn mcp(&self, tc: &WireToolCall) -> ToolResult {
         let args = match parse_args(&tc.arguments) {
             Ok(a) => a,
@@ -1828,15 +1872,41 @@ impl ToolExec {
         let Some(server) = args.get("server").and_then(Value::as_str) else {
             return ToolResult::error("mcp needs a `server`");
         };
+        let describe = args.get("describe").and_then(Value::as_bool).unwrap_or(false);
         let Some(tool) = args.get("tool").and_then(Value::as_str) else {
             return match self.broker.mcp.describe_server(server).await {
                 Ok(text) => ToolResult::ok(text),
                 Err(e) => ToolResult::error(format!("{e:#}")),
             };
         };
+        if describe {
+            return match self.broker.mcp.describe_tool(server, tool).await {
+                Ok(text) => ToolResult::ok(text),
+                Err(e) => ToolResult::error(format!("{e:#}")),
+            };
+        }
         let arguments = args.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
         match self.broker.mcp_call(server, tool, arguments, false).await {
-            Ok((output, images, ok)) => ToolResult { output, images, ok },
+            Ok((out, images)) => {
+                // Preserve multi-block / structuredContent envelopes without concatenating JSON + notices.
+                let output = if out.structured_content.is_some() || out.content.len() > 1 {
+                    let mut env = serde_json::json!({
+                        "content": out.content,
+                        "isError": out.is_error,
+                    });
+                    if let Some(sc) = &out.structured_content {
+                        env["structuredContent"] = sc.clone();
+                    }
+                    serde_json::to_string_pretty(&env).unwrap_or(out.text)
+                } else {
+                    out.text
+                };
+                ToolResult {
+                    output,
+                    images,
+                    ok: !out.is_error,
+                }
+            }
             Err(e) => ToolResult::error(format!("{e:#}")),
         }
     }
@@ -1873,7 +1943,7 @@ fn parse_args(raw: &str) -> std::result::Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Subagents and handoff
+// Subagents and wait
 
 struct Hooks {
     shared: Weak<Shared>,
@@ -1883,10 +1953,11 @@ struct Hooks {
     mcp: Arc<McpManager>,
     http: reqwest::Client,
     depth: u32,
+    self_name: String,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
     job_tx: mpsc::UnboundedSender<JobNotification>,
     job_table: Arc<JobTable>,
-    parent_inbox: Option<(mpsc::UnboundedSender<InboxItem>, String)>,
+    parent_channel: Option<ParentChannel>,
 }
 
 #[async_trait::async_trait]
@@ -1928,7 +1999,9 @@ impl EngineHooks for Hooks {
         opts.http = self.http.clone();
         opts.depth = self.depth + 1;
         opts.job_table = Some(self.job_table.clone());
-        // The prompt goes in as written: no harness framing around it.
+        let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
+        // The prompt goes in verbatim; `<agent>` identity facts are appended in `Engine::new`
+        // right after any inherited prefix so forked subagents keep KV prefix caching.
         let task = prompt.clone();
         if fork {
             opts.initial_history = Some(shared.history_snapshot.lock().unwrap().clone());
@@ -1936,12 +2009,18 @@ impl EngineHooks for Hooks {
             opts.prompt_cache_key = Some(shared.session_id.lock().unwrap().clone());
         }
 
-        let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
+        let parent_channel = ParentChannel {
+            inbox: shared.inbox_tx.clone(),
+            from: name.clone(),
+            parent_name: self.self_name.clone(),
+            inbox_seq: shared.inbox_seq.clone(),
+            wake_notify: shared.wake_notify.clone(),
+        };
         opts.parent = Some(ParentLink {
             session_id: shared.session_id.lock().unwrap().clone(),
             title: prompt.clone(),
         });
-        opts.parent_inbox = Some((shared.inbox_tx.clone(), name.clone()));
+        opts.parent_channel = Some(parent_channel.clone());
         let (child, child_handle, mut events) = Engine::new(opts).await?;
         let transcript = child.transcript_path().await;
         let _ = self.events_tx.send(AgentEvent::SubagentSpawned {
@@ -1966,6 +2045,7 @@ impl EngineHooks for Hooks {
         });
 
         let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
+        let active = Arc::new(AtomicBool::new(true));
         let stopped = Arc::new(AtomicBool::new(false));
         shared.agents.lock().unwrap().insert(
             activity_id.clone(),
@@ -1973,6 +2053,7 @@ impl EngineHooks for Hooks {
                 name: name.clone(),
                 handle: child_handle.clone(),
                 mailbox,
+                active: active.clone(),
                 stopped: stopped.clone(),
             },
         );
@@ -1983,8 +2064,9 @@ impl EngineHooks for Hooks {
             transcript: transcript.clone(),
             first: (!background).then_some(first_tx),
             mailbox: mailbox_rx,
+            active,
             stopped,
-            parent_inbox: shared.inbox_tx.clone(),
+            parent_channel,
             parent_jobs: self.job_tx.clone(),
             task,
         }));
@@ -2011,12 +2093,12 @@ impl EngineHooks for Hooks {
 
     async fn send_message(&self, to: &str, text: String) -> Result<String> {
         if to == "parent" {
-            let Some((inbox, from)) = &self.parent_inbox else {
+            let Some(parent) = &self.parent_channel else {
                 bail!("there is no parent: this is the top-level agent");
             };
-            inbox
+            parent
                 .send(InboxItem::Message {
-                    from: from.clone(),
+                    from: parent.from.clone(),
                     text,
                 })
                 .map_err(|_| anyhow!("the parent is gone"))?;
@@ -2039,16 +2121,126 @@ impl EngineHooks for Hooks {
         Ok(format!("Sent to {to}."))
     }
 
-    async fn trigger_handoff(&self, note: String) -> Result<String> {
+    async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value> {
+        let WaitRequest {
+            job,
+            agent,
+            timeout_ms,
+            mut cancelled,
+        } = req;
         let shared = self
             .shared
             .upgrade()
             .ok_or_else(|| anyhow!("engine is gone"))?;
-        if note.trim().is_empty() {
-            bail!("handoff needs a note: everything the fresh context must know to continue");
+        let start_inbox = shared.inbox_seq.load(Ordering::SeqCst);
+        let watched_jobs: Vec<String> = self.job_table.running_job_ids().await;
+        let watched_agents: Vec<String> = shared
+            .agents
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.active.load(Ordering::SeqCst))
+            .map(|a| a.name.clone())
+            .collect();
+        let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let job_notify = self.job_table.notify();
+
+        loop {
+            // Register waiters before checking conditions so no concurrent completion can be missed.
+            let wake_fut = shared.wake_notify.notified();
+            let job_fut = job_notify.notified();
+            tokio::pin!(wake_fut, job_fut);
+            wake_fut.as_mut().enable();
+            job_fut.as_mut().enable();
+
+            if !shared.input.lock().unwrap().steers.is_empty() {
+                return Ok(json!({ "event": "steer" }));
+            }
+
+            if let Some(jid) = &job {
+                match self.job_table.job_status(jid).await {
+                    None => bail!("unknown job {jid}"),
+                    Some((false, exit, duration_ms)) => {
+                        return Ok(json!({
+                            "event": "job_completed",
+                            "job_id": jid,
+                            "exit": exit,
+                            "duration_ms": duration_ms,
+                        }));
+                    }
+                    Some((true, _, _)) => {}
+                }
+            } else if let Some(aname) = &agent {
+                let state = {
+                    let agents = shared.agents.lock().unwrap();
+                    agents
+                        .values()
+                        .find(|a| a.name == *aname)
+                        .map(|a| a.active.load(Ordering::SeqCst))
+                };
+                match state {
+                    None => bail!("unknown subagent {aname:?}"),
+                    Some(false) => {
+                        return Ok(json!({
+                            "event": "agent_finished",
+                            "agent": aname,
+                        }));
+                    }
+                    Some(true) => {
+                        if shared.inbox_seq.load(Ordering::SeqCst) != start_inbox {
+                            return Ok(json!({
+                                "event": "agent_message",
+                                "agent": aname,
+                            }));
+                        }
+                    }
+                }
+            } else {
+                for jid in &watched_jobs {
+                    if let Some((false, exit, duration_ms)) = self.job_table.job_status(jid).await {
+                        return Ok(json!({
+                            "event": "job_completed",
+                            "job_id": jid,
+                            "exit": exit,
+                            "duration_ms": duration_ms,
+                        }));
+                    }
+                }
+                {
+                    let agents = shared.agents.lock().unwrap();
+                    for aname in &watched_agents {
+                        let still_active = agents
+                            .values()
+                            .find(|a| a.name == *aname)
+                            .is_some_and(|a| a.active.load(Ordering::SeqCst));
+                        if !still_active {
+                            return Ok(json!({
+                                "event": "agent_finished",
+                                "agent": aname,
+                            }));
+                        }
+                    }
+                }
+                if shared.inbox_seq.load(Ordering::SeqCst) != start_inbox {
+                    return Ok(json!({ "event": "agent_message" }));
+                }
+                if watched_jobs.is_empty() && watched_agents.is_empty() {
+                    return Ok(json!({ "event": "idle" }));
+                }
+            }
+
+            tokio::select! {
+                _ = &mut cancelled => bail!("interrupted by user"),
+                _ = &mut wake_fut => {}
+                _ = &mut job_fut => {}
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return Ok(json!({ "event": "timeout" })),
+            }
         }
-        *shared.pending_handoff.lock().unwrap() = Some(note);
-        Ok("Handoff scheduled. When this tool call returns, the conversation continues in a fresh context that starts with your note.".into())
     }
 }
 
@@ -2059,8 +2251,9 @@ struct AgentActor {
     /// A foreground `agent` call waiting for the first report; later reports go to the inbox.
     first: Option<oneshot::Sender<Result<SubagentReport>>>,
     mailbox: mpsc::UnboundedReceiver<String>,
+    active: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    parent_inbox: mpsc::UnboundedSender<InboxItem>,
+    parent_channel: ParentChannel,
     parent_jobs: mpsc::UnboundedSender<JobNotification>,
     task: String,
 }
@@ -2072,6 +2265,7 @@ async fn run_agent(mut a: AgentActor) {
     let mut input = Some(a.task.clone());
     loop {
         if let Some(text) = input.take() {
+            a.active.store(true, Ordering::SeqCst);
             let result = a.child.run_turn(&text, Vec::new()).await;
             let stopped = a.stopped.swap(false, Ordering::SeqCst);
             let outcome = match result {
@@ -2090,6 +2284,8 @@ async fn run_agent(mut a: AgentActor) {
             };
             match a.first.take() {
                 Some(tx) => {
+                    a.active.store(false, Ordering::SeqCst);
+                    a.parent_channel.wake_notify.notify_waiters();
                     let _ = tx.send(outcome.map(|text| SubagentReport {
                         name: a.name.clone(),
                         text,
@@ -2108,7 +2304,8 @@ async fn run_agent(mut a: AgentActor) {
                             error: format!("{e:#}"),
                         },
                     };
-                    let _ = a.parent_inbox.send(item);
+                    a.active.store(false, Ordering::SeqCst);
+                    let _ = a.parent_channel.send(item);
                 }
             }
         }
@@ -2131,6 +2328,8 @@ async fn run_agent(mut a: AgentActor) {
             }
         }
     }
+    a.active.store(false, Ordering::SeqCst);
+    a.parent_channel.wake_notify.notify_waiters();
     // Closed: anything still running in the background now reports to the parent.
     a.child.hand_over_jobs(&a.parent_jobs).await;
 }

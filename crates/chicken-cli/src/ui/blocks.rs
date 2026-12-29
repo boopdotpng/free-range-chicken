@@ -46,8 +46,8 @@ pub struct Laid {
     pub jobs: Vec<(usize, String)>,
     /// (row, label, path) of `read` image beats/steps (click to expand).
     pub image_rows: Vec<(usize, String, PathBuf)>,
-    /// True for stretches (row 0 is clickable to fold/unfold just that stretch).
-    pub stretch: bool,
+    /// Number of clickable receipt/header rows for a stretch block (0 for non-stretches).
+    pub receipt_rows: usize,
     /// Inline image frames inside this block (for Retina placement + click-to-expand).
     pub images: Vec<ImageBox>,
 }
@@ -98,15 +98,16 @@ pub fn layout(
                 open,
                 width,
                 expanded,
+                cx.focus,
                 cx.now,
                 cx.reduced_motion,
             );
             laid.trouble = s.trouble;
-            laid.volatile = !st.agents.is_empty() || !st.jobs.is_empty();
+            laid.volatile = !st.jobs.is_empty();
             laid.agents = s.agents;
             laid.jobs = s.jobs;
             laid.image_rows = s.image_rows;
-            laid.stretch = true;
+            laid.receipt_rows = s.receipt_rows;
             s.lines
         }
         Block::Status { text, failed } => {

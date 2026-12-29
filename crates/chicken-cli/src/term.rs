@@ -32,8 +32,12 @@ pub enum Progress {
 pub struct Term {
     term: DefaultTerminal,
     graphics: Graphics,
+    mouse: bool,
     /// Protocol images currently on screen, with the screen size they were placed at.
     placed: Vec<(Placement, Rect)>,
+    /// Snapshot of the last drawn frame buffer. Ratatui swaps and resets `current_buffer_mut()`
+    /// at the end of `Terminal::draw`, so selection copy must read from the last drawn frame.
+    last_frame: ratatui::buffer::Buffer,
     last_title: String,
     last_progress: Progress,
 }
@@ -72,7 +76,9 @@ impl Term {
             Self {
                 term,
                 graphics: Graphics::detect(),
+                mouse,
                 placed: Vec::new(),
+                last_frame: ratatui::buffer::Buffer::default(),
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
             },
@@ -104,47 +110,9 @@ impl Term {
         }
     }
 
-    /// Extract plain text from the live rendered frame buffer between two `(col, row)` endpoints,
-    /// reading directly from ratatui's current buffer with zero per-frame cloning.
-    pub fn extract_selection(&mut self, a: (u16, u16), b: (u16, u16)) -> String {
-        let buf = self.term.current_buffer_mut();
-        let area = buf.area;
-        if area.width == 0 || area.height == 0 {
-            return String::new();
-        }
-        let clamp = |(c, r): (u16, u16)| {
-            (
-                c.clamp(area.x, area.right() - 1),
-                r.clamp(area.y, area.bottom() - 1),
-            )
-        };
-        let (a, b) = (clamp(a), clamp(b));
-        let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let mut lines = Vec::new();
-        for row in r0..=r1 {
-            let start_c = if row == r0 { c0 } else { area.x };
-            let end_c = if row == r1 { c1 } else { area.right() - 1 };
-            let mut line = String::new();
-            for col in start_c..=end_c {
-                let sym = buf[(col, row)].symbol();
-                if !sym.is_empty() {
-                    line.push_str(sym);
-                }
-            }
-            lines.push(line.trim_end().to_owned());
-        }
-        // Trim leading/trailing empty lines from accidental blank-row drags.
-        while lines.first().is_some_and(|l| l.is_empty()) {
-            lines.remove(0);
-        }
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+    /// Extract plain text from the last drawn frame buffer between two `(col, row)` endpoints.
+    pub fn extract_selection(&self, a: (u16, u16), b: (u16, u16)) -> String {
+        extract_selection_from_buffer(&self.last_frame, a, b)
     }
 
     pub fn graphics(&self) -> Graphics {
@@ -191,6 +159,7 @@ impl Term {
         let mut links = Vec::new();
         let mut placements = Vec::new();
         let mut area = Rect::default();
+        let mut snapshot = None;
         let result = self.term.draw(|frame| {
             area = frame.area();
             let mut canvas = Canvas::new(frame.buffer_mut());
@@ -198,10 +167,14 @@ impl Term {
             let cursor = canvas.cursor;
             links = std::mem::take(&mut canvas.links);
             placements = std::mem::take(&mut canvas.placements);
+            snapshot = Some(frame.buffer_mut().clone());
             if let Some(c) = cursor {
                 frame.set_cursor_position(c);
             }
         });
+        if let Some(buf) = snapshot {
+            self.last_frame = buf;
+        }
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
@@ -303,12 +276,15 @@ impl Term {
         )?;
         let mut out = io::stdout();
         out.write_all(FOCUS_ON.as_bytes())?;
-        out.write_all(MOUSE_ON.as_bytes())?;
+        if self.mouse {
+            out.write_all(MOUSE_ON.as_bytes())?;
+        }
         out.flush()?;
         // Start with an empty diff buffer. Terminal::clear asks the TTY for a cursor
         // position, which can block over SSH or consume input meant for the composer.
         self.term =
             DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
+        self.last_frame = ratatui::buffer::Buffer::default();
         Ok(result)
     }
 }
@@ -489,6 +465,51 @@ pub fn os_light_mode() -> Option<bool> {
     }
 }
 
+/// Extract plain text from a rendered ratatui buffer between two `(col, row)` endpoints.
+fn extract_selection_from_buffer(
+    buf: &ratatui::buffer::Buffer,
+    a: (u16, u16),
+    b: (u16, u16),
+) -> String {
+    let area = buf.area;
+    if area.width == 0 || area.height == 0 {
+        return String::new();
+    }
+    let clamp = |(c, r): (u16, u16)| {
+        (
+            c.clamp(area.x, area.right() - 1),
+            r.clamp(area.y, area.bottom() - 1),
+        )
+    };
+    let (a, b) = (clamp(a), clamp(b));
+    let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut lines = Vec::new();
+    for row in r0..=r1 {
+        let start_c = if row == r0 { c0 } else { area.x };
+        let end_c = if row == r1 { c1 } else { area.right() - 1 };
+        let mut line = String::new();
+        for col in start_c..=end_c {
+            let sym = buf[(col, row)].symbol();
+            if !sym.is_empty() {
+                line.push_str(sym);
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    // Trim leading/trailing empty lines from accidental blank-row drags.
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod theme_tests {
     use super::*;
@@ -506,5 +527,22 @@ mod theme_tests {
             Some(false)
         );
         assert_eq!(parse_terminal_theme_reply(b"garbage"), None);
+    }
+
+    #[test]
+    fn extracts_single_and_multiline_selection() {
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 20, 4));
+        buf.set_string(2, 0, "hello world", ratatui::style::Style::default());
+        buf.set_string(2, 1, "second line", ratatui::style::Style::default());
+        buf.set_string(2, 2, "third line", ratatui::style::Style::default());
+
+        assert_eq!(extract_selection_from_buffer(&buf, (2, 0), (6, 0)), "hello");
+        // Reverse drag order works identically.
+        assert_eq!(extract_selection_from_buffer(&buf, (12, 0), (8, 0)), "world");
+        // Multi-line drag spans full inner rows and trims trailing whitespace.
+        assert_eq!(
+            extract_selection_from_buffer(&buf, (8, 0), (6, 2)),
+            "world\n  second line\n  third"
+        );
     }
 }

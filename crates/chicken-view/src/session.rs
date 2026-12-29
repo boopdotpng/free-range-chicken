@@ -332,6 +332,7 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
             "Response interrupted after running tools".into(),
             Tone::Error,
         )),
+        UserSource::Context if text.starts_with("<agent>\n") => None,
         UserSource::Context | UserSource::Legacy => {
             let Some(path) = previous_transcript(text) else {
                 return Some(Block::User(clean(text)));
@@ -653,6 +654,7 @@ impl Session {
                 }
                 if kind == StepKind::Edit && *ok {
                     step.targets.extend(activity::edited_files(detail));
+                    step.paths.extend(activity::edited_paths(detail));
                     if let Some((a, d)) = activity::edit_diffstat(detail) {
                         let (pa, pd) = step.diffstat.unwrap_or((0, 0));
                         step.diffstat = Some((pa + a, pd + d));
@@ -859,7 +861,7 @@ impl Session {
                 }
             }
             SteerInjected { text } => {
-                let images = self.queue.apply(ev);
+                let delivered = self.queue.apply(ev);
                 self.end_prose(now);
                 self.close_stretch(now);
                 // The parent's `message` reached this subagent mid-turn: the same message the
@@ -872,12 +874,17 @@ impl Session {
                             self.push(Block::Message { from, text: said }, true);
                         }
                     }
+                    None if !delivered.is_empty() => {
+                        for (steer_text, images) in delivered {
+                            self.push(Block::Steer(clean(&steer_text)), true);
+                            for image in images {
+                                self.push(Block::Image(image), false);
+                            }
+                        }
+                    }
                     None => {
                         self.push(Block::Steer(clean(text)), true);
                     }
-                }
-                for image in images {
-                    self.push(Block::Image(image), false);
                 }
             }
             ContextFull {
@@ -887,7 +894,7 @@ impl Session {
                 self.end_prose(now);
                 self.context_full = true;
                 let text = format!(
-                    "context full · {} of {} · h hand off · /handoff <note> · c continue at 2× cost",
+                    "context full · {} of {} · /compact · c continue at 2× cost · /new",
                     crate::format::tokens(*estimated_tokens),
                     crate::format::tokens(*ceiling)
                 );
@@ -1022,9 +1029,14 @@ impl Session {
         }
         if kind == StepKind::Read
             && let Some(raw) = target.as_deref()
-            && is_image_path(raw)
         {
-            step.image_path = Some(PathBuf::from(raw));
+            let norm = activity::normalize_rel_path(raw);
+            if !norm.is_empty() && !matches!(norm.as_str(), "." | "..") {
+                step.paths.push(norm);
+            }
+            if is_image_path(raw) {
+                step.image_path = Some(PathBuf::from(raw));
+            }
         }
         if kind == StepKind::Agent {
             step.agent = Some(activity_id.to_owned());
@@ -1260,7 +1272,7 @@ impl Session {
     pub fn restore(&mut self, history: &[HistoryItem]) -> usize {
         let now = Instant::now();
         let mut images = 0;
-        let mut shell_calls = HashMap::new();
+        let mut pending_calls = HashMap::new();
         for item in history {
             match item {
                 HistoryItem::User {
@@ -1305,35 +1317,76 @@ impl Session {
                     let mut step = Step::new(None, name, now);
                     step.base = kind;
                     step.targets = targets;
+                    step.paths = activity::paths_from_call(name, arguments);
                     step.command = activity::command_from_call(name, arguments);
-                    step.ended = Some(now);
-                    if step.command.is_some() {
-                        step.outcome = Outcome::Unknown;
-                        shell_calls.insert(call_id, self.add_step(step));
-                    } else {
-                        step.outcome = Outcome::Ok;
-                        self.add_step(step);
+                    if name == "code" {
+                        let code_src = serde_json::from_str::<serde_json::Value>(arguments)
+                            .ok()
+                            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
+                            .unwrap_or_else(|| arguments.clone());
+                        let hint = activity::code_preview(&code_src);
+                        if !hint.is_empty() {
+                            step.code_hint = Some(hint);
+                        }
                     }
+                    step.ended = Some(now);
+                    step.outcome = if step.command.is_some() {
+                        Outcome::Unknown
+                    } else {
+                        Outcome::Ok
+                    };
+                    pending_calls.insert(call_id, self.add_step(step));
                 }
                 HistoryItem::ToolOutput { call_id, output, .. } => {
-                    let Some(at) = shell_calls.remove(call_id) else { continue };
+                    let Some(at) = pending_calls.remove(call_id) else { continue };
                     let step = self.step(at);
-                    // The engine prefixes foreground shell output with `exit N · 0.1s`.
-                    // A missing result or a background notification isn't a passing check.
                     let (header, body) = output.split_once('\n').unwrap_or((output, ""));
-                    let status = header.split_once(" · ").map_or(header, |(s, _)| s);
-                    step.no_match = step.kind() == StepKind::Search
-                        && status == "exit 1"
-                        && body.trim() == "(no output)";
-                    step.outcome = if status == "exit 0" || step.no_match {
-                        Outcome::Ok
-                    } else if status.starts_with("exit ") || status == "killed by a signal" {
-                        Outcome::Failed(one_line(status, 60))
+                    if step.command.is_some() {
+                        // The engine prefixes foreground shell output with `exit N · 0.1s`.
+                        // A missing result or a background notification isn't a passing check.
+                        let (status, dur_str) = header
+                            .split_once(" · ")
+                            .map_or((header, None), |(s, d)| (s, Some(d)));
+                        if let Some(ms) = dur_str.and_then(parse_restored_duration_ms) {
+                            step.restored_run_ms = Some(ms);
+                        }
+                        step.no_match = step.kind() == StepKind::Search
+                            && status == "exit 1"
+                            && body.trim() == "(no output)";
+                        step.outcome = if status == "exit 0" || step.no_match {
+                            Outcome::Ok
+                        } else if status.starts_with("exit ") || status == "killed by a signal" {
+                            step.error_hint = activity::error_hint_line(body);
+                            Outcome::Failed(one_line(status, 60))
+                        } else if let Some(error) = header.strip_prefix("Error: ") {
+                            step.error_hint = activity::error_hint_line(output);
+                            Outcome::Failed(one_line(error, 60))
+                        } else {
+                            Outcome::Unknown
+                        };
+                    } else if step.kind() == StepKind::Edit {
+                        if let Some(error) = header
+                            .strip_prefix("Error: ")
+                            .or_else(|| header.strip_prefix("Patch failed:"))
+                        {
+                            step.outcome = Outcome::Failed(one_line(error, 60));
+                            step.error_hint = activity::error_hint_line(output);
+                        } else {
+                            let files = activity::edited_files(output);
+                            if !files.is_empty() && step.targets.is_empty() {
+                                step.targets = files;
+                            }
+                            let paths = activity::edited_paths(output);
+                            if !paths.is_empty() {
+                                step.paths = paths;
+                            }
+                            step.diffstat = activity::edit_diffstat(output);
+                            step.outcome = Outcome::Ok;
+                        }
                     } else if let Some(error) = header.strip_prefix("Error: ") {
-                        Outcome::Failed(one_line(error, 60))
-                    } else {
-                        Outcome::Unknown
-                    };
+                        step.outcome = Outcome::Failed(one_line(error, 60));
+                        step.error_hint = activity::error_hint_line(output);
+                    }
                 }
                 _ => {}
             }
@@ -1507,4 +1560,19 @@ fn parse_message(args: &str) -> Option<(String, String)> {
     let to = v.get("to")?.as_str()?.to_owned();
     let text = v.get("text")?.as_str()?.to_owned();
     Some((to, clean(&text)))
+}
+
+/// Parse recorded shell duration strings like `2.4s`, `14s`, or `450ms` back to milliseconds.
+fn parse_restored_duration_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms.trim().parse::<u64>().ok();
+    }
+    if let Some(secs) = s.strip_suffix('s') {
+        let val = secs.trim().parse::<f64>().ok()?;
+        if val.is_finite() && val >= 0.0 {
+            return Some((val * 1000.0).round() as u64);
+        }
+    }
+    None
 }

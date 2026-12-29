@@ -6,7 +6,7 @@ use super::status::BOTTOM_INSET;
 use super::theme::{accent, dim, muted, rule};
 use super::{Canvas, Component, Cx};
 use chicken_core::engine::Settings;
-use chicken_view::controls::{EffortShown, Shown, effort_shown};
+use chicken_view::controls::{EffortShown, FastLabel, Shown, effort_shown, fast_shown};
 use chicken_view::tuning::EFFORT_PENDING;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -28,8 +28,18 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         return vec![Span::styled("Press Ctrl+C again to quit", accent())];
     }
     let mut spans = Vec::new();
-    if cx.settings.fast {
-        spans.push(Span::styled("⚡ fast", Style::new().fg(accent())));
+    if cx.focus {
+        spans.push(Span::styled("focus", dim()));
+        spans.push(Span::styled(" · ", rule()));
+    }
+    let applied_fast = cx.session.applied.map(|a| a.fast);
+    if let Some(fast_label) = FastLabel::from_shown(fast_shown(cx.settings.fast, applied_fast, initial.fast)) {
+        let (text, color) = match fast_label {
+            FastLabel::On => (format!("⚡ {}", fast_label.text()), accent()),
+            FastLabel::TurningOn => (format!("⚡ {}", fast_label.text()), muted()),
+            FastLabel::TurningOff => (fast_label.text().to_owned(), dim()),
+        };
+        spans.push(Span::styled(text, Style::new().fg(color)));
         spans.push(Span::styled(" · ", rule()));
     }
     let model = chicken_view::models::label(

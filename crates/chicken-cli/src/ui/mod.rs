@@ -60,6 +60,10 @@ pub struct Cx<'a> {
     pub graphics: Graphics,
     /// Ctrl+O: every step of each stretch, and job commands.
     pub details: bool,
+    /// `/focus`: hide tool storylines and settled receipts, leaving pure conversation + live `Working`.
+    pub focus: bool,
+    /// Keyboard focus is currently in the subagent dock below the composer.
+    pub dock_focused: bool,
     pub quit_armed: bool,
     /// When set, user tried to exit while N background tasks (jobs/chicks) are still running.
     pub quit_confirm: Option<usize>,
@@ -134,7 +138,15 @@ pub enum Action {
     ToggleRecording,
     /// Ctrl+O on an audio chip: play it back.
     PlayAudio(PathBuf),
-    /// Ctrl+T (or `/agents`): list every subagent.
+    /// Ctrl+T (or `/agents`) or Down at bottom of composer: focus the subagent dock below the prompt.
+    FocusDock,
+    /// Esc / Up from top of dock: return keyboard focus to the composer.
+    UnfocusDock,
+    /// Switch active chat back to the main thread (`main`).
+    SelectMain,
+    /// Stop the main thread's running turn (from the dock).
+    StopMain,
+    /// Ctrl+T (or `/agents`): focus dock (legacy action name kept for commands).
     OpenAgents,
     /// Show one subagent's live view (by activity ID).
     OpenAgent(String),

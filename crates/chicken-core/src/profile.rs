@@ -40,8 +40,6 @@ impl Default for CompactAt {
         Self { start: 220_000, swap: 250_000, idle_swap: 230_000, refresh_tail: 15_000 }
     }
 }
-/// From here on, tool outputs carry a one-line context-usage hint.
-pub const CONTEXT_HINT_RATIO: f64 = 0.75;
 
 /// Largest tool output sent back to the model; the full text goes to a log file.
 pub const TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -94,14 +92,19 @@ write(path, content) -> {path, bytes, lines}    creates parent directories
 edit(patch) -> [{path, action, added, removed, syntax_warning?}]   same patch format as the edit tool, atomic
 glob(pattern, root?) -> string[]                gitignore-aware
 grep(regex, {path, glob, limit}?) -> [{file, line, text}]
-bash(cmd, {cwd, timeout_ms, nothrow}?) -> {exit, stdout, stderr, duration_ms, log, job_id?}
-    throws on non-zero exit unless nothrow:true; still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; its result arrives when it exits, waking you even if your turn has ended)
+bash(cmd, {cwd, timeout_ms, nothrow, stdin}?) -> {exit, stdout, stderr, duration_ms, log, job_id?}
+    throws on non-zero exit unless nothrow:true; stdin:true opens a writable stdin pipe for jobs("input", ...); still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; its result arrives when it exits, waking you even if your turn has ended)
 jobs("list"|"status"|"input"|"kill", job_id?, input?)
 agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
 message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
-handoff(note)                                   continue in a fresh, empty context that starts with your note
+wait({job?, agent?, timeout_ms?}?) -> {event, ...}  suspend without polling until a background job finishes, a subagent finishes/messages, a user steer arrives, or timeout_ms elapses (returns {event:"idle"} if nothing is running)
 show(imagePath)                                 attach an image for you and the user to see
-mcp.servers() -> string[]; mcp.describe(server) -> tool signatures and server instructions; mcp.<server>.<tool>(args) -> result
+mcp.servers() -> [{name, jsName, transport, toolCount, protocolVersion}]
+mcp.diagnostics() -> {servers, errors}
+mcp.tools(server) -> [{name, title?, summary, annotations?}]    lightweight tool list without full schemas
+mcp.describe(server, tool?, opts?) -> structured server or single-tool definition (with inputSchema, outputSchema, annotations)
+mcp.callRaw(server, tool, args) -> {content, structuredContent?, isError, text}    never flattens multi-block responses
+mcp.<server>.<tool>(args) -> parsed JSON (single block), structuredContent, or {content, isError, text} (multi-block); throws structured Error {server, tool, kind, isError, content}
 sleep(ms), setTimeout(fn, ms), log(...values) (sync)"#;
 
 pub const EDIT_TOOL_DESCRIPTION: &str = r#"Edit files with a patch. Atomic: if any hunk fails to apply, no file changes.
@@ -154,7 +157,8 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                 "properties": {
                     "command": { "type": "string" },
                     "timeout_ms": { "type": "integer", "description": "How long to wait before moving the command to the background" },
-                    "cwd": { "type": "string", "description": "Working directory, if not the project directory" }
+                    "cwd": { "type": "string", "description": "Working directory, if not the project directory" },
+                    "stdin": { "type": "boolean", "description": "true to open a writable stdin pipe (default false: stdin is /dev/null); required for jobs(\"input\", ...)" }
                 },
                 "required": ["command"]
             }
@@ -198,30 +202,20 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
                 "required": ["to", "text"]
             }
         }),
-        json!({
-            "type": "function",
-            "name": "handoff",
-            "description": "Continue in a fresh, empty context. It starts with your note, the user's original request and recent messages verbatim, what is still running, and paths to this conversation.",
-            "strict": false,
-            "parameters": {
-                "type": "object",
-                "properties": { "note": { "type": "string" } },
-                "required": ["note"]
-            }
-        }),
         code,
     ];
     if has_mcp {
         tools.push(json!({
             "type": "function",
             "name": "mcp",
-            "description": "Call a tool on one of the project's MCP servers. Without `tool`, returns the server's tools and instructions.",
+            "description": "Call or inspect a tool on one of the project's MCP servers. Without `tool`, returns server instructions and lightweight tool summaries. With `tool` and `describe: true`, returns that single tool's full schema and metadata.",
             "strict": false,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "server": { "type": "string" },
                     "tool": { "type": "string" },
+                    "describe": { "type": "boolean", "description": "When true with `tool`, return that tool's schema, outputSchema, and annotations instead of calling it." },
                     "arguments": { "type": "object" }
                 },
                 "required": ["server"]
@@ -301,21 +295,6 @@ pub fn developer_prompt(
         ));
     }
     out
-}
-
-/// One-line context usage note appended to tool output once usage is high.
-pub fn context_hint(context_tokens: u64, ceiling: u64, transcript_path: &Path) -> Option<String> {
-    let ratio = context_tokens as f64 / ceiling as f64;
-    if ratio < CONTEXT_HINT_RATIO {
-        return None;
-    }
-    Some(format!(
-        "[context: {}k/{}k ({:.0}%) · full transcript: {}]",
-        context_tokens / 1000,
-        ceiling / 1000,
-        ratio * 100.0,
-        transcript_path.display()
-    ))
 }
 
 #[cfg(test)]

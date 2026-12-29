@@ -408,15 +408,7 @@ impl<'a> Md<'a> {
             .width
             .saturating_sub(wrap::width(&rest) + 2)
             .max(4);
-        let lang_tag = lang.trim();
         let mut emitted_any = false;
-        if !lang_tag.is_empty() {
-            let mut hdr = first.clone();
-            hdr.push(Span::styled("▏ ", rule()));
-            hdr.push(Span::styled(lang_tag.to_owned(), Style::new().fg(dim())));
-            self.out.push(Line::from(hdr));
-            emitted_any = true;
-        }
         let lines: Vec<Vec<Span<'static>>> = match highlight::highlight(&lang, &code) {
             Some(lines) => lines
                 .into_iter()
@@ -626,7 +618,6 @@ mod tests {
             [
                 "Run:",
                 "",
-                "▏ sh",
                 "▏ cargo run -p chicken-cli -- --demo",
                 "▏   indented",
                 "",

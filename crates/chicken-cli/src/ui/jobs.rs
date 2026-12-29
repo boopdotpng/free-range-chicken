@@ -16,6 +16,8 @@ use std::io::{Read, Seek, SeekFrom};
 /// Compact bottom-anchored log-tail peek for a running background job.
 pub struct JobLog {
     pub selected: usize,
+    /// Waiting for a second `x` to confirm stopping background commands.
+    confirm_kill: bool,
 }
 
 impl JobLog {
@@ -23,7 +25,10 @@ impl JobLog {
         let selected = id
             .and_then(|target| jobs.iter().position(|j| j.id == target))
             .unwrap_or(0);
-        Self { selected }
+        Self {
+            selected,
+            confirm_kill: false,
+        }
     }
 }
 
@@ -55,7 +60,20 @@ fn read_tail(path: &str, max_lines: usize) -> Vec<String> {
 
 impl Component for JobLog {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        if area.width < 12 || area.height < 2 {
+            return;
+        }
         if area.width < 28 || area.height < 6 {
+            let panel_h = 2u16.min(area.height);
+            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+            canvas.overlay_rect = Some(panel);
+            Clear.render(panel, canvas.buf);
+            Line::styled("Jobs (widen)", accent())
+                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+            if panel_h > 1 {
+                Line::styled("esc back", dim())
+                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
+            }
             return;
         }
         let jobs = &cx.session.jobs;
@@ -126,12 +144,17 @@ impl Component for JobLog {
             }
         }
 
-        let hint = if jobs.len() > 1 {
-            "←→ switch job · k stop background jobs · esc back"
+        let hint = if self.confirm_kill {
+            Line::from(vec![
+                Span::styled("Stop all background jobs? ", accent()),
+                Span::styled("x to confirm · esc cancel", muted()),
+            ])
+        } else if jobs.len() > 1 {
+            Line::styled("←→ switch job · x stop jobs · esc back", dim())
         } else {
-            "k stop background jobs · esc back"
+            Line::styled("x stop jobs · esc back", dim())
         };
-        Line::styled(hint, dim()).render(row(panel.height.saturating_sub(1)), canvas.buf);
+        hint.render(row(panel.height.saturating_sub(1)), canvas.buf);
     }
 
     fn key(&mut self, key: &KeyEvent, cx: &Cx) -> Outcome {
@@ -139,9 +162,17 @@ impl Component for JobLog {
             return Outcome::Ignored;
         }
         let n = cx.session.jobs.len();
+        if self.confirm_kill {
+            self.confirm_kill = false;
+            return if matches!(key.code, KeyCode::Char('x' | 'y') | KeyCode::Enter) {
+                Outcome::Act(Action::KillJobs)
+            } else {
+                Outcome::Handled
+            };
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Outcome::Act(Action::Back),
-            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') if key.code != KeyCode::Char('k') => {
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h' | 'k') => {
                 if n > 0 {
                     self.selected = (self.selected + n - 1) % n;
                 }
@@ -151,7 +182,7 @@ impl Component for JobLog {
                     self.selected = (self.selected + 1) % n;
                 }
             }
-            KeyCode::Char('k') => return Outcome::Act(Action::KillJobs),
+            KeyCode::Char('x') if n > 0 => self.confirm_kill = true,
             _ => {}
         }
         Outcome::Handled

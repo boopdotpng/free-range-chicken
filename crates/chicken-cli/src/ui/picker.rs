@@ -155,6 +155,8 @@ pub struct ResumeOverlay {
     current: String,
     query: String,
     selected: usize,
+    /// Clickable rows: `(screen_row, match_index, thread_id)`.
+    hits: Vec<(u16, usize, String)>,
 }
 
 impl ResumeOverlay {
@@ -164,6 +166,7 @@ impl ResumeOverlay {
             current,
             query: String::new(),
             selected: 0,
+            hits: Vec::new(),
         }
     }
 
@@ -182,7 +185,21 @@ impl ResumeOverlay {
 
 impl Component for ResumeOverlay {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
+        self.hits.clear();
+        if area.width < 12 || area.height < 2 {
+            return;
+        }
         if area.width < 28 || area.height < 7 {
+            let panel_h = 2u16.min(area.height);
+            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+            canvas.overlay_rect = Some(panel);
+            Clear.render(panel, canvas.buf);
+            Line::styled("Resume (widen)", accent())
+                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+            if panel_h > 1 {
+                Line::styled("esc back", dim())
+                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
+            }
             return;
         }
         let matches: Vec<usize> = {
@@ -239,6 +256,7 @@ impl Component for ResumeOverlay {
                 let active = start + i == self.selected;
                 let is_cur = thread.id == self.current;
                 let sy = panel.y + 3 + i as u16;
+                self.hits.push((sy, start + i, thread.id.clone()));
                 if active {
                     canvas
                         .buf
@@ -299,4 +317,18 @@ impl Component for ResumeOverlay {
     }
 }
 
-impl Overlay for ResumeOverlay {}
+impl Overlay for ResumeOverlay {
+    fn click(&mut self, _col: u16, row: u16) -> Outcome {
+        if let Some((_, idx, id)) = self.hits.iter().find(|(y, _, _)| *y == row).cloned() {
+            if self.selected == idx {
+                if id == self.current {
+                    return Outcome::Act(Action::Back);
+                }
+                return Outcome::Act(Action::OpenThread(id));
+            }
+            self.selected = idx;
+            return Outcome::Handled;
+        }
+        Outcome::Ignored
+    }
+}

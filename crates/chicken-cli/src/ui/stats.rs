@@ -27,7 +27,20 @@ pub(super) fn context_percent(ratio: f64) -> String {
 
 impl Component for StatsPanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        if area.width < 12 || area.height < 2 {
+            return;
+        }
         if area.width < 32 || area.height < 8 {
+            let panel_h = 2u16.min(area.height);
+            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
+            canvas.overlay_rect = Some(panel);
+            Clear.render(panel, canvas.buf);
+            Line::styled("Stats (widen)", accent())
+                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+            if panel_h > 1 {
+                Line::styled("esc back", dim())
+                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
+            }
             return;
         }
         let panel_h = 8u16.min(area.height);
@@ -123,12 +136,18 @@ impl Component for StatsPanel {
         };
         Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
 
-        // Row 4: Session activity summary across all stretches.
+        // Row 4: Activity summary for the focused thread (excluding directory listings from reads).
         let (mut reads, mut searches, mut runs, mut run_fails, mut edits) = (0usize, 0, 0, 0, 0);
-        for st in cx.root.stretches() {
+        for st in cx.session.stretches() {
             for s in &st.steps {
                 match s.kind() {
-                    StepKind::Read => reads += 1,
+                    StepKind::Read => {
+                        let dir_only = !s.targets.is_empty()
+                            && s.targets.iter().all(|t| t.ends_with('/'));
+                        if !dir_only {
+                            reads += 1;
+                        }
+                    }
                     StepKind::Search => searches += 1,
                     StepKind::Edit => edits += 1,
                     k if is_run(k) => {

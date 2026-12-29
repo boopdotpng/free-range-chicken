@@ -16,9 +16,9 @@ impl Command {
     }
 
     /// Enter in the menu runs it at once even though it takes arguments: alone is the usual
-    /// use (`/model` opens the picker, `/copy` copies the last reply).
+    /// use (`/model` opens the picker, `/copy` copies the last reply, `/fast`, `/focus`, `/theme` toggle).
     pub fn runs_alone(&self) -> bool {
-        matches!(self.name, "/model" | "/copy" | "/theme")
+        matches!(self.name, "/model" | "/copy" | "/fast" | "/focus" | "/theme")
     }
 }
 
@@ -42,9 +42,10 @@ const ALIASES: &[Command] = &[Command { name: "/exit", args: "", about: "leave c
 /// Every command, in menu order. Arguments are all optional.
 pub const COMMANDS: &[Command] = &[
     Command { name: "/agents", args: "", about: "list subagents (Ctrl+T)" },
+    Command { name: "/compact", args: "", about: "compact context now while keeping JS state" },
     Command { name: "/copy", args: "[N]", about: "copy the last reply (or the Nth last) as Markdown" },
     Command { name: "/fast", args: "on|off", about: "fast mode, billed higher; alone, toggle it" },
-    Command { name: "/handoff", args: "[note]", about: "write a handoff and start a fresh thread" },
+    Command { name: "/focus", args: "on|off", about: "pure chat view, hiding tool activity and receipts" },
     Command { name: "/kill", args: "", about: "stop background commands" },
     Command { name: "/model", args: "", about: "pick model and effort" },
     Command { name: "/new", args: "", about: "start a fresh thread" },
@@ -88,7 +89,8 @@ mod tests {
 
     #[test]
     fn filters_by_prefix_then_substring() {
-        assert_eq!(names("/f"), vec!["/fast", "/handoff"]);
+        assert_eq!(names("/f"), vec!["/fast", "/focus"]);
+        assert_eq!(names("/c"), vec!["/compact", "/copy", "/focus", "/voice"]);
         assert_eq!(names("/ST"), vec!["/stats", "/fast"]);
         assert_eq!(names("/kill"), vec!["/kill"]);
         assert!(names("/zzz").is_empty());
@@ -123,6 +125,6 @@ mod tests {
         assert!(!COMMANDS.iter().find(|c| c.name == "/kill").unwrap().takes_args());
         assert!(!COMMANDS.iter().find(|c| c.name == "/model").unwrap().takes_args());
         assert!(COMMANDS.iter().find(|c| c.name == "/model").unwrap().runs_alone());
-        assert!(!fast.runs_alone());
+        assert!(fast.runs_alone());
     }
 }

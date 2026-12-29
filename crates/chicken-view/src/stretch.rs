@@ -24,10 +24,15 @@ pub struct Step {
     pub tool: String,
     pub base: StepKind,
     pub targets: Vec<String>,
+    /// Normalized relative paths for `Read` / `Edit` steps, used to disambiguate colliding
+    /// basenames (`Cargo.toml` vs `chicken-view/Cargo.toml`) across a stretch.
+    pub paths: Vec<String>,
     pub outcome: Outcome,
     pub started: Instant,
     pub run_started: Option<Instant>,
     pub ended: Option<Instant>,
+    /// Recorded run duration recovered on session resume.
+    pub restored_run_ms: Option<u64>,
     /// Bytes of arguments streamed so far.
     pub written: usize,
     /// Kinds of operations a code program ran.
@@ -70,10 +75,12 @@ impl Step {
             tool: tool.to_owned(),
             base: StepKind::from_tool(tool),
             targets: Vec::new(),
+            paths: Vec::new(),
             outcome: Outcome::Writing,
             started: now,
             run_started: None,
             ended: None,
+            restored_run_ms: None,
             written: 0,
             ops: Vec::new(),
             failed_ops: 0,
@@ -145,9 +152,48 @@ impl Step {
             })
     }
 
+    /// Specifically a test runner (`cargo test`, `pytest`, `sh tests/run.sh`), vs build/lint.
+    pub fn is_test_check(&self) -> bool {
+        self.kind() == StepKind::Run
+            && self.targets.iter().any(|t| {
+                crate::activity::is_test_check(t)
+                    || self.command.as_ref().is_some_and(|c| {
+                        c.split_whitespace()
+                            .any(|w| w.ends_with(t.as_str()) && crate::activity::is_test_check(w))
+                    })
+            })
+    }
+
+    /// Display targets for `Read`/`Edit` with colliding basenames disambiguated across the stretch.
+    pub fn display_targets(
+        &self,
+        path_map: &std::collections::HashMap<String, String>,
+    ) -> Vec<String> {
+        if matches!(self.kind(), StepKind::Read | StepKind::Edit) && !self.paths.is_empty() {
+            let mut out = Vec::new();
+            for p in &self.paths {
+                let norm = crate::activity::normalize_rel_path(p);
+                let label = path_map
+                    .get(&norm)
+                    .cloned()
+                    .unwrap_or_else(|| crate::activity::file_name(&norm));
+                if !label.is_empty() && !out.contains(&label) {
+                    out.push(label);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.targets.clone()
+    }
+
     /// How long a command ran: its job's time if it went to the background, once that ends.
     pub fn run_ms(&self) -> Option<u64> {
         if let Some((_, ms)) = self.job_ended {
+            return Some(ms);
+        }
+        if let Some(ms) = self.restored_run_ms {
             return Some(ms);
         }
         if self.job.is_some() || !is_run(self.kind()) {
@@ -261,6 +307,8 @@ pub struct Beat {
     pub kind: StepKind,
     pub verb: String,
     pub targets: Vec<String>,
+    /// Search patterns folded into an `explored` beat alongside file targets.
+    pub patterns: Vec<String>,
     pub count: usize,
     pub ok: Option<bool>,
     pub failed_count: usize,
@@ -276,6 +324,8 @@ pub struct Beat {
     pub command: Option<String>,
     /// See [`Step::is_check`].
     pub check: bool,
+    /// See [`Step::is_test_check`].
+    pub test_check: bool,
     /// A search that came back empty.
     pub no_match: bool,
     /// What a message said or a code program did, for Ctrl+O.
@@ -317,14 +367,25 @@ impl Stretch {
         self.receipt(name).into_iter().map(|b| b.text).collect()
     }
 
+    /// Map colliding basenames across all `Read`/`Edit` paths in this stretch.
+    pub fn path_map(&self) -> std::collections::HashMap<String, String> {
+        let all: Vec<String> = self
+            .steps
+            .iter()
+            .flat_map(|s| s.paths.iter().cloned())
+            .collect();
+        crate::activity::disambiguate_paths(&all)
+    }
+
     /// What this stretch amounted to, by name and in order of consequence: files edited, how
     /// the commands turned out, then what was looked at. `name` knows subagents by activity ID.
-    /// `Edited eggs.rs +4 −1 · ran cargo test ✓ 14s · explored 5 files, 2 searches`.
+    /// `Edited eggs.rs +4 −1 · tested cargo test ✓ 14s · explored 5 files, 2 searches`.
     pub fn receipt(&self, name: &dyn Fn(&str) -> Option<String>) -> Vec<Bit> {
+        let map = self.path_map();
         let segments = [
-            self.edits_receipt(),
+            self.edits_receipt(&map),
             self.runs_receipt(),
-            self.looks_receipt(),
+            self.looks_receipt(&map),
             self.people_receipt(name),
         ];
         let mut out: Vec<Bit> = Vec::new();
@@ -348,15 +409,28 @@ impl Stretch {
         self.steps.iter().filter(|s| s.kind() == kind).collect()
     }
 
-    fn edits_receipt(&self) -> Vec<Bit> {
+    fn edits_receipt(&self, path_map: &std::collections::HashMap<String, String>) -> Vec<Bit> {
         let steps = self.of(StepKind::Edit);
         if steps.is_empty() {
             return vec![];
         }
         let failed = steps.iter().filter(|s| s.failed()).count();
-        let files = unique(steps.iter().filter(|s| !s.failed()).flat_map(|s| &s.targets));
+        let owned: Vec<String> = steps
+            .iter()
+            .filter(|s| !s.failed())
+            .flat_map(|s| s.display_targets(path_map))
+            .collect();
+        let files = unique(owned.iter());
         if failed == steps.len() {
-            let tried = unique(steps.iter().flat_map(|s| s.targets.iter().chain(&s.preview_target)));
+            let tried_owned: Vec<String> = steps
+                .iter()
+                .flat_map(|s| {
+                    s.display_targets(path_map)
+                        .into_iter()
+                        .chain(s.preview_target.clone())
+                })
+                .collect();
+            let tried = unique(tried_owned.iter());
             let mut out = vec![Bit::new(Ink::Bad, "couldn't edit ")];
             out.extend(names(&tried, "a file"));
             return out;
@@ -397,8 +471,16 @@ impl Stretch {
             return vec![];
         }
         latest.sort_by_key(|(_, s)| !s.failed());
-        let mut out = vec![Bit::new(Ink::Plain, "ran ")];
-        for (i, (label, step)) in latest.iter().take(crate::tuning::RECEIPT_RUNS).enumerate() {
+        let shown: Vec<_> = latest.iter().take(crate::tuning::RECEIPT_RUNS).collect();
+        let verb = if shown.iter().all(|(_, s)| s.is_test_check()) {
+            "tested "
+        } else if shown.iter().all(|(_, s)| s.is_check()) {
+            "checked "
+        } else {
+            "ran "
+        };
+        let mut out = vec![Bit::new(Ink::Plain, verb)];
+        for (i, (label, step)) in shown.iter().enumerate() {
             if i > 0 {
                 out.push(Bit::new(Ink::Plain, ", "));
             }
@@ -411,11 +493,6 @@ impl Stretch {
             } else if step.outcome == Outcome::Ok && step.is_check() {
                 out.push(Bit::new(Ink::Good, " ✓"));
             }
-            if !step.failed()
-                && let Some(t) = step.run_ms().and_then(crate::format::took)
-            {
-                out.push(Bit::new(Ink::Dim, format!(" {t}")));
-            }
         }
         if latest.len() > crate::tuning::RECEIPT_RUNS {
             let more = latest.len() - crate::tuning::RECEIPT_RUNS;
@@ -425,7 +502,7 @@ impl Stretch {
     }
 
     /// Reads and searches, folded together: only a lone few are worth naming.
-    fn looks_receipt(&self) -> Vec<Bit> {
+    fn looks_receipt(&self, path_map: &std::collections::HashMap<String, String>) -> Vec<Bit> {
         let reads = self.of(StepKind::Read);
         let searches = self.of(StepKind::Search);
         if reads.is_empty() && searches.is_empty() {
@@ -433,16 +510,31 @@ impl Stretch {
         }
         let failed = reads.iter().chain(&searches).filter(|s| s.failed()).count();
         if failed == reads.len() + searches.len() {
-            let tried = unique(reads.iter().chain(&searches).flat_map(|s| s.whats()));
+            let tried_owned: Vec<String> = reads
+                .iter()
+                .flat_map(|s| s.display_targets(path_map))
+                .chain(searches.iter().flat_map(|s| s.whats().iter().cloned()))
+                .collect();
+            let tried = unique(tried_owned.iter());
             let mut out = vec![Bit::new(Ink::Bad, "couldn't read ")];
             out.extend(names(&tried, "a file"));
             return out;
         }
-        let seen = unique(reads.iter().filter(|s| !s.failed()).flat_map(|s| &s.targets));
-        // Directory listings (`src/`) are looking around, not reading.
+        let seen_owned: Vec<String> = reads
+            .iter()
+            .filter(|s| !s.failed())
+            .flat_map(|s| s.display_targets(path_map))
+            .collect();
+        let seen = unique(seen_owned.iter());
+        // Directory listings (`src/`, `src/, tests/`) are looking around, not reading files.
         let files: Vec<&str> = seen.into_iter().filter(|t| !t.ends_with('/')).collect();
         let patterns = unique(searches.iter().filter(|s| !s.failed()).flat_map(|s| s.whats()));
-        let hunted = searches.iter().filter(|s| !s.failed()).count();
+        let nested_searches: usize = reads
+            .iter()
+            .filter(|s| !s.failed())
+            .map(|s| s.ops.iter().filter(|k| **k == StepKind::Search).count())
+            .sum();
+        let hunted = searches.iter().filter(|s| !s.failed()).count() + nested_searches;
         let mut out = match (files.len(), hunted) {
             (0, 0) => vec![Bit::new(Ink::Plain, "looked around")],
             (0, n) if n <= 2 && patterns.len() == n => {
@@ -557,8 +649,11 @@ impl Stretch {
         roll_up(self.beats(true), max_beats)
     }
 
-    /// Completed steps in order: folded into beats for the live view, or one each (Ctrl+O).
+    /// Completed steps in order: folded into semantic story beats for the live view
+    /// (consecutive reads + searches become one `explored` beat; checks read `tested`/`checked`),
+    /// or one row per step when unfolded (`folded = false`).
     pub fn beats(&self, folded: bool) -> Vec<Beat> {
+        let path_map = self.path_map();
         let mut beats: Vec<Beat> = Vec::new();
         for step in &self.steps {
             if step.live() {
@@ -570,26 +665,51 @@ impl Stretch {
             let done = step.outcome != Outcome::Unknown && (!background || step.job_ended.is_some());
             let ok = done.then(|| !step.failed());
             let took_ms = step.run_ms();
-            let mut targets: Vec<String> = step
-                .whats()
-                .iter()
+            let check = step.is_check();
+            let test_check = step.is_test_check();
+            let raw_targets: Vec<String> = if matches!(kind, StepKind::Read | StepKind::Edit) {
+                step.display_targets(&path_map)
+            } else {
+                step.whats().to_vec()
+            };
+            let mut targets: Vec<String> = raw_targets
+                .into_iter()
                 .filter(|t| !t.is_empty())
-                .cloned()
                 .collect();
-            if targets.is_empty() && is_code_pure {
+            let mut patterns: Vec<String> = if kind == StepKind::Search {
+                // Keep search patterns in `patterns` when folded so reads & searches merge cleanly.
+                if folded {
+                    std::mem::take(&mut targets)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                step.patterns
+                    .iter()
+                    .filter(|p| !p.is_empty())
+                    .cloned()
+                    .collect()
+            };
+            if targets.is_empty() && patterns.is_empty() && is_code_pure {
                 if let Some(h) = &step.code_hint
                     && !h.is_empty()
                 {
                     targets.push(h.clone());
                 }
             }
+            let is_dir_only = kind == StepKind::Read
+                && !targets.is_empty()
+                && targets.iter().all(|t| t.ends_with('/'));
             let verb = if is_code_pure {
                 "js"
             } else {
                 match kind {
+                    StepKind::Read if folded && (is_dir_only || !patterns.is_empty()) => "explored",
                     StepKind::Read => "read",
                     StepKind::Search => "searched",
                     StepKind::Edit => "edited",
+                    StepKind::Run if test_check => "tested",
+                    StepKind::Run if check => "checked",
                     StepKind::Run => "ran",
                     StepKind::Agent => "started",
                     StepKind::Message => "messaged",
@@ -611,18 +731,21 @@ impl Stretch {
                 }
             }
 
+            let is_explore = |k: StepKind| matches!(k, StepKind::Read | StepKind::Search);
+
             // Decide whether to fold into the previous beat.
             let fold = folded && beats.last().is_some_and(|prev| {
-                if prev.kind != kind || prev.verb != verb || prev.background != background
-                    || prev.no_match != step.no_match
-                {
+                if prev.background != background {
+                    return false;
+                }
+                if is_explore(prev.kind) && is_explore(kind) {
+                    return prev.ok == Some(true) && ok == Some(true);
+                }
+                if prev.kind != kind || prev.verb != verb || prev.no_match != step.no_match {
                     return false;
                 }
                 match kind {
-                    // Consecutive successful reads, searches, or edits fold together.
-                    StepKind::Read | StepKind::Search | StepKind::Edit => {
-                        prev.ok == Some(true) && ok == Some(true)
-                    }
+                    StepKind::Edit => prev.ok == Some(true) && ok == Some(true),
                     // Consecutive identical failed runs fold into `cargo test ✗ exit 101 ×3`.
                     StepKind::Run => {
                         prev.ok == Some(false)
@@ -648,6 +771,29 @@ impl Stretch {
                         prev.targets.push(t);
                     }
                 }
+                for p in patterns.drain(..) {
+                    if !prev.patterns.contains(&p) {
+                        prev.patterns.push(p);
+                    }
+                }
+                if is_explore(prev.kind) && is_explore(kind) {
+                    // Once a beat mixes reads and searches (or directory listings), call it `explored`.
+                    let has_files = prev.targets.iter().any(|t| !t.ends_with('/'));
+                    let has_dirs = prev.targets.iter().any(|t| t.ends_with('/'));
+                    let has_patterns = !prev.patterns.is_empty();
+                    if has_files && !has_dirs && !has_patterns && prev.kind == StepKind::Read && kind == StepKind::Read {
+                        prev.verb = "read".to_owned();
+                    } else if !has_files && !has_dirs && prev.kind == StepKind::Search && kind == StepKind::Search {
+                        prev.verb = "searched".to_owned();
+                    } else {
+                        prev.verb = "explored".to_owned();
+                        prev.kind = StepKind::Read;
+                    }
+                    // A multi-step exploration beat isn't an empty search.
+                    if prev.count > 1 {
+                        prev.no_match = false;
+                    }
+                }
                 if let Some((a, d)) = step.diffstat {
                     let (pa, pd) = prev.diffstat.unwrap_or((0, 0));
                     prev.diffstat = Some((pa + a, pd + d));
@@ -659,17 +805,26 @@ impl Stretch {
                     prev.image_path = Some(p.clone());
                 }
             } else {
-                // Dedupe targets within a single step (e.g. a code block reading the same file twice).
+                // Dedupe targets/patterns within a single step (e.g. a code block reading a file twice).
                 let mut deduped = Vec::new();
                 for t in targets {
                     if !deduped.contains(&t) {
                         deduped.push(t);
                     }
                 }
+                let mut deduped_patterns = Vec::new();
+                for p in patterns {
+                    if !deduped_patterns.contains(&p) {
+                        deduped_patterns.push(p);
+                    }
+                }
+                // For a lone search beat in folded mode, keep `targets` empty and `patterns` filled
+                // (or move to `targets` only in unfolded mode).
                 beats.push(Beat {
                     kind,
                     verb: verb.to_owned(),
                     targets: deduped,
+                    patterns: deduped_patterns,
                     count: 1,
                     ok,
                     failed_count: usize::from(step.failed()),
@@ -681,7 +836,8 @@ impl Stretch {
                     agent: step.agent.clone(),
                     image_path: step.image_path.clone(),
                     command: step.command.clone(),
-                    check: step.is_check(),
+                    check,
+                    test_check,
                     no_match: step.no_match,
                     notes: step.notes.clone(),
                 });
@@ -907,14 +1063,14 @@ mod tests {
         for _ in 0..4 {
             st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
         }
-        assert_eq!(st.summary(), "Ran cargo test ✓ · searched 1 pattern");
+        assert_eq!(st.summary(), "Tested cargo test ✓ · searched 1 pattern");
         st.steps.push(step("read", "a.rs", Outcome::Failed("not found".into()), t));
         let mut agent = step("agent", "", Outcome::Ok, t);
         agent.agent = Some("act-1".into());
         st.steps.push(agent);
         assert_eq!(
             st.summary(),
-            "Ran cargo test ✓ · searched 1 pattern (1 failed) · started 1 agent"
+            "Tested cargo test ✓ · searched 1 pattern (1 failed) · started 1 agent"
         );
         let named = st.summary_named(&|id| (id == "act-1").then(|| "agent-1".to_owned()));
         assert!(named.ends_with("started agent-1"), "{named}");
@@ -934,7 +1090,7 @@ mod tests {
         e.diffstat = Some((4, 1));
         st.steps.push(e);
         st.steps.push(step("bash", "cargo test", Outcome::Ok, t));
-        assert_eq!(st.summary(), "Edited a.rs +4 −1 · ran cargo test ✓ · read a.rs");
+        assert_eq!(st.summary(), "Edited a.rs +4 −1 · tested cargo test ✓ · read a.rs");
         // Something still failing outranks newer successes; the rest are counted.
         st.steps.push(step("bash", "cargo clippy", Outcome::Failed("exit 1".into()), t));
         st.steps.push(step("bash", "git status", Outcome::Ok, t));
@@ -966,7 +1122,7 @@ mod tests {
         assert_eq!((e.ok, e.took_ms), (Some(true), Some(8700)));
         st.steps[0].job_ended = Some((Some(2), 8700));
         st.steps[0].outcome = Outcome::Failed("exit 2".into());
-        assert_eq!(st.summary(), "Ran cargo test ✗ exit 2");
+        assert_eq!(st.summary(), "Tested cargo test ✗ exit 2");
     }
 
     #[test]
@@ -1044,7 +1200,43 @@ mod tests {
         assert!(earlier.summary.contains("3 reads"), "{}", earlier.summary);
         assert!(earlier.summary.contains("2 commands (2 failed)"), "{}", earlier.summary);
         assert_eq!(capped.beats.len(), 3);
-        assert_eq!(capped.beats[2].verb, "ran");
+        assert_eq!(capped.beats[2].verb, "tested");
         assert_eq!(capped.beats[2].ok, Some(true));
+    }
+
+    #[test]
+    fn storyline_folds_reads_and_searches_into_explored_beat() {
+        let t = Instant::now();
+        let mut st = Stretch::new(t);
+        st.steps.push(step("read", "README.md", Outcome::Ok, t));
+        st.steps.push(step("read", "src/, tests/", Outcome::Ok, t));
+        st.steps.push(step("grep", "cartons", Outcome::Ok, t));
+        st.steps.push(step("read", "eggs.sh", Outcome::Ok, t));
+        let mut empty_search = step("grep", "CARTON_SIZE", Outcome::Ok, t);
+        empty_search.no_match = true;
+        st.steps.push(empty_search);
+        let story = st.storyline(10);
+        assert_eq!(story.beats.len(), 1);
+        let b = &story.beats[0];
+        assert_eq!(b.verb, "explored");
+        assert_eq!(b.targets, ["README.md", "src/, tests/", "eggs.sh"]);
+        assert_eq!(b.patterns, ["cartons", "CARTON_SIZE"]);
+        assert!(!b.no_match);
+    }
+
+    #[test]
+    fn colliding_paths_disambiguate_in_receipts_and_beats() {
+        let t = Instant::now();
+        let mut st = Stretch::new(t);
+        let mut s1 = step("read", "Cargo.toml", Outcome::Ok, t);
+        s1.paths.push("Cargo.toml".into());
+        let mut s2 = step("read", "Cargo.toml", Outcome::Ok, t);
+        s2.paths.push("crates/chicken-view/Cargo.toml".into());
+        st.steps.push(s1);
+        st.steps.push(s2);
+        assert_eq!(st.summary(), "Read Cargo.toml, chicken-view/Cargo.toml");
+        let beats = st.beats(false);
+        assert_eq!(beats[0].targets, ["Cargo.toml"]);
+        assert_eq!(beats[1].targets, ["chicken-view/Cargo.toml"]);
     }
 }

@@ -65,6 +65,7 @@ pub struct TranscriptView {
     cache: Vec<Option<Cached>>,
     width: usize,
     details: bool,
+    focus: bool,
     light: bool,
     /// Rows scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
@@ -101,6 +102,7 @@ impl TranscriptView {
             cache: Vec::new(),
             width: 0,
             details: false,
+            focus: false,
             light: super::theme::is_light(),
             scroll: 0,
             rows: None,
@@ -162,14 +164,16 @@ impl TranscriptView {
             .min(self.max_scroll);
     }
 
-    /// Total rows to scroll over, given `real` rows of content. A live stretch folding into its
-    /// receipt would yank the page down several rows just as an answer starts, so the space it
-    /// leaves is held as blank rows and the new prose grows into it.
-    fn steady(&mut self, real: usize, items: usize) -> usize {
+    /// Total rows to scroll over, given `real` rows of content. While a turn is running, a live
+    /// stretch folding into its receipt would yank the page down several rows just as an answer
+    /// starts, so the space it leaves is held as blank rows and the new prose grows into it.
+    /// Once the turn settles (`running == false`), held blanks release so no phantom empty gap
+    /// sits permanently above the composer.
+    fn steady(&mut self, real: usize, items: usize, running: bool) -> usize {
         let prev = self.rows.filter(|_| items >= self.items);
         let folded = std::mem::take(&mut self.folded);
         let rows = match prev {
-            Some(p) if !folded => real + p.saturating_sub(real).min(MAX_HELD_ROWS),
+            Some(p) if !folded && running => real + p.saturating_sub(real).min(MAX_HELD_ROWS),
             _ => real,
         };
         // A scrolled reader keeps their place whichever way the height below them went.
@@ -223,7 +227,9 @@ impl TranscriptView {
                 });
             }
             let lines = self.cache[i].as_ref().map_or(0, |c| c.laid.lines.len());
-            total += lines + usize::from(item.gap && i > 0);
+            if lines > 0 {
+                total += lines + usize::from(item.gap && total > 0);
+            }
         }
         total
     }
@@ -316,13 +322,18 @@ impl Component for TranscriptView {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
         let width = area.width.saturating_sub(2 * TRANSCRIPT_MARGIN) as usize;
         let light = super::theme::is_light();
-        if width != self.width || cx.details != self.details || light != self.light {
+        if width != self.width
+            || cx.details != self.details
+            || cx.focus != self.focus
+            || light != self.light
+        {
             self.width = width;
             if cx.details != self.details {
                 // Global Ctrl+O resets individual per-stretch overrides so all match.
                 self.toggled.clear();
             }
             self.details = cx.details;
+            self.focus = cx.focus;
             self.light = light;
             self.cache.clear();
             self.rows = None;
@@ -348,7 +359,11 @@ impl Component for TranscriptView {
         let has_inline = inline_turn.is_some() || waiting_job.is_some();
         let inline_gap = usize::from(has_inline && total > 0);
         let inline_rows = inline_gap + usize::from(has_inline);
-        let rows = self.steady(total + banner + inline_rows, cx.session.items.len());
+        let rows = self.steady(
+            total + banner + inline_rows,
+            cx.session.items.len(),
+            cx.session.is_running(),
+        );
         self.max_scroll = rows.saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let top = rows.saturating_sub(height + self.scroll);
@@ -374,18 +389,24 @@ impl Component for TranscriptView {
         let fading = (!cx.reduced_motion && cx.session.turn.is_some())
             .then(|| cx.session.items.len().checked_sub(1))
             .flatten();
+        let mut any_visible_before = false;
         for (i, item) in cx.session.items.iter().enumerate() {
             if y >= bottom {
                 break;
             }
             let Some(cached) = &self.cache[i] else { continue };
-            let n = cached.laid.lines.len() + usize::from(item.gap && i > 0);
+            if cached.laid.lines.is_empty() {
+                continue;
+            }
+            let has_gap = item.gap && any_visible_before;
+            any_visible_before = true;
+            let n = cached.laid.lines.len() + usize::from(has_gap);
             // Skip whole items above the screen.
             if v + n <= top {
                 v += n;
                 continue;
             }
-            if item.gap && i > 0 {
+            if has_gap {
                 put(&mut v, &mut y);
             }
             let mut prose_rows: Vec<Rect> = Vec::new();
@@ -396,7 +417,7 @@ impl Component for TranscriptView {
             let mut hit_bot: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
             for (li, line) in cached.laid.lines.iter().enumerate() {
                 let Some(sy) = put(&mut v, &mut y) else { continue };
-                if li == 0 && cached.laid.stretch {
+                if li < cached.laid.receipt_rows {
                     self.stretch_hits.push((sy, i));
                 }
                 if let Some((_, id)) = cached.laid.agents.iter().find(|(r, _)| *r == li) {
@@ -436,7 +457,7 @@ impl Component for TranscriptView {
                 let rect = Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1);
                 if li == 0 && let Block::Stretch(st) = &item.block && st.live() {
                     stretch::header(st, cached.laid.trouble, cx).render(rect, canvas.buf);
-                } else if li == 0
+                } else if li < cached.laid.receipt_rows
                     && let Block::Stretch(st) = &item.block
                     && let Some(glow) = stretch::glow(st, cx)
                 {
@@ -568,6 +589,8 @@ mod tests {
             gallery: &gallery,
             graphics: Graphics::Halfblocks,
             details: false,
+            focus: false,
+            dock_focused: false,
             quit_armed: false,
             quit_confirm: None,
             toast: None,
@@ -598,30 +621,32 @@ mod tests {
     #[test]
     fn the_page_holds_still_when_a_live_block_folds() {
         let mut t = TranscriptView::new(None);
-        assert_eq!(t.steady(60, 3), 60);
-        // Nine rows fold away: they stay as blanks, and prose grows into them.
-        assert_eq!(t.steady(51, 4), 60);
-        assert_eq!(t.steady(55, 4), 60);
-        assert_eq!(t.steady(63, 4), 63);
-        // Never more than a few blank rows, and none for a fold the user asked for.
-        assert_eq!(t.steady(20, 4), 20 + MAX_HELD_ROWS);
+        assert_eq!(t.steady(60, 3, true), 60);
+        // Nine rows fold away during a turn: they stay as blanks, and prose grows into them.
+        assert_eq!(t.steady(51, 4, true), 60);
+        assert_eq!(t.steady(55, 4, true), 60);
+        assert_eq!(t.steady(63, 4, true), 63);
+        // Never more than a few blank rows, and none once the turn settles or the user folds.
+        assert_eq!(t.steady(20, 4, true), 20 + MAX_HELD_ROWS);
+        assert_eq!(t.steady(20, 4, false), 20);
+        assert_eq!(t.steady(40, 4, true), 40);
         t.folded = true;
-        assert_eq!(t.steady(20, 4), 20);
+        assert_eq!(t.steady(20, 4, true), 20);
         // A new thread in the same view starts clean.
-        assert_eq!(t.steady(2, 0), 2);
+        assert_eq!(t.steady(2, 0, false), 2);
     }
 
     #[test]
     fn a_scrolled_reader_keeps_their_place() {
         let mut t = TranscriptView::new(None);
-        t.steady(100, 5);
+        t.steady(100, 5, true);
         t.scroll = 30;
         let top = |rows: usize, t: &TranscriptView| rows - t.scroll;
         let before = top(100, &t);
-        let rows = t.steady(108, 5);
+        let rows = t.steady(108, 5, true);
         assert_eq!(top(rows, &t), before);
         t.folded = true;
-        let rows = t.steady(95, 5);
+        let rows = t.steady(95, 5, true);
         assert_eq!(top(rows, &t), before);
     }
 }

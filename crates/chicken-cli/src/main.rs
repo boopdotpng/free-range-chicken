@@ -49,6 +49,9 @@ struct Cli {
     /// Include tool result previews.
     #[arg(short, long, global = true)]
     verbose: bool,
+    /// Start in focus mode (pure chat view, hiding tool activity and receipts).
+    #[arg(long, global = true)]
+    focus: bool,
 }
 
 #[derive(Subcommand)]
@@ -255,19 +258,21 @@ async fn main() -> Result<ExitCode> {
         let (mut handle, mut events) = (handle, events);
         let mut is_resumed = cli.resume.is_some();
         loop {
+            let focus = cli.focus || (!cli.demo && settings::load(&home).focus.unwrap_or(false));
             let chat_opts = app::ChatOptions {
                 catalog: catalog.clone(),
                 home: home.clone(),
                 http: http.clone(),
                 demo: cli.demo,
                 verbose: cli.verbose,
+                focus,
             };
             // Carried into a new or resumed thread.
             let (model_now, effort_now) = (handle.model(), handle.settings().effort);
             let result = app::chat(&mut engine, handle, events, chat_opts).await?;
             let resume_session = match result {
                 app::Exit::Quit => {
-                    if engine.has_messages() {
+                    if engine.has_messages() && !cli.demo {
                         eprintln!("chicken resume {}", engine.session_id().await);
                     } else if !is_resumed {
                         let dir = engine.session_dir().await;
@@ -330,7 +335,9 @@ async fn main() -> Result<ExitCode> {
             eprintln!("{}", receipt(report));
         }
     }
-    eprintln!("chicken resume {}", engine.session_id().await);
+    if !cli.demo {
+        eprintln!("chicken resume {}", engine.session_id().await);
+    }
     let report = result?;
     Ok(if report.cancelled {
         ExitCode::from(130)
@@ -445,18 +452,30 @@ fn receipt(report: &TurnReport) -> String {
 fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
     use AgentEvent::*;
     Some(match event {
-        ToolCallStarted { name, .. } => format!("· {name}"),
-        ToolActivityStarted { label, target, .. } => match target {
-            Some(target) => format!("  {label} {}", chicken_view::format::one_line(&target, 120)),
-            None => format!("  {label}"),
-        },
         ToolActivityFinished {
+            category,
             settled_label,
             detail,
             ok,
             ..
         } => {
-            let mut line = format!("  {} {settled_label}", if ok { "✓" } else { "!" });
+            // `grep`/`rg` exit 1 with empty detail means "no matches", not a failure.
+            let is_empty_search = !ok
+                && category == chicken_core::types::ActivityCategory::Bash
+                && detail.trim().is_empty()
+                && settled_label.ends_with(" exited 1")
+                && settled_label
+                    .split('`')
+                    .nth(1)
+                    .is_some_and(|cmd| {
+                        chicken_view::activity::classify_command(cmd).0
+                            == chicken_view::activity::StepKind::Search
+                    });
+            let mut line = if is_empty_search {
+                format!("  · {} (no matches)", settled_label.trim_end_matches(" exited 1"))
+            } else {
+                format!("  {} {settled_label}", if ok { "✓" } else { "!" })
+            };
             if !detail.is_empty() && (verbose || !ok) {
                 line.push('\n');
                 line.push_str(detail.trim_end());

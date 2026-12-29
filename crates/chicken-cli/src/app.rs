@@ -18,6 +18,7 @@ use crate::images::{self, Gallery, Loaded};
 use voice::Voice;
 use crate::mascot;
 use crate::term::{self, Progress, Term};
+use crate::ui::agents::AgentDock;
 use crate::ui::commands::CommandMenu;
 use crate::ui::composer::ComposerView;
 use crate::ui::expanded::ExpandedImage;
@@ -48,7 +49,7 @@ use crossterm::event::{
 };
 use futures_util::StreamExt;
 use ratatui::layout::Rect;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -107,8 +108,8 @@ enum Next {
     /// An idle composer submitted this raw draft.
     Send(String),
     EditDraft,
-    /// Context full: let the model write its own handoff.
-    Handoff,
+    /// User-initiated `/compact` between turns.
+    Compact,
     /// Context full: go on past the ceiling.
     PastCeiling,
     /// Start a fresh thread in place (`/new`).
@@ -130,7 +131,6 @@ pub enum Exit {
 enum Start {
     User(String, Vec<ImageAttachment>, Vec<AudioAttachment>),
     Wake(Wakeup),
-    Handoff,
 }
 
 #[derive(Default)]
@@ -144,12 +144,17 @@ pub struct App {
     term: Term,
     /// Panes, root first; the last is focused.
     stack: Vec<Pane>,
+    /// Cached chick panes so switching `main` ↔ chicks preserves each chat's draft & scroll.
+    agent_panes: HashMap<String, Pane>,
+    /// Persistent subagent dock underneath the prompt (`main` + every chick).
+    dock: AgentDock,
     overlay: Option<Box<dyn Overlay>>,
     gallery: Gallery,
     handle: EngineHandle,
     cwd: PathBuf,
     attachments: PathBuf,
     details: bool,
+    focus: bool,
     quit_until: Option<Instant>,
     /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
     quit_confirm: bool,
@@ -203,6 +208,7 @@ pub struct ChatOptions {
     /// Offline: no catalog fetch, nothing remembered.
     pub demo: bool,
     pub verbose: bool,
+    pub focus: bool,
 }
 
 impl App {
@@ -221,7 +227,13 @@ impl App {
     }
 
     fn note(&mut self, text: impl AsRef<str>, tone: Tone) {
-        self.root().note(text, tone);
+        if let Some(id) = self.stack.last().and_then(|p| p.agent.clone())
+            && let Some(agent) = self.stack[0].session.find_agent_mut(&id)
+        {
+            agent.session.note(text, tone);
+        } else {
+            self.root().note(text, tone);
+        }
         self.dirty = true;
     }
 
@@ -237,7 +249,7 @@ impl App {
             .session
             .all_agents()
             .iter()
-            .filter(|(_, a)| a.session.is_running())
+            .filter(|(_, a)| a.status() == chicken_view::AgentStatus::Running)
             .count();
         jobs + chicks
     }
@@ -288,9 +300,11 @@ impl App {
         let Self {
             term,
             stack,
+            dock,
             overlay,
             gallery,
             details,
+            focus,
             reduced_motion,
             mouse,
             ..
@@ -326,7 +340,7 @@ impl App {
         let mut overlay_rect = None;
         term.draw(gallery, |area, canvas: &mut Canvas| {
             screen_height = area.height;
-            let cx = Cx {
+            let mut cx = Cx {
                 now,
                 session,
                 settings,
@@ -334,6 +348,8 @@ impl App {
                 gallery,
                 graphics,
                 details: *details,
+                focus: *focus,
+                dock_focused: dock.focused,
                 quit_armed,
                 quit_confirm,
                 toast: toast.as_deref(),
@@ -346,8 +362,8 @@ impl App {
             };
             let mut queue = QueueLines;
             // Above composer: queued steers and `/` menu (0 rows when inactive).
-            // Below composer: one row for status/context on the left and settings on the right.
-            let mut bottom: [&mut dyn Component; 4] = [&mut queue, menu, composer, status];
+            // Below composer: status/footer bar, then the persistent subagent dock (0 rows if none).
+            let mut bottom: [&mut dyn Component; 5] = [&mut queue, menu, composer, status, dock];
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
             let used = heights.iter().sum::<u16>().min(area.height);
             let main = Rect::new(area.x, area.y, area.width, area.height - used);
@@ -356,6 +372,9 @@ impl App {
             header.render(Rect::new(main.x, main.y, main.width, head), canvas, &cx);
             let below = Rect::new(main.x, main.y + head, main.width, main.height - head);
             transcript.render(below, canvas, &cx);
+            // Update `scrolled` after `transcript.render` clamps `scroll` to `max_scroll`
+            // so collapsing details never leaves `↑ Scrolled` stuck on the bottom bar.
+            cx.scrolled = transcript.scroll > 0;
             let mut y = main.bottom();
             for (idx, (c, h)) in bottom.iter_mut().zip(&heights).enumerate() {
                 let h = (*h).min(area.bottom() - y);
@@ -585,6 +604,7 @@ impl App {
                 &crate::settings::Saved {
                     model: Some(self.handle.model().slug),
                     effort: Some(self.handle.settings().effort),
+                    focus: Some(self.focus),
                 },
             );
         }
@@ -595,7 +615,7 @@ impl App {
         let current = self.handle.model();
         let effort = self.handle.settings().effort;
         let picker = view_models::Picker::new(self.catalog(), &current);
-        self.overlay = Some(Box::new(ModelList { picker, effort }));
+        self.overlay = Some(Box::new(ModelList::new(picker, effort)));
     }
 
     /// `/copy [N]`: the last (or Nth last) reply of the focused thread, as Markdown.
@@ -662,11 +682,12 @@ impl App {
         }
     }
 
-    /// A known slash command, at any time. `/handoff` and `/new` need the engine between turns.
+    /// A known slash command, at any time. `/compact` and `/new` need the engine between turns.
     fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
         let running = self.root().is_running();
         match name {
             "/fast" => self.fast_command(args),
+            "/focus" => self.focus_command(args),
             "/model" => self.model_command(),
             "/new" => {
                 if running {
@@ -693,10 +714,13 @@ impl App {
                 tokio::spawn(async move { handle.kill_background_jobs().await });
                 self.note("Stopping background commands", Tone::Accent);
             }
-            "/handoff" if running => self.note(
-                format!("↳ {name} runs between turns · Esc stops this one"),
-                Tone::Muted,
-            ),
+            "/compact" => {
+                if running {
+                    self.note("↳ /compact runs between turns · Esc stops this one", Tone::Muted);
+                } else {
+                    return Next::Compact;
+                }
+            }
             _ => return Next::Send(raw),
         }
         Next::Stay
@@ -728,16 +752,36 @@ impl App {
     fn restore_steers(&mut self) {
         let taken = self.handle.take_queued_steers();
         let mut pending = self.root().queue.remove_steers(&taken);
-        if pending.is_empty() {
+        if !pending.is_empty() {
+            // The root owns these chips even if a subagent is focused on interruption.
+            let composer = &mut self.stack[0].composer.model;
+            if !composer.draft.text.is_empty() {
+                pending.push(composer.take());
+            }
+            composer.set(&pending.join("\n\n"));
+            self.show_toast("↳ Unsent notes returned to draft");
             return;
         }
-        // The root owns these chips even if a subagent is focused on interruption.
-        let composer = &mut self.stack[0].composer.model;
-        if !composer.draft.text.is_empty() {
-            pending.push(composer.take());
+        // No pending steers: if an explicit Alt+Enter follow-up is queued, pull the newest back.
+        if let Some(raw) = self.followups.pop_back() {
+            if let Some(i) = self
+                .root()
+                .queue
+                .items
+                .iter()
+                .rposition(|q| q.kind == QueueKind::NextTurn)
+            {
+                self.root().queue.items.remove(i);
+            }
+            let composer = &mut self.stack[0].composer.model;
+            let combined = if composer.draft.text.is_empty() {
+                raw
+            } else {
+                format!("{raw}\n\n{}", composer.take())
+            };
+            composer.set(&combined);
+            self.show_toast("↳ Follow-up returned to draft");
         }
-        composer.set(&pending.join("\n\n"));
-        self.note("↳ Unsent notes returned to draft", Tone::Accent);
     }
 
     /// Enter during a turn: steer it, or queue the draft as the next turn.
@@ -779,20 +823,17 @@ impl App {
                 let next = !crate::ui::theme::is_light();
                 self.follow_os_theme.store(false, Ordering::Relaxed);
                 crate::ui::theme::set_light(next);
-                self.note(
-                    if next { "↳ Theme: light" } else { "↳ Theme: dark" },
-                    Tone::Muted,
-                );
+                self.show_toast(if next { "Theme: light" } else { "Theme: dark" });
             }
             "light" => {
                 self.follow_os_theme.store(false, Ordering::Relaxed);
                 crate::ui::theme::set_light(true);
-                self.note("↳ Theme: light", Tone::Muted);
+                self.show_toast("Theme: light");
             }
             "dark" => {
                 self.follow_os_theme.store(false, Ordering::Relaxed);
                 crate::ui::theme::set_light(false);
-                self.note("↳ Theme: dark", Tone::Muted);
+                self.show_toast("Theme: dark");
             }
             "auto" => {
                 self.follow_os_theme.store(true, Ordering::Relaxed);
@@ -800,13 +841,32 @@ impl App {
                     crate::ui::theme::set_light(light);
                 }
                 let label = if crate::ui::theme::is_light() { "light" } else { "dark" };
-                self.note(format!("↳ Theme: auto ({label})"), Tone::Muted);
+                self.show_toast(format!("Theme: auto ({label})"));
             }
             _ => self.note(
                 format!("Unknown “{arg}” · /theme, /theme dark, /theme light or /theme auto"),
                 Tone::Muted,
             ),
         }
+    }
+
+    /// `/focus` toggles focus mode (zero receipts, pure chat + live `Working`); `/focus on|off`.
+    fn focus_command(&mut self, arg: &str) {
+        let next = match arg.trim().to_ascii_lowercase().as_str() {
+            "" => !self.focus,
+            "on" => true,
+            "off" => false,
+            _ => {
+                self.note(
+                    format!("Unknown “{arg}” · /focus, /focus on or /focus off"),
+                    Tone::Muted,
+                );
+                return;
+            }
+        };
+        self.focus = next;
+        self.remember();
+        self.show_toast(if next { "Focus mode on" } else { "Focus mode off" });
     }
 
     /// `/fast` toggles fast mode (the `priority` service tier, billed higher); `/fast on|off`
@@ -829,10 +889,7 @@ impl App {
                 Tone::Muted,
             );
         } else {
-            self.note(
-                if fast { "↳ Fast mode on" } else { "↳ Fast mode off" },
-                Tone::Muted,
-            );
+            self.show_toast(if fast { "Fast mode on" } else { "Fast mode off" });
         }
     }
 
@@ -892,19 +949,16 @@ impl App {
                     let display = m.display_name.clone();
                     self.handle.set_model(m);
                     self.handle.update_settings(|s| s.effort = clamped);
-                    self.note(
-                        format!("↳ Model changed to {display} · {}", clamped.as_wire()),
-                        Tone::Muted,
-                    );
+                    self.show_toast(format!("{display} · {}", clamped.as_wire()));
                     self.remember();
                 } else if effort_changed {
                     self.set_effort(clamped);
-                    self.note(format!("↳ Effort set to {}", clamped.as_wire()), Tone::Muted);
+                    self.show_toast(format!("Effort: {}", clamped.as_wire()));
                 }
             }
             Action::Back => {
                 if self.overlay.take().is_none() && self.stack.len() > 1 {
-                    self.stack.pop();
+                    self.select_main();
                 }
             }
             Action::OpenJob(id) => {
@@ -919,7 +973,11 @@ impl App {
                 tokio::spawn(async move { handle.kill_background_jobs().await });
                 self.note("Stopping background commands", Tone::Accent);
             }
-            a @ (Action::OpenAgents
+            a @ (Action::FocusDock
+            | Action::UnfocusDock
+            | Action::SelectMain
+            | Action::StopMain
+            | Action::OpenAgents
             | Action::OpenAgent(_)
             | Action::StopAgent(_)
             | Action::CloseAgent(_)
@@ -1012,6 +1070,18 @@ impl App {
                                 }
                             }
                         }
+                        // Click on the persistent subagent dock below the prompt.
+                        match self.dock.click(m.row) {
+                            Outcome::Act(a) => return self.act(a),
+                            Outcome::Handled => return Next::Stay,
+                            Outcome::Ignored => {}
+                        }
+                        // Click on an open `/` command menu row.
+                        match self.pane().menu.click(m.row) {
+                            Outcome::Act(a) => return self.act(a),
+                            Outcome::Handled => return Next::Stay,
+                            Outcome::Ignored => {}
+                        }
                         // Unified bottom bar beneath the composer rule.
                         if self.bottom_row == Some(m.row) {
                             if let Some((x0, x1)) = self.footer_cols
@@ -1034,8 +1104,8 @@ impl App {
                             if !self.stack[0].session.jobs.is_empty() {
                                 return self.act(Action::OpenJob(None));
                             }
-                            if self.agents_running() {
-                                return self.act(Action::OpenAgents);
+                            if !self.stack[0].session.all_agents().is_empty() {
+                                return self.act(Action::FocusDock);
                             }
                             return Next::Stay;
                         }
@@ -1083,6 +1153,23 @@ impl App {
             _ => return Next::Stay,
         };
         self.dirty = true;
+        // Cmd+C (in terminals reporting SUPER) copies an active drag selection without typing `c`.
+        if key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::SUPER)
+            && let Some(sel) = self.selection
+            && sel.anchor != sel.focus
+        {
+            let text = self.term.extract_selection(sel.anchor, sel.focus);
+            if !text.is_empty() && term::copy_to_clipboard(&text).is_ok() {
+                let n = text.lines().count();
+                self.show_toast(if n > 1 {
+                    format!("✓ Copied {n} lines")
+                } else {
+                    "✓ Copied".into()
+                });
+            }
+            return Next::Stay;
+        }
         self.selection = None;
         // Pending exit confirmation when background jobs/chicks are running: y kills & exits,
         // n / Esc aborts the exit.
@@ -1116,7 +1203,7 @@ impl App {
         // Typing into the composer follows the transcript again.
         let typing = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace)
             && !key.modifiers.contains(KeyModifiers::CONTROL);
-        if typing && self.overlay.is_none() {
+        if typing && self.overlay.is_none() && !self.dock.focused {
             self.pane().transcript.scroll = 0;
         }
         // The first keystroke of a message is the earliest sign a request is coming.
@@ -1136,19 +1223,19 @@ impl App {
         }
     }
 
-    /// `h` / `c` on an empty draft answer a context-full notice.
+    /// `c` on an empty draft answers a context-full notice.
     fn context_choice(&mut self, key: &KeyEvent) -> Option<Next> {
         let root = &self.stack[0];
         if !root.session.context_full
             || root.session.is_running()
             || !root.composer.model.draft.text.is_empty()
             || self.overlay.is_some()
+            || self.dock.focused
             || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
         {
             return None;
         }
         match key.code {
-            KeyCode::Char('h') => Some(Next::Handoff),
             KeyCode::Char('c') => Some(Next::PastCeiling),
             _ => None,
         }
@@ -1163,9 +1250,11 @@ impl App {
         let Self {
             term,
             stack,
+            dock,
             overlay,
             gallery,
             details,
+            focus,
             reduced_motion,
             mouse,
             ..
@@ -1181,6 +1270,8 @@ impl App {
             gallery,
             graphics: term.graphics(),
             details: *details,
+            focus: *focus,
+            dock_focused: dock.focused,
             quit_armed: false,
             quit_confirm: None,
             toast: None,
@@ -1193,6 +1284,7 @@ impl App {
         };
         match overlay {
             Some(o) => o.key(key, &cx),
+            None if dock.focused => dock.key(key, &cx),
             None => {
                 pane.menu.draft.clone_from(&pane.composer.model.draft.text);
                 match pane.menu.key(key, &cx) {
@@ -1316,7 +1408,7 @@ impl App {
     }
 
     /// Run a slash command (`None`), or turn the draft into a user turn.
-    async fn command(&mut self, engine: &mut Engine, raw: &str) -> Option<Start> {
+    async fn command(&mut self, raw: &str) -> Option<Start> {
         let prompt = self.pane().composer.model.expand(raw);
         let cmd = prompt.trim();
         self.dirty = true;
@@ -1324,14 +1416,6 @@ impl App {
             "/kill" => {
                 let n = self.handle.kill_background_jobs().await;
                 self.note(format!("Stopped {n} background commands"), Tone::Accent);
-                return None;
-            }
-            _ if cmd == "/handoff" || cmd.starts_with("/handoff ") => {
-                let note = cmd["/handoff".len()..].trim().to_owned();
-                if let Err(e) = engine.handoff(&note).await {
-                    self.note(format!("! Handoff: {e:#}"), Tone::Error);
-                }
-                self.root().context_full = false;
                 return None;
             }
             _ => {}
@@ -1450,7 +1534,7 @@ async fn sleep_until(at: Option<Instant>) {
 enum Idle {
     Send(String),
     Wake(Wakeup),
-    Handoff,
+    Compact,
     PastCeiling,
     NewThread,
     OpenThread(String),
@@ -1521,12 +1605,15 @@ pub async fn chat(
     let mut app = App {
         term,
         stack: vec![root],
+        agent_panes: HashMap::new(),
+        dock: AgentDock::default(),
         overlay: None,
         gallery: Gallery::new(loaded_tx),
         handle,
         attachments: session_attachments(&sid),
         cwd,
         details: opts.verbose,
+        focus: opts.focus,
         quit_until: None,
         quit_confirm: false,
         reduced_motion,
@@ -1573,7 +1660,7 @@ pub async fn chat(
                             Next::Quit => break Idle::Quit,
                             Next::NewThread => break Idle::NewThread,
                             Next::OpenThread(id) => break Idle::OpenThread(id),
-                            Next::Handoff => break Idle::Handoff,
+                            Next::Compact => break Idle::Compact,
                             Next::PastCeiling => break Idle::PastCeiling,
                             Next::EditDraft => {
                                 let text = app.draft_text();
@@ -1611,7 +1698,7 @@ pub async fn chat(
                 app.shutdown_background().await;
                 return Ok(Exit::Quit);
             }
-            Idle::Send(raw) => match app.command(engine, &raw).await {
+            Idle::Send(raw) => match app.command(&raw).await {
                 Some(start) => start,
                 None => continue,
             },
@@ -1619,7 +1706,23 @@ pub async fn chat(
                 app.root().apply_wakeup(&wake);
                 Start::Wake(wake)
             }
-            Idle::Handoff => Start::Handoff,
+            Idle::Compact => {
+                app.show_toast("Compacting context…");
+                app.draw()?;
+                let res = engine.compact().await;
+                while let Ok(ev) = events.try_recv() {
+                    app.event(ev);
+                }
+                match res {
+                    Ok(()) => {
+                        app.root().context_full = false;
+                        app.show_toast("✓ Context compacted");
+                    }
+                    Err(e) => app.note(format!("! Compact: {e:#}"), Tone::Error),
+                }
+                app.dirty = true;
+                continue;
+            }
             // The last request never went out; ask the model to carry on from its history.
             Idle::PastCeiling => {
                 engine.allow_past_ceiling();
@@ -1636,10 +1739,6 @@ pub async fn chat(
             }
             Start::Wake(wake) => {
                 let run = engine.run_wakeup_turn(&wake);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
-            }
-            Start::Handoff => {
-                let run = engine.ask_for_handoff();
                 drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
             }
         };

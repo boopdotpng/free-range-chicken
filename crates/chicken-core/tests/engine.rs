@@ -563,35 +563,169 @@ async fn subagents_run_in_parallel_and_report_back() {
 }
 
 #[tokio::test]
-async fn handoff_starts_fresh_context_with_note() {
+async fn user_compact_keeps_js_state_and_rolling_user_words_across_compactions() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![
-        vec![code(
-            "globalThis.x = 1; await handoff('NOTE: finish step 3')",
-        )],
-        vec![code("typeof x")],
-        vec![text("continuing")],
+        vec![code("globalThis.persisted = 42; 'set'")],
+        vec![text("first reply")],
+        vec![text("second reply")],
+        vec![code("globalThis.persisted")],
+        vec![text("still alive")],
     ]);
     let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Code).await;
     let first_session = eng.session_id().await;
-    let r = eng.run_turn("go", vec![]).await.unwrap();
-    assert_eq!(r.final_text, "continuing");
+
+    // Message 1 is casual; Message 2 is the real task.
+    eng.run_turn("How does this harness make you feel?", vec![])
+        .await
+        .unwrap();
+    eng.run_turn("Compare both harnesses. Keep my tree untouched.", vec![])
+        .await
+        .unwrap();
+
+    // Compaction #1 (user-initiated `/compact`): keeps JS state and carries both messages.
+    eng.compact().await.unwrap();
     assert_ne!(eng.session_id().await, first_session);
-    let reqs = model.requests();
-    let fresh = &reqs[1];
-    assert!(matches!(fresh[0], HistoryItem::Developer { .. }));
-    assert_eq!(fresh.len(), 2, "fresh context should be developer + note");
-    assert!(user_texts(fresh)[0].contains("NOTE: finish step 3"));
-    assert_eq!(
-        tool_outputs(eng.history())[0],
-        "undefined",
-        "JS state should reset"
+    let after_first = user_texts(eng.history()).remove(0);
+    assert!(after_first.contains("How does this harness make you feel?"), "{after_first}");
+    assert!(
+        after_first.contains("Compare both harnesses. Keep my tree untouched."),
+        "{after_first}"
     );
-    let mut saw = false;
+    let mut saw_compacted = false;
     while let Ok(e) = ev.try_recv() {
-        saw |= matches!(e, AgentEvent::HandoffTriggered { .. });
+        saw_compacted |= matches!(e, AgentEvent::Compacted { .. });
     }
-    assert!(saw);
+    assert!(saw_compacted);
+
+    // Compaction #2 (with no new user message in between): message 2 MUST STILL survive verbatim!
+    eng.compact().await.unwrap();
+    let after_second = user_texts(eng.history()).remove(0);
+    assert!(after_second.contains("How does this harness make you feel?"), "{after_second}");
+    assert!(
+        after_second.contains("Compare both harnesses. Keep my tree untouched."),
+        "second compaction must preserve rolling user utterances: {after_second}"
+    );
+
+    // Persistent QuickJS state survives across compactions.
+    let r = eng.run_turn("check js", vec![]).await.unwrap();
+    assert_eq!(r.final_text, "still alive");
+    assert_eq!(tool_outputs(eng.history())[0], "42");
+}
+
+#[tokio::test]
+async fn subagents_receive_identity_facts_fresh_and_forked() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![code(
+            "await Promise.all([agent('fresh task', {fork: false}), agent('forked task')])",
+        )],
+        vec![text("fresh ok")],
+        vec![text("forked ok")],
+        vec![text("all done")],
+    ]);
+    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
+    eng.run_turn("parent context", vec![]).await.unwrap();
+    let reqs = model.requests();
+    let sub_reqs = &reqs[1..3];
+    let fresh = sub_reqs
+        .iter()
+        .find(|r| user_texts(r).iter().any(|t| t.contains("fresh task")))
+        .unwrap();
+    let forked = sub_reqs
+        .iter()
+        .find(|r| user_texts(r).iter().any(|t| t.contains("forked task")))
+        .unwrap();
+
+    let fresh_msgs = user_texts(fresh);
+    assert!(fresh_msgs[0].contains("<agent>"), "{fresh_msgs:?}");
+    assert!(fresh_msgs[0].contains("parent: main"), "{fresh_msgs:?}");
+    assert!(fresh_msgs[0].contains("final_response_recipient: parent"), "{fresh_msgs:?}");
+    assert!(fresh_msgs[0].contains("javascript_context: independent"), "{fresh_msgs:?}");
+    assert_eq!(fresh_msgs.last().unwrap(), "fresh task");
+
+    let forked_msgs = user_texts(forked);
+    assert_eq!(forked_msgs[0], "parent context", "forked prefix preserved verbatim");
+    assert!(forked_msgs[1].contains("<agent>"), "{forked_msgs:?}");
+    assert!(forked_msgs[1].contains("parent: main"), "{forked_msgs:?}");
+    assert_eq!(forked_msgs.last().unwrap(), "forked task");
+}
+
+#[tokio::test]
+async fn bash_stdin_opt_in_enables_jobs_input() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![code(r#"
+            // Default bash uses /dev/null stdin and returns a clear error on jobs("input", ...).
+            const j1 = await bash("sleep 2", { timeout_ms: 50 });
+            let err = "";
+            try { await jobs("input", j1.job_id, "hi\n"); } catch (e) { err = e.message; }
+            await jobs("kill", j1.job_id);
+
+            // Opt-in { stdin: true } accepts input and exits cleanly.
+            const j2 = await bash("IFS= read -r line; echo GOT:$line", { timeout_ms: 50, stdin: true });
+            await jobs("input", j2.job_id, "from-stdin\n");
+            const w = await wait({ job: j2.job_id, timeout_ms: 5000 });
+            const st = await jobs("status", j2.job_id);
+            JSON.stringify({ err, w, tail: st.tail.trim() })
+        "#)],
+        vec![text("done")],
+    ]);
+    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
+    eng.run_turn("test stdin", vec![]).await.unwrap();
+    let out: serde_json::Value = serde_json::from_str(&tool_outputs(eng.history())[0]).unwrap();
+    assert!(
+        out["err"].as_str().unwrap_or("").contains("stdin: true"),
+        "unexpected error: {out}"
+    );
+    assert_eq!(out["w"]["event"], "job_completed", "{out}");
+    assert_eq!(out["w"]["exit"], 0, "{out}");
+    assert!(
+        out["tail"].as_str().unwrap_or("").contains("GOT:from-stdin"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn wait_suspends_for_job_agent_and_returns_idle_when_empty() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![code(r#"
+            const idle = await wait();
+            const bg = await agent("say hi", { background: true, fork: false });
+            const woke = await wait({ agent: bg, timeout_ms: 5000 });
+            JSON.stringify({ idle, woke, bg })
+        "#)],
+        vec![text("hi from child")],
+        vec![text("all waited")],
+    ]);
+    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
+    eng.run_turn("test wait", vec![]).await.unwrap();
+    let out: serde_json::Value = serde_json::from_str(&tool_outputs(eng.history())[0]).unwrap();
+    assert_eq!(out["idle"]["event"], "idle", "{out}");
+    assert_eq!(out["woke"]["event"], "agent_finished", "{out}");
+    assert_eq!(out["woke"]["agent"], out["bg"], "{out}");
+}
+
+#[tokio::test]
+async fn no_context_hint_is_appended_to_tool_outputs() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![call("bash", json!({"command": "echo pure_output"}))],
+        vec![text("done")],
+    ]);
+    let mut opts = options(&dir, &model);
+    opts.compact = None;
+    opts.model_info.context_window = 100; // tiny window so usage immediately exceeds 75%
+    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    eng.allow_past_ceiling();
+    eng.run_turn("run something", vec![]).await.unwrap();
+    let out = &tool_outputs(eng.history())[0];
+    assert!(out.contains("pure_output"), "{out}");
+    assert!(
+        !out.contains("[context:"),
+        "tool outputs must not inject context hints: {out}"
+    );
 }
 
 #[tokio::test]
@@ -617,12 +751,9 @@ async fn huge_paste_pauses_at_the_ceiling_before_sending() {
 }
 
 #[tokio::test]
-async fn ask_for_handoff_carries_the_users_words_bounded() {
+async fn compact_clips_huge_original_request_and_saves_in_full() {
     let (_d, dir) = tmp();
-    let model = ScriptedModel::new(vec![
-        vec![call("handoff", json!({"note": "MODEL NOTE: stride bug in loops.cpp"}))],
-        vec![text("fresh and ready")],
-    ]);
+    let model = ScriptedModel::new(vec![vec![text("fresh and ready")]]);
     let mut opts = options(&dir, &model);
     opts.compact = None; // manual mode: pause and let the user choose
     let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
@@ -630,24 +761,17 @@ async fn ask_for_handoff_carries_the_users_words_bounded() {
     assert!(eng.run_turn(&paste, vec![]).await.unwrap().context_full);
     let old_conversation = eng.session_dir().await.join("conversation.md");
 
-    let r = eng.ask_for_handoff().await.unwrap();
-    assert_eq!(r.final_text, "fresh and ready");
-    let reqs = model.requests();
-    assert_eq!(reqs.len(), 2, "one request past the line, then the fresh context");
-    let first = user_texts(&reqs[1]).remove(0);
-    assert!(first.starts_with("[This conversation continues from an earlier context.]"));
-    assert!(first.contains("Original request ("));
+    eng.compact().await.unwrap();
+    let first = user_texts(eng.history()).remove(0);
+    assert!(first.contains("Original request ("), "{first}");
     assert!(first.contains("keep the API stable."), "the user's words survive verbatim");
     assert!(first.contains("more characters: "), "the paste is clipped");
     assert!(first.len() < 10_000, "{}", first.len());
-    assert!(first.contains("Handoff (your note):\nMODEL NOTE: stride bug in loops.cpp"));
     assert!(first.contains(&old_conversation.display().to_string()));
     let saved = std::fs::read_to_string(eng.session_dir().await.join("handoff/original-request.md")).unwrap();
     assert_eq!(saved, paste);
-    // The next handoff still carries the original request.
-    eng.handoff("USER NOTE").await.unwrap();
-    let again = user_texts(eng.history()).remove(0);
-    assert!(again.contains("keep the API stable.") && again.contains("Handoff (note from the user):\nUSER NOTE"));
+    let r = eng.run_turn("continue", vec![]).await.unwrap();
+    assert_eq!(r.final_text, "fresh and ready");
 }
 
 #[tokio::test]
@@ -1301,4 +1425,163 @@ async fn the_main_thread_knows_someone_is_there_and_fresh_subagents_do_not() {
         assert_eq!(text.contains(chicken_core::profile::COMPANY), main);
     }
     assert_eq!(model.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn mcp_repl_and_direct_tool_preserve_blocks_metadata_and_structured_errors() {
+    let (_d, dir) = tmp();
+    let script = r#"
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":"2025-06-18",
+            "serverInfo":{"name":"mock-cad","version":"0.1.0"},
+            "capabilities":{"tools":{}},
+            "instructions":"CAD server instructions."
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[
+            {
+                "name":"inspect_design",
+                "description":"Inspect active design.\nExtra details.",
+                "inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}},
+                "outputSchema":{"type":"object","properties":{"name":{"type":"string"}}},
+                "annotations":{"readOnlyHint":True,"destructiveHint":False}
+            },
+            {
+                "name":"simple_ping",
+                "description":"Ping server.",
+                "inputSchema":{"type":"object","properties":{}}
+            }
+        ]}}
+    elif m == "tools/call":
+        name = msg["params"]["name"]
+        args = msg["params"].get("arguments", {})
+        if name == "simple_ping":
+            resp = {"jsonrpc":"2.0","id":mid,"result":{
+                "isError":False,
+                "content":[{"type":"text","text":"{\"pong\":true}"}]
+            }}
+        elif args.get("fail"):
+            resp = {"jsonrpc":"2.0","id":mid,"result":{
+                "isError":True,
+                "content":[{"type":"text","text":"{\"error\":\"bad verb\"}"}]
+            }}
+        else:
+            resp = {"jsonrpc":"2.0","id":mid,"result":{
+                "isError":False,
+                "content":[
+                    {"type":"text","text":"{\"name\":\"Untitled\"}"},
+                    {"type":"text","text":"Headless notice"}
+                ]
+            }}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    let mcp_mgr = Arc::new(chicken_mcp::McpManager::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        dir.join("mcp-logs"),
+    ));
+    let (connected, errs) = mcp_mgr
+        .connect_all(vec![chicken_mcp::McpServerConfig {
+            name: "mock-cad".into(),
+            command: Some("python3".into()),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: Default::default(),
+            url: None,
+            headers: Default::default(),
+            timeout_secs: Some(15),
+        }])
+        .await;
+    assert_eq!(connected.len(), 1, "errors: {errs:?}");
+
+    let js = r#"
+const servers = await mcp.servers();
+const diag = await mcp.diagnostics();
+const tools = await mcp.tools("mock-cad");
+const one = await mcp.describe("mock-cad", "inspect_design");
+const ping = await mcp.mock_cad.simple_ping({});
+const multi = await mcp.mock_cad.inspect_design({});
+const raw = await mcp.callRaw("mock-cad", "inspect_design", { fail: true });
+let caught = null;
+try {
+  await mcp.mock_cad.inspect_design({ fail: true });
+} catch (e) {
+  caught = { server: e.server, tool: e.tool, kind: e.kind, isError: e.isError, blocks: e.content?.length };
+}
+let missingErr = null;
+try {
+  await mcp.callRaw("no-such-server", "foo", {});
+} catch (e) {
+  missingErr = { kind: e.kind, server: e.server };
+}
+({ servers, diag, tools, one, ping, multi, raw, caught, missingErr })
+"#;
+
+    let model = ScriptedModel::new(vec![
+        vec![
+            code(js),
+            call("mcp", json!({"server": "mock-cad", "tool": "inspect_design", "describe": true})),
+            call("mcp", json!({"server": "mock-cad", "tool": "inspect_design", "arguments": {}})),
+            call("mcp", json!({"server": "mock-cad", "tool": "inspect_design", "arguments": {"fail": true}})),
+        ],
+        vec![text("done")],
+    ]);
+    let mut opts = options(&dir, &model);
+    opts.mcp = Some(mcp_mgr);
+    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    eng.run_turn("test mcp", vec![]).await.unwrap();
+
+    // Manifest in developer prompt must not mention nonexistent `mcp_load`.
+    let req = &model.requests()[0];
+    let HistoryItem::Developer { text: dev } = &req[0] else { panic!("no dev") };
+    assert!(!dev.contains("mcp_load"), "{dev}");
+
+    let outs = tool_outputs(eng.history());
+    assert_eq!(outs.len(), 4);
+
+    // 1. JS REPL output
+    let v: serde_json::Value = serde_json::from_str(&outs[0]).expect(&outs[0]);
+    assert_eq!(v["servers"][0]["name"], "mock-cad");
+    assert_eq!(v["servers"][0]["jsName"], "mock_cad");
+    assert_eq!(v["diag"]["servers"][0]["protocolVersion"], "2025-06-18");
+    assert_eq!(v["tools"][0]["annotations"]["readOnlyHint"], true);
+    assert!(v["tools"][0].get("inputSchema").is_none());
+    assert_eq!(v["one"]["outputSchema"]["type"], "object");
+    assert_eq!(v["one"]["annotations"]["destructiveHint"], false);
+    assert_eq!(v["ping"]["pong"], true);
+    // Multi-block response preserved without flattening into broken JSON!
+    assert_eq!(v["multi"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(v["multi"]["content"][0]["text"].as_str().unwrap()).unwrap()["name"],
+        "Untitled"
+    );
+    assert_eq!(v["raw"]["isError"], true);
+    assert_eq!(v["caught"]["server"], "mock_cad");
+    assert_eq!(v["caught"]["tool"], "inspect_design");
+    assert_eq!(v["caught"]["kind"], "tool");
+    assert_eq!(v["caught"]["isError"], true);
+    assert_eq!(v["caught"]["blocks"], 1);
+    assert_eq!(v["missingErr"]["kind"], "unknown_server");
+
+    // 2. Direct `mcp` single-tool describe
+    let desc: serde_json::Value = serde_json::from_str(&outs[1]).expect(&outs[1]);
+    assert_eq!(desc["name"], "inspect_design");
+    assert_eq!(desc["annotations"]["readOnlyHint"], true);
+
+    // 3. Direct `mcp` multi-block call preserves content array
+    let direct_multi: serde_json::Value = serde_json::from_str(&outs[2]).expect(&outs[2]);
+    assert_eq!(direct_multi["isError"], false);
+    assert_eq!(direct_multi["content"].as_array().unwrap().len(), 2);
+
+    // 4. Direct `mcp` isError=true propagates isError
+    assert!(outs[3].contains("bad verb"), "{}", outs[3]);
 }

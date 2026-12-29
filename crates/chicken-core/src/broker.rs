@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +70,7 @@ struct LiveJob {
 pub struct JobTable {
     jobs: Mutex<HashMap<String, Arc<LiveJob>>>,
     seq: AtomicU64,
+    notify: Arc<Notify>,
 }
 
 impl Default for JobTable {
@@ -77,7 +78,36 @@ impl Default for JobTable {
         Self {
             jobs: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            notify: Arc::new(Notify::new()),
         }
+    }
+}
+
+impl JobTable {
+    pub fn notify(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
+    /// Snapshot of a single job's status: `None` if unknown, else `Some((running, exit_code, duration_ms))`.
+    pub async fn job_status(&self, id: &str) -> Option<(bool, Option<i32>, u64)> {
+        let job = self.jobs.lock().await.get(id).cloned()?;
+        let done = *job.done.lock().await;
+        match done {
+            None => Some((true, None, job.started.elapsed().as_millis() as u64)),
+            Some((exit, dur)) => Some((false, exit, dur)),
+        }
+    }
+
+    /// IDs of jobs currently still running.
+    pub async fn running_job_ids(&self) -> Vec<String> {
+        let jobs: Vec<Arc<LiveJob>> = self.jobs.lock().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for j in jobs {
+            if j.done.lock().await.is_none() {
+                out.push(j.id.clone());
+            }
+        }
+        out
     }
 }
 
@@ -122,14 +152,24 @@ pub struct SubagentRequest<'a> {
     pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 }
 
-/// Callback interface for `agent()` and `handoff()` so the ToolBroker stays cleanly decoupled
-/// from the outer AgentEngine recursion.
+pub struct WaitRequest<'a> {
+    pub job: Option<String>,
+    pub agent: Option<String>,
+    pub timeout_ms: Option<u64>,
+    /// Resolves when the caller is interrupted.
+    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+}
+
+/// Callback interface for `agent()`, `message()`, and `wait()` so the ToolBroker stays cleanly
+/// decoupled from the outer AgentEngine recursion.
 #[async_trait::async_trait]
 pub trait EngineHooks: Send + Sync {
     async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport>;
     /// Deliver `text` to a subagent by name, or to `"parent"` from a subagent. Never blocks.
     async fn send_message(&self, to: &str, text: String) -> Result<String>;
-    async fn trigger_handoff(&self, note: String) -> Result<String>;
+    /// Suspend until a background job finishes, a subagent finishes/messages, a user steer arrives,
+    /// `timeout_ms` elapses, or the turn is cancelled.
+    async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value>;
 }
 
 pub struct ToolBroker {
@@ -891,11 +931,14 @@ impl ToolBroker {
 
     /// Execute a shell command with **10s sync-to-async auto-promotion** and full capture logging.
     /// No sandbox, no permission prompts, explicit `exit` code always preserved.
+    /// By default stdin is `/dev/null` so tools like `rg` don't hang; set `stdin_pipe: true` to
+    /// open a writable stdin pipe for `jobs("input", ...)`.
     pub async fn bash_run(
         &self,
         command: &str,
         cwd_override: Option<&str>,
         timeout_ms: Option<u64>,
+        stdin_pipe: bool,
         from_code_mode: bool,
     ) -> Result<BashResult> {
         let dir = cwd_override
@@ -932,9 +975,10 @@ impl ToolBroker {
             .env_remove("POSIXLY_CORRECT")
             .env_remove("SHELLOPTS")
             .env_remove("BASHOPTS")
-            // Null stdin so tools that auto-detect piped stdin (like `rg <pat>` without a path)
-            // search the workspace instead of blocking forever waiting for EOF.
-            .stdin(Stdio::null())
+            // Null stdin by default so tools that auto-detect piped stdin (like `rg <pat>` without
+            // a path) search the workspace instead of blocking forever waiting for EOF. Opt in via
+            // `{stdin: true}` when intending to feed `jobs("input", ...)`.
+            .stdin(if stdin_pipe { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1164,6 +1208,7 @@ impl ToolBroker {
                 let ev_tx = self.events_tx.clone();
                 let job_for_task = job.clone();
                 let live_log_for_task = live_log.clone();
+                let job_notify = self.job_table.notify.clone();
 
                 tokio::spawn(async move {
                     let exit_code = tokio::select! {
@@ -1187,6 +1232,7 @@ impl ToolBroker {
                     );
                     let _ = fs::write(&lp, &full);
                     *done_slot.lock().await = Some((exit_code, dur));
+                    job_notify.notify_waiters();
                     let tail = clip_shell_output(&o, &e, 3000);
                     let _ = ev_tx.send(AgentEvent::BackgroundJobCompleted {
                         job_id: jid.clone(),
@@ -1280,7 +1326,7 @@ impl ToolBroker {
                     let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
                     let mut stdin = j.stdin.lock().await;
                     let Some(s) = stdin.as_mut() else {
-                        bail!("job {id} stdin is closed");
+                        bail!("job {id} has no open stdin (start bash with {{stdin: true}} to send input)");
                     };
                     s.write_all(data.as_bytes()).await?;
                     s.flush().await?;
@@ -1319,7 +1365,7 @@ impl ToolBroker {
         tool: &str,
         args: Value,
         from_code_mode: bool,
-    ) -> Result<(String, Vec<ImageAttachment>, bool)> {
+    ) -> Result<(chicken_mcp::McpCallOutput, Vec<ImageAttachment>)> {
         let label = format!("{server}:{tool}");
         let (aid, started) = self.emit_start(
             ActivityCategory::Mcp,
@@ -1331,12 +1377,15 @@ impl ToolBroker {
         let gen0 = self.cancel_gen();
         let res = tokio::select! {
             r = self.mcp.call_tool(server, tool, args, None) => r,
-            _ = self.cancelled_since(gen0) => Err(anyhow!("interrupted by user")),
+            _ = self.cancelled_since(gen0) => Err(anyhow!(chicken_mcp::McpError::new(
+                chicken_mcp::McpErrorKind::Interrupted,
+                "interrupted by user",
+            ))),
         };
         match res {
             Ok(out) => {
                 let mut imgs = Vec::new();
-                for (i, im) in out.images.into_iter().enumerate() {
+                for (i, im) in out.images.iter().enumerate() {
                     let ext = if im.mime_type.contains("jpeg") {
                         "jpg"
                     } else {
@@ -1352,8 +1401,8 @@ impl ToolBroker {
                     }
                     let att = ImageAttachment {
                         path: save_path.display().to_string(),
-                        mime_type: im.mime_type,
-                        data_base64: im.data_base64,
+                        mime_type: im.mime_type.clone(),
+                        data_base64: im.data_base64.clone(),
                         label: Some(label.clone()),
                     };
                     let _ = self.events_tx.send(AgentEvent::ImageDisplayed {
@@ -1371,7 +1420,7 @@ impl ToolBroker {
                     !out.is_error,
                     from_code_mode,
                 );
-                Ok((out.text, imgs, out.is_error))
+                Ok((out, imgs))
             }
             Err(e) => {
                 self.emit_finish(
@@ -1490,22 +1539,46 @@ impl ToolBroker {
         res
     }
 
-    pub async fn trigger_handoff(&self, note: String, from_code_mode: bool) -> Result<String> {
-        let (aid, started) =
-            self.emit_start(ActivityCategory::Handoff, "Handoff", None, from_code_mode);
+    pub async fn wait_for(
+        &self,
+        job: Option<String>,
+        agent: Option<String>,
+        timeout_ms: Option<u64>,
+        from_code_mode: bool,
+    ) -> Result<Value> {
+        let target = job
+            .clone()
+            .or_else(|| agent.clone())
+            .unwrap_or_else(|| "background work".into());
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Jobs,
+            "Waiting",
+            Some(target.clone()),
+            from_code_mode,
+        );
         let hooks = self
             .hooks
             .lock()
             .await
             .clone()
-            .ok_or_else(|| anyhow!("handoff hooks not initialized"))?;
-        let res = hooks.trigger_handoff(note).await;
+            .ok_or_else(|| anyhow!("wait hooks not initialized"))?;
+        let gen0 = self.cancel_gen();
+        let res = hooks
+            .wait_for(WaitRequest {
+                job,
+                agent,
+                timeout_ms,
+                cancelled: Box::pin(self.cancelled_since(gen0)),
+            })
+            .await;
         self.emit_finish(
             aid,
             started,
-            ActivityCategory::Handoff,
-            "Rolled over to fresh 0k context",
-            res.as_ref().cloned().unwrap_or_else(|e| e.to_string()),
+            ActivityCategory::Jobs,
+            format!("Waited for {target}"),
+            res.as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|e| e.to_string()),
             res.is_ok(),
             from_code_mode,
         );

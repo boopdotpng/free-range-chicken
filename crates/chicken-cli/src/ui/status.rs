@@ -23,7 +23,11 @@ pub struct StatusLine {
     pub context_cols: Option<std::ops::Range<u16>>,
 }
 
-/// The last measured request, never an estimate of the text in the composer.
+/// Show context usage in the UI bottom bar only once compaction is imminent (≥ 75%).
+const CONTEXT_UI_RATIO: f64 = 0.75;
+
+/// The last measured request, hidden until compaction is imminent (≥ 75% context window) so
+/// routine turns keep the bottom bar quiet. `/stats` always shows exact usage.
 fn context_label(session: &chicken_view::Session, default_window: u64) -> Option<Span<'static>> {
     let usage = session.usage.as_ref()?;
     let window = session.context_window.unwrap_or(default_window);
@@ -32,13 +36,10 @@ fn context_label(session: &chicken_view::Session, default_window: u64) -> Option
         return None;
     }
     let used = tokens.min(window) as f64 / window as f64;
-    let color = if used >= 0.90 {
-        accent()
-    } else if used >= 0.75 {
-        muted()
-    } else {
-        dim()
-    };
+    if used < CONTEXT_UI_RATIO {
+        return None;
+    }
+    let color = if used >= 0.90 { accent() } else { muted() };
     let percent = super::stats::context_percent(used);
     Some(Span::styled(format!("{percent} context"), color))
 }
@@ -75,6 +76,18 @@ impl Component for StatusLine {
         if let Some(msg) = cx.toast {
             Line::from(truncate(
                 vec![Span::styled(msg.to_owned(), green())],
+                width as usize,
+            ))
+            .render(rect, canvas.buf);
+            return;
+        }
+
+        if cx.dock_focused {
+            Line::from(truncate(
+                vec![Span::styled(
+                    "↑↓ select · ↵ switch · s stop · x close · esc composer",
+                    dim(),
+                )],
                 width as usize,
             ))
             .render(rect, canvas.buf);
@@ -124,23 +137,24 @@ impl Component for StatusLine {
             return;
         }
 
-        if cx.agent.is_none() {
-            let running_chicks = cx
-                .root
-                .all_agents()
+        let all_chicks = cx.root.all_agents();
+        if !all_chicks.is_empty() {
+            let running_chicks = all_chicks
                 .iter()
-                .filter(|(_, a)| a.session.is_running())
+                .filter(|(_, a)| a.status() == chicken_view::AgentStatus::Running)
                 .count();
-            if running_chicks > 0 {
+            let spans = if running_chicks > 0 {
                 let s = if running_chicks == 1 { "" } else { "s" };
-                let spans = vec![
+                vec![
                     Span::styled("◆ ", chip()),
                     Span::styled(format!("{running_chicks} chick{s} working"), muted()),
-                    Span::styled(" · Ctrl+T", dim()),
-                ];
-                Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
-                return;
-            }
+                    Span::styled(" · ↓ to switch", dim()),
+                ]
+            } else {
+                vec![Span::styled("↓ to switch chats", dim())]
+            };
+            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
+            return;
         }
 
         if !cx.quit_armed
@@ -160,26 +174,33 @@ mod tests {
     use chicken_view::Session;
 
     #[test]
-    fn context_uses_the_last_measurement_and_applied_window() {
+    fn context_stays_hidden_until_compaction_is_imminent() {
         let mut session = Session::new();
         let label = |s: &Session| context_label(s, 1000);
         assert!(label(&session).is_none());
         session.usage = Some(TokenUsage { input_tokens: 3, ..Default::default() });
-        assert_eq!(label(&session).unwrap().content, "<1% context");
+        assert!(label(&session).is_none());
         session.usage = Some(TokenUsage {
-            input_tokens: 160,
-            cached_input_tokens: 100,
-            output_tokens: 20,
+            input_tokens: 600,
+            cached_input_tokens: 400,
+            output_tokens: 100,
             ..Default::default()
         });
-        let low = label(&session).unwrap();
-        assert_eq!(low.content, "18% context");
-        assert_eq!(low.style.fg, Some(dim()));
-        session.context_window = Some(200);
+        assert!(label(&session).is_none(), "70% is still below compaction hint threshold");
+        session.usage = Some(TokenUsage {
+            input_tokens: 720,
+            cached_input_tokens: 500,
+            output_tokens: 40,
+            ..Default::default()
+        });
+        let warm = label(&session).unwrap();
+        assert_eq!(warm.content, "76% context");
+        assert_eq!(warm.style.fg, Some(muted()));
+        session.context_window = Some(800);
         let high = label(&session).unwrap();
-        assert_eq!(high.content, "90% context");
+        assert_eq!(high.content, "95% context");
         assert_eq!(high.style.fg, Some(accent()));
-        session.context_window = Some(100);
+        session.context_window = Some(500);
         assert_eq!(label(&session).unwrap().content, "100% context");
     }
 }

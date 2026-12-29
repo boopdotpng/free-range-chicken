@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,32 @@ pub struct McpServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolInfo {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub description: String,
+    #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    #[serde(rename = "outputSchema", default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+}
+
+impl McpToolInfo {
+    /// First non-empty line of the description, capped for lightweight `mcp.tools(server)` listings.
+    pub fn summary(&self) -> String {
+        let line = self
+            .description
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        if line.chars().count() <= 160 {
+            line.to_owned()
+        } else {
+            format!("{}…", line.chars().take(159).collect::<String>())
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,12 +72,76 @@ pub struct McpCallOutput {
     pub text: String,
     pub images: Vec<McpImageBlock>,
     pub is_error: bool,
+    /// Original MCP `content` blocks preserved verbatim without concatenation.
+    pub content: Vec<Value>,
+    /// Original MCP `structuredContent` field, if returned by the server.
+    pub structured_content: Option<Value>,
+    /// Raw JSON-RPC `result` object from `tools/call`.
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpErrorKind {
+    Tool,
+    Transport,
+    Protocol,
+    Timeout,
+    UnknownServer,
+    Interrupted,
+}
+
+impl McpErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tool => "tool",
+            Self::Transport => "transport",
+            Self::Protocol => "protocol",
+            Self::Timeout => "timeout",
+            Self::UnknownServer => "unknown_server",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct McpError {
+    pub kind: McpErrorKind,
+    pub message: String,
+}
+
+impl McpError {
+    pub fn new(kind: McpErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpError {}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpServerDiagnostic {
+    pub name: String,
+    pub transport: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct ServerSummary {
     pub name: String,
     pub js_name: String,
+    pub transport: String,
+    pub protocol_version: Option<String>,
+    pub server_info: Option<Value>,
+    pub capabilities: Option<Value>,
     pub instructions: Option<String>,
     pub tools: Vec<McpToolInfo>,
     pub schema_bytes: usize,
@@ -258,7 +346,10 @@ impl StdioClient {
                 if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                     if let Some(tx) = pending_reader.lock().await.remove(&id) {
                         if let Some(err) = val.get("error") {
-                            let _ = tx.send(Err(anyhow!("MCP error: {err}")));
+                            let _ = tx.send(Err(anyhow!(McpError::new(
+                                McpErrorKind::Protocol,
+                                format!("MCP error: {err}"),
+                            ))));
                         } else {
                             let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
                         }
@@ -268,7 +359,10 @@ impl StdioClient {
             // Server exited: fail any remaining waiters cleanly.
             let mut guard = pending_reader.lock().await;
             for (_, tx) in guard.drain() {
-                let _ = tx.send(Err(anyhow!("MCP stdio server closed stdout")));
+                let _ = tx.send(Err(anyhow!(McpError::new(
+                    McpErrorKind::Transport,
+                    "MCP stdio server closed stdout",
+                ))));
             }
         });
 
@@ -293,13 +387,26 @@ impl StdioClient {
 
         {
             let mut stdin = self.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await?;
+            stdin.write_all(line.as_bytes()).await.map_err(|e| {
+                anyhow!(McpError::new(
+                    McpErrorKind::Transport,
+                    format!("MCP stdio write failed: {e}"),
+                ))
+            })?;
+            stdin.flush().await.map_err(|e| {
+                anyhow!(McpError::new(
+                    McpErrorKind::Transport,
+                    format!("MCP stdio flush failed: {e}"),
+                ))
+            })?;
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => bail!("MCP response channel dropped"),
+            Ok(Err(_)) => Err(anyhow!(McpError::new(
+                McpErrorKind::Transport,
+                "MCP response channel dropped",
+            ))),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 // Best-effort cancellation notification
@@ -309,7 +416,10 @@ impl StdioClient {
                         json!({ "requestId": id, "reason": "timeout" }),
                     )
                     .await;
-                bail!("MCP call '{method}' timed out after {}s", timeout.as_secs())
+                Err(anyhow!(McpError::new(
+                    McpErrorKind::Timeout,
+                    format!("MCP call '{method}' timed out after {}s", timeout.as_secs()),
+                )))
             }
         }
     }
@@ -372,10 +482,17 @@ impl HttpClient {
             req = req.header("Mcp-Session-Id", sid);
         }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("HTTP MCP request '{method}' to {} failed", self.url))?;
+        let resp = req.send().await.map_err(|e| {
+            let kind = if e.is_timeout() {
+                McpErrorKind::Timeout
+            } else {
+                McpErrorKind::Transport
+            };
+            anyhow!(McpError::new(
+                kind,
+                format!("HTTP MCP request '{method}' to {} failed: {e}", self.url),
+            ))
+        })?;
         if let Some(sid) = resp
             .headers()
             .get("mcp-session-id")
@@ -391,10 +508,10 @@ impl HttpClient {
             .unwrap_or("")
             .to_string();
         if !status.is_success() {
-            bail!(
-                "HTTP MCP '{method}' failed ({status}): {}",
-                resp.text().await?
-            );
+            return Err(anyhow!(McpError::new(
+                McpErrorKind::Transport,
+                format!("HTTP MCP '{method}' failed ({status}): {}", resp.text().await.unwrap_or_default()),
+            )));
         }
 
         let msg: Value = if content_type.contains("text/event-stream") {
@@ -404,11 +521,30 @@ impl HttpClient {
                 let event = events
                     .next()
                     .await
-                    .context("MCP stream ended before reply")??;
+                    .ok_or_else(|| {
+                        anyhow!(McpError::new(
+                            McpErrorKind::Transport,
+                            "MCP stream ended before reply",
+                        ))
+                    })?
+                    .map_err(|e| {
+                        anyhow!(McpError::new(
+                            McpErrorKind::Transport,
+                            format!("MCP stream error: {e}"),
+                        ))
+                    })?;
                 if event.data.trim() == "[DONE]" {
-                    bail!("MCP stream ended before reply to '{method}'");
+                    return Err(anyhow!(McpError::new(
+                        McpErrorKind::Protocol,
+                        format!("MCP stream ended before reply to '{method}'"),
+                    )));
                 }
-                let msg: Value = serde_json::from_str(&event.data).context("invalid MCP event")?;
+                let msg: Value = serde_json::from_str(&event.data).map_err(|e| {
+                    anyhow!(McpError::new(
+                        McpErrorKind::Protocol,
+                        format!("invalid MCP event: {e}"),
+                    ))
+                })?;
                 if msg["id"].as_u64() == Some(id)
                     && (msg.get("result").is_some() || msg.get("error").is_some())
                 {
@@ -416,15 +552,26 @@ impl HttpClient {
                 }
             }
         } else {
-            let msg: Value = resp.json().await.context("invalid JSON from MCP")?;
+            let msg: Value = resp.json().await.map_err(|e| {
+                anyhow!(McpError::new(
+                    McpErrorKind::Protocol,
+                    format!("invalid JSON from MCP: {e}"),
+                ))
+            })?;
             if msg["id"].as_u64() != Some(id) {
-                bail!("MCP response id does not match request {id}");
+                return Err(anyhow!(McpError::new(
+                    McpErrorKind::Protocol,
+                    format!("MCP response id does not match request {id}"),
+                )));
             }
             msg
         };
 
         if let Some(err) = msg.get("error") {
-            bail!("HTTP MCP error: {err}");
+            return Err(anyhow!(McpError::new(
+                McpErrorKind::Protocol,
+                format!("HTTP MCP error: {err}"),
+            )));
         }
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -461,6 +608,7 @@ struct ConnectedServer {
 pub struct McpManager {
     servers: Mutex<HashMap<String, Arc<ConnectedServer>>>,
     js_to_name: Mutex<HashMap<String, String>>,
+    init_errors: Mutex<Vec<McpServerDiagnostic>>,
     log_dir: PathBuf,
     http: reqwest::Client,
 }
@@ -470,12 +618,15 @@ impl McpManager {
         Self {
             servers: Mutex::new(HashMap::new()),
             js_to_name: Mutex::new(HashMap::new()),
+            init_errors: Mutex::new(Vec::new()),
             log_dir,
             http,
         }
     }
 
     /// Connect to all discovered servers in parallel. Returns `(connected_summaries, errors)`.
+    /// Detects JS alias collisions (e.g. `foo-bar` vs `foo_bar`) and disambiguates colliding
+    /// aliases instead of silently overwriting them.
     pub async fn connect_all(
         &self,
         configs: Vec<McpServerConfig>,
@@ -484,29 +635,71 @@ impl McpManager {
         for cfg in configs {
             let http = self.http.clone();
             let log_dir = self.log_dir.clone();
+            let transport_kind = if cfg.command.is_some() { "stdio" } else { "http" }.to_owned();
             handles.push(tokio::spawn(async move {
                 let name = cfg.name.clone();
                 let res = connect_one(http, cfg, log_dir).await;
-                (name, res)
+                (name, transport_kind, res)
             }));
         }
 
-        let mut summaries = Vec::new();
+        let mut connected: Vec<(String, ConnectedServer)> = Vec::new();
         let mut errors = Vec::new();
+        let mut diags = Vec::new();
         for h in handles {
             match h.await {
-                Ok((name, Ok(conn))) => {
-                    let arc = Arc::new(conn);
-                    summaries.push(arc.summary.clone());
-                    self.js_to_name
-                        .lock()
-                        .await
-                        .insert(arc.summary.js_name.clone(), name.clone());
-                    self.servers.lock().await.insert(name, arc);
+                Ok((name, _t, Ok(conn))) => connected.push((name, conn)),
+                Ok((name, transport, Err(e))) => {
+                    let msg = e.to_string();
+                    errors.push((name.clone(), msg.clone()));
+                    diags.push(McpServerDiagnostic {
+                        name,
+                        transport,
+                        error: msg,
+                    });
                 }
-                Ok((name, Err(e))) => errors.push((name, e.to_string())),
-                Err(e) => errors.push(("unknown".into(), e.to_string())),
+                Err(e) => {
+                    let msg = e.to_string();
+                    errors.push(("unknown".into(), msg.clone()));
+                    diags.push(McpServerDiagnostic {
+                        name: "unknown".into(),
+                        transport: "unknown".into(),
+                        error: msg,
+                    });
+                }
             }
+        }
+        // Sort deterministically, giving exact-identifier names priority over sanitized aliases
+        // (e.g., `foo_bar` claims `foo_bar` before `foo-bar`).
+        connected.sort_by(|(a, _), (b, _)| {
+            let a_exact = sanitize_ident(a) == *a;
+            let b_exact = sanitize_ident(b) == *b;
+            b_exact.cmp(&a_exact).then_with(|| a.cmp(b))
+        });
+
+        let mut js_map = self.js_to_name.lock().await;
+        let mut servers = self.servers.lock().await;
+        let mut summaries = Vec::new();
+        for (name, mut conn) in connected {
+            let base = conn.summary.js_name.clone();
+            let mut alias = base.clone();
+            if js_map.contains_key(&alias) {
+                let mut n = 2usize;
+                while js_map.contains_key(&format!("{base}_{n}")) {
+                    n += 1;
+                }
+                alias = format!("{base}_{n}");
+                conn.summary.js_name = alias.clone();
+            }
+            let arc = Arc::new(conn);
+            summaries.push(arc.summary.clone());
+            js_map.insert(alias, name.clone());
+            servers.insert(name, arc);
+        }
+        drop(js_map);
+        drop(servers);
+        if !diags.is_empty() {
+            self.init_errors.lock().await.extend(diags);
         }
         summaries.sort_by(|a, b| a.name.cmp(&b.name));
         (summaries, errors)
@@ -533,6 +726,44 @@ impl McpManager {
             .sum()
     }
 
+    /// Canonical server entries with JS aliases and connection metadata.
+    pub async fn servers_json(&self) -> Value {
+        let list = self.list_summaries().await;
+        Value::Array(
+            list.into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "jsName": s.js_name,
+                        "transport": s.transport,
+                        "toolCount": s.tools.len(),
+                        "protocolVersion": s.protocol_version,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Connection diagnostics: connected server protocol/info/capabilities plus init failures.
+    pub async fn diagnostics_json(&self) -> Value {
+        let list = self.list_summaries().await;
+        let errs = self.init_errors.lock().await.clone();
+        json!({
+            "servers": list.into_iter().map(|s| json!({
+                "name": s.name,
+                "jsName": s.js_name,
+                "transport": s.transport,
+                "protocolVersion": s.protocol_version,
+                "serverInfo": s.server_info,
+                "capabilities": s.capabilities,
+                "toolCount": s.tools.len(),
+                "schemaBytes": s.schema_bytes,
+                "hasInstructions": s.instructions.is_some(),
+            })).collect::<Vec<_>>(),
+            "errors": errs,
+        })
+    }
+
     async fn resolve_server(&self, name_or_js: &str) -> Result<Arc<ConnectedServer>> {
         let servers = self.servers.lock().await;
         if let Some(s) = servers.get(name_or_js) {
@@ -545,21 +776,20 @@ impl McpManager {
             }
         }
         let avail: Vec<&str> = servers.keys().map(|s| s.as_str()).collect();
-        bail!(
-            "unknown MCP server '{}'. Available: {:?}",
-            name_or_js,
-            avail
-        )
+        Err(anyhow!(McpError::new(
+            McpErrorKind::UnknownServer,
+            format!("unknown MCP server '{name_or_js}'. Available: {avail:?}"),
+        )))
     }
 
-    /// Compact server index (~250 tokens for Backplane's 39 tools) for Turn-1 manifest.
+    /// Compact server index for Turn-1 manifest.
     pub async fn compact_manifest(&self) -> String {
         let list = self.list_summaries().await;
         if list.is_empty() {
             return String::new();
         }
         let mut out = String::from(
-            "Connected MCP servers (call mcp_load or mcp.describe(server) before first use):\n",
+            "Connected MCP servers (inspect with `mcp.tools(server)` / `mcp.describe(server, tool)` in `code`, or call `mcp`):\n",
         );
         for s in list {
             let names: Vec<&str> = s.tools.iter().map(|t| t.name.as_str()).collect();
@@ -574,11 +804,103 @@ impl McpManager {
         out
     }
 
-    /// Concise TypeScript-style signatures + full `initialize.instructions` for Code Mode `mcp.describe(server)`.
+    /// Lightweight list of tools on a server (name, title, one-line summary, annotations),
+    /// without dumping every full JSON input schema.
+    pub async fn tools_json(&self, server_name: &str) -> Result<Value> {
+        let srv = self.resolve_server(server_name).await?;
+        Ok(Value::Array(
+            srv.summary
+                .tools
+                .iter()
+                .map(|t| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".into(), json!(t.name));
+                    if let Some(title) = &t.title {
+                        obj.insert("title".into(), json!(title));
+                    }
+                    obj.insert("summary".into(), json!(t.summary()));
+                    if let Some(ann) = &t.annotations {
+                        obj.insert("annotations".into(), ann.clone());
+                    }
+                    Value::Object(obj)
+                })
+                .collect(),
+        ))
+    }
+
+    /// Structured description of one server (compact summaries by default; pass `full = true`
+    /// to include full input/output schemas for every tool).
+    pub async fn describe_server_json(&self, server_name: &str, full: bool) -> Result<Value> {
+        let srv = self.resolve_server(server_name).await?;
+        let tools: Vec<Value> = srv
+            .summary
+            .tools
+            .iter()
+            .map(|t| {
+                if full {
+                    tool_to_json(t, true, true, true)
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".into(), json!(t.name));
+                    if let Some(title) = &t.title {
+                        obj.insert("title".into(), json!(title));
+                    }
+                    obj.insert("summary".into(), json!(t.summary()));
+                    if let Some(ann) = &t.annotations {
+                        obj.insert("annotations".into(), ann.clone());
+                    }
+                    Value::Object(obj)
+                }
+            })
+            .collect();
+        Ok(json!({
+            "server": srv.summary.name,
+            "jsName": srv.summary.js_name,
+            "transport": srv.summary.transport,
+            "protocolVersion": srv.summary.protocol_version,
+            "instructions": srv.summary.instructions,
+            "tools": tools,
+        }))
+    }
+
+    /// Structured definition of one tool (including annotations and outputSchema).
+    pub async fn describe_tool_json(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        include_schema: bool,
+        include_annotations: bool,
+        include_output_schema: bool,
+    ) -> Result<Value> {
+        let srv = self.resolve_server(server_name).await?;
+        let tool = srv
+            .summary
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(|| {
+                anyhow!(McpError::new(
+                    McpErrorKind::Protocol,
+                    format!(
+                        "unknown tool '{tool_name}' on MCP server '{}'",
+                        srv.summary.name
+                    ),
+                ))
+            })?;
+        let mut val = tool_to_json(tool, include_schema, include_annotations, include_output_schema);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("server".into(), json!(srv.summary.name));
+            obj.insert("jsName".into(), json!(srv.summary.js_name));
+        }
+        Ok(val)
+    }
+
+    /// Compact server overview (instructions + one-line tool summaries + annotations) for
+    /// direct `mcp({ server })` calls without blowing up context.
     pub async fn describe_server(&self, server_name: &str) -> Result<String> {
         let srv = self.resolve_server(server_name).await?;
         let mut out = format!(
-            "# MCP server: {} (call via mcp.{}.<tool>(args))\n",
+            "# MCP server: {} (js: mcp.{})\n",
             srv.summary.name, srv.summary.js_name
         );
         if let Some(inst) = &srv.summary.instructions {
@@ -586,19 +908,29 @@ impl McpManager {
             out.push_str(inst);
             out.push('\n');
         }
-        out.push_str("\n## Tools\n");
+        out.push_str("\n## Tools (pass `tool` with `describe: true` or `mcp.describe(server, tool)` for full schema)\n");
         for t in &srv.summary.tools {
-            out.push_str(&format!(
-                "- {}(args): {}\n  schema: {}\n",
-                t.name,
-                t.description,
-                serde_json::to_string(&t.input_schema).unwrap_or_default()
-            ));
+            out.push_str(&format!("- {}: {}", t.name, t.summary()));
+            if let Some(ann) = &t.annotations {
+                out.push_str(&format!(
+                    "  annotations={}",
+                    serde_json::to_string(ann).unwrap_or_default()
+                ));
+            }
+            out.push('\n');
         }
         Ok(out)
     }
 
-    /// OpenAI Responses `additional_tools` entries (`mcp__<server>__<tool>`) + server instructions for Option B direct `mcp_load`.
+    /// Full definition of a single tool as JSON text for direct `mcp({ server, tool, describe: true })`.
+    pub async fn describe_tool(&self, server_name: &str, tool_name: &str) -> Result<String> {
+        let val = self
+            .describe_tool_json(server_name, tool_name, true, true, true)
+            .await?;
+        Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+    }
+
+    /// OpenAI Responses `additional_tools` entries (`mcp__<server>__<tool>`) + server instructions.
     pub async fn wire_tools_for_server(
         &self,
         server_name: &str,
@@ -642,11 +974,36 @@ impl McpManager {
     }
 }
 
+fn tool_to_json(
+    t: &McpToolInfo,
+    include_schema: bool,
+    include_annotations: bool,
+    include_output_schema: bool,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(t.name));
+    if let Some(title) = &t.title {
+        obj.insert("title".into(), json!(title));
+    }
+    obj.insert("description".into(), json!(t.description));
+    if include_schema {
+        obj.insert("inputSchema".into(), t.input_schema.clone());
+    }
+    if include_output_schema && let Some(os) = &t.output_schema {
+        obj.insert("outputSchema".into(), os.clone());
+    }
+    if include_annotations && let Some(ann) = &t.annotations {
+        obj.insert("annotations".into(), ann.clone());
+    }
+    Value::Object(obj)
+}
+
 async fn connect_one(
     http: reqwest::Client,
     cfg: McpServerConfig,
     log_dir: PathBuf,
 ) -> Result<ConnectedServer> {
+    let transport_label = if cfg.command.is_some() { "stdio" } else { "http" }.to_owned();
     let transport = if cfg.command.is_some() {
         Transport::Stdio(StdioClient::spawn(&cfg, &log_dir).await?)
     } else {
@@ -667,6 +1024,12 @@ async fn connect_one(
         .get("instructions")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let protocol_version = init_res
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let server_info = init_res.get("serverInfo").cloned();
+    let capabilities = init_res.get("capabilities").cloned();
 
     match &transport {
         Transport::Stdio(c) => {
@@ -692,6 +1055,10 @@ async fn connect_one(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let title = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let description = t
                 .get("description")
                 .and_then(|v| v.as_str())
@@ -701,11 +1068,16 @@ async fn connect_one(
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            let output_schema = t.get("outputSchema").cloned();
+            let annotations = t.get("annotations").cloned();
             if !name.is_empty() {
                 tools.push(McpToolInfo {
                     name,
+                    title,
                     description,
                     input_schema,
+                    output_schema,
+                    annotations,
                 });
             }
         }
@@ -716,6 +1088,10 @@ async fn connect_one(
         summary: ServerSummary {
             js_name: sanitize_ident(&cfg.name),
             name: cfg.name,
+            transport: transport_label,
+            protocol_version,
+            server_info,
+            capabilities,
             instructions,
             tools,
             schema_bytes,
@@ -730,9 +1106,12 @@ fn parse_call_output(res: &Value) -> McpCallOutput {
         .get("isError")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let structured_content = res.get("structuredContent").cloned().filter(|v| !v.is_null());
     let mut texts = Vec::new();
     let mut images = Vec::new();
+    let mut content = Vec::new();
     if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
+        content = arr.clone();
         for block in arr {
             let bt = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match bt {
@@ -766,6 +1145,9 @@ fn parse_call_output(res: &Value) -> McpCallOutput {
         text: texts.join("\n"),
         images,
         is_error,
+        content,
+        structured_content,
+        raw: res.clone(),
     }
 }
 
@@ -803,5 +1185,134 @@ mod tests {
                 assert_eq!(reply.unwrap(), "ours");
             }
         }
+    }
+
+    #[test]
+    fn parse_call_output_preserves_multiblock_content_and_structured_content() {
+        let raw = json!({
+            "isError": false,
+            "content": [
+                {"type": "text", "text": "{\"name\":\"Untitled\"}"},
+                {"type": "text", "text": "The user cannot see this headless session."}
+            ],
+            "structuredContent": {"name": "Untitled", "bodies": 2}
+        });
+        let out = parse_call_output(&raw);
+        assert!(!out.is_error);
+        assert_eq!(out.content.len(), 2);
+        assert_eq!(out.content[0]["text"], "{\"name\":\"Untitled\"}");
+        assert_eq!(
+            out.content[1]["text"],
+            "The user cannot see this headless session."
+        );
+        assert_eq!(out.structured_content.unwrap()["bodies"], 2);
+    }
+
+    #[tokio::test]
+    async fn stdio_server_preserves_metadata_multiblock_and_alias_collisions() {
+        let script = r#"
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":"2025-06-18",
+            "serverInfo":{"name":"mock-mcp","version":"1.2.3"},
+            "capabilities":{"tools":{}},
+            "instructions":"Use mock carefully."
+        }}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{
+            "name":"inspect",
+            "title":"Inspect Design",
+            "description":"Inspect current design.\nSecond line detail.",
+            "inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}},
+            "outputSchema":{"type":"object","properties":{"ok":{"type":"boolean"}}},
+            "annotations":{"readOnlyHint":True,"destructiveHint":False}
+        }]}}
+    elif m == "tools/call":
+        args = msg.get("params",{}).get("arguments",{})
+        if args.get("fail"):
+            resp = {"jsonrpc":"2.0","id":mid,"result":{
+                "isError":True,
+                "content":[{"type":"text","text":"{\"error\":\"bad op\"}"}]
+            }}
+        else:
+            resp = {"jsonrpc":"2.0","id":mid,"result":{
+                "isError":False,
+                "content":[
+                    {"type":"text","text":"{\"ok\":true}"},
+                    {"type":"text","text":"Headless notice"}
+                ]
+            }}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let tmp = std::env::temp_dir().join(format!("chicken-mcp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mgr = McpManager::new(http, tmp.clone());
+        let mk = |name: &str| McpServerConfig {
+            name: name.into(),
+            command: Some("python3".into()),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::new(),
+            timeout_secs: Some(15),
+        };
+        let bad = McpServerConfig {
+            name: "broken-srv".into(),
+            command: Some("/nonexistent/mcp-binary-xyz".into()),
+            args: vec![],
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::new(),
+            timeout_secs: Some(5),
+        };
+        let (summaries, errors) = mgr.connect_all(vec![mk("foo-bar"), mk("foo_bar"), bad]).await;
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "broken-srv");
+
+        // Exact identifier `foo_bar` keeps `foo_bar`, colliding `foo-bar` gets disambiguated.
+        let s_exact = summaries.iter().find(|s| s.name == "foo_bar").unwrap();
+        let s_hyphen = summaries.iter().find(|s| s.name == "foo-bar").unwrap();
+        assert_eq!(s_exact.js_name, "foo_bar");
+        assert_ne!(s_hyphen.js_name, "foo_bar");
+
+        // Manifest never references nonexistent `mcp_load`.
+        let manifest = mgr.compact_manifest().await;
+        assert!(!manifest.contains("mcp_load"), "{manifest}");
+
+        // Tools listing & single-tool description preserve annotations + outputSchema.
+        let tools = mgr.tools_json("foo-bar").await.unwrap();
+        assert_eq!(tools[0]["name"], "inspect");
+        assert_eq!(tools[0]["summary"], "Inspect current design.");
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert!(tools[0].get("inputSchema").is_none());
+
+        let one = mgr.describe_tool_json("foo-bar", "inspect", true, true, true).await.unwrap();
+        assert_eq!(one["outputSchema"]["type"], "object");
+        assert_eq!(one["annotations"]["destructiveHint"], false);
+
+        // Diagnostics expose protocolVersion, serverInfo, and init errors.
+        let diag = mgr.diagnostics_json().await;
+        assert_eq!(diag["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(diag["servers"][0]["protocolVersion"], "2025-06-18");
+
+        // Multi-block response preserved verbatim.
+        let out = mgr.call_tool("foo-bar", "inspect", json!({}), None).await.unwrap();
+        assert_eq!(out.content.len(), 2);
+        assert_eq!(out.content[0]["text"], "{\"ok\":true}");
+        assert_eq!(out.content[1]["text"], "Headless notice");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

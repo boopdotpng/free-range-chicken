@@ -1,10 +1,11 @@
-//! Subagent views: the Ctrl+T list, one agent's live view as a pushed pane, steering it from
-//! that pane's composer, and continuing a closed one as its own thread.
+//! Subagent views: the persistent dock under the prompt, switching seamlessly between `main`
+//! and any chick chat (caching each chick's pane so drafts & scroll stay intact), steering
+//! chicks from their composer, and continuing a closed one as its own thread.
 use super::{App, Next, Pane};
-use crate::ui::Action;
-use crate::ui::agents::AgentList;
+use crate::ui::{Action, Cx};
 use chicken_view::{AgentStatus, AgentView, Session, Tone};
 use crossterm::event::{KeyCode, KeyEvent};
+use std::time::Instant;
 
 /// The focused pane, and the main thread's session when the focused pane is not the root.
 pub(super) fn focus(stack: &mut [Pane]) -> (&mut Pane, Option<&Session>) {
@@ -36,12 +37,25 @@ impl App {
     pub(super) fn agent_action(&mut self, action: Action) -> Next {
         self.dirty = true;
         match action {
-            Action::OpenAgents => {
+            Action::FocusDock | Action::OpenAgents => {
                 self.reconcile_agents();
-                self.overlay = Some(Box::new(AgentList::default()));
+                if self.stack[0].session.all_agents().is_empty() {
+                    self.show_toast("No subagents yet");
+                } else {
+                    self.focus_dock();
+                }
+            }
+            Action::UnfocusDock => self.dock.unfocus(),
+            Action::SelectMain => {
+                self.dock.unfocus();
+                self.select_main();
+            }
+            Action::StopMain => {
+                self.handle.cancel();
             }
             Action::OpenAgent(id) => {
                 self.overlay = None;
+                self.dock.unfocus();
                 self.open_agent(id);
             }
             Action::StopAgent(id) => {
@@ -67,22 +81,62 @@ impl App {
         Next::Stay
     }
 
-    /// Push a live view of one subagent (or focus it if it is already open).
+    /// Focus the persistent subagent dock under the prompt.
+    fn focus_dock(&mut self) {
+        let settings = self.handle.settings();
+        let model = self.handle.model();
+        let (pane, root_session) = focus(&mut self.stack);
+        let (session, root, agent) = shown(&pane.session, pane.agent.as_deref(), root_session);
+        let cx = Cx {
+            now: Instant::now(),
+            session,
+            settings,
+            model: &model,
+            gallery: &self.gallery,
+            graphics: self.term.graphics(),
+            details: self.details,
+            focus: self.focus,
+            dock_focused: true,
+            quit_armed: false,
+            quit_confirm: None,
+            toast: None,
+            reduced_motion: self.reduced_motion,
+            screen_height: self.screen_height,
+            scrolled: pane.transcript.scroll > 0,
+            mouse: self.mouse,
+            root,
+            agent,
+        };
+        self.dock.focus(&cx);
+    }
+
+    /// Return to `main`, caching any currently open chick pane so its draft and scroll survive.
+    pub(super) fn select_main(&mut self) {
+        while self.stack.len() > 1 {
+            if let Some(pane) = self.stack.pop()
+                && let Some(id) = pane.agent.clone()
+            {
+                self.agent_panes.insert(id, pane);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Switch to a subagent's live chat pane (reusing its cached pane if previously visited).
     pub(super) fn open_agent(&mut self, id: String) {
-        if let Some(i) = self
-            .stack
-            .iter()
-            .position(|p| p.agent.as_deref() == Some(id.as_str()))
-        {
-            self.stack.truncate(i + 1);
+        if self.stack.last().and_then(|p| p.agent.as_deref()) == Some(id.as_str()) {
             return;
         }
         let Some(agent) = self.stack[0].session.find_agent(&id) else {
             return;
         };
         let title = composer_title(agent);
-        let mut pane = Pane::new(None);
-        pane.agent = Some(id);
+        self.select_main();
+        let mut pane = self.agent_panes.remove(&id).unwrap_or_else(|| {
+            let mut p = Pane::new(None);
+            p.agent = Some(id.clone());
+            p
+        });
         pane.composer.title = Some(title);
         self.push(pane);
     }
@@ -117,6 +171,7 @@ impl App {
         if key.code != KeyCode::Enter
             || !key.modifiers.is_empty()
             || self.overlay.is_some()
+            || self.dock.focused
             || !self.stack.last()?.composer.model.draft.text.trim().is_empty()
         {
             return None;
@@ -165,7 +220,7 @@ impl App {
             .session
             .all_agents()
             .iter()
-            .any(|(_, a)| a.session.is_running())
+            .any(|(_, a)| a.status() == AgentStatus::Running)
     }
 }
 
@@ -176,6 +231,6 @@ fn composer_title(agent: &AgentView) -> String {
             format!("{name} is closed · ↵ open as its own thread")
         }
         AgentStatus::Closed => format!("{name} is closed"),
-        _ => format!("to {name} · esc back · ctrl+t flock"),
+        _ => format!("to {name} · ↓ switch chat · esc main"),
     }
 }

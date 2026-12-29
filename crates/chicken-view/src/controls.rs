@@ -51,9 +51,10 @@ impl Queue {
     }
 
     /// `SteerInjected` carries every steer sent at once, joined by blank lines: drop those from
-    /// the front. A steer queued after the engine took the batch stays.
-    pub fn apply(&mut self, ev: &AgentEvent) -> Vec<crate::ImageRef> {
-        let mut images = Vec::new();
+    /// the front and return each delivered steer with its images so the timeline keeps separate
+    /// steers distinct. A steer queued after the engine took the batch stays.
+    pub fn apply(&mut self, ev: &AgentEvent) -> Vec<(String, Vec<crate::ImageRef>)> {
+        let mut delivered = Vec::new();
         if let AgentEvent::SteerInjected { text } = ev {
             let mut rest = text.as_str();
             let mut sent = Vec::new();
@@ -65,14 +66,23 @@ impl Queue {
                     break;
                 };
                 sent.push(i);
-                let Some(next) = after.strip_prefix("\n\n") else { break };
-                rest = next;
+                match after.strip_prefix("\n\n") {
+                    Some(next) => rest = next,
+                    None => {
+                        rest = after;
+                        break;
+                    }
+                }
             }
             for (removed, i) in sent.into_iter().enumerate() {
-                images.extend(self.items.remove(i - removed).images);
+                let q = self.items.remove(i - removed);
+                delivered.push((q.text, q.images));
+            }
+            if !rest.is_empty() && delivered.is_empty() {
+                delivered.push((rest.to_owned(), Vec::new()));
             }
         }
-        images
+        delivered
     }
 
     /// An earlier batch may already be in flight, even with identical labels. Take

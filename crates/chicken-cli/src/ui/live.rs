@@ -30,9 +30,12 @@ pub fn heading(
     trouble: bool,
 ) -> Line<'static> {
     let age = now.saturating_duration_since(since);
-    let mut spans = vec![sun(age, reduced, trouble)];
+    let mut spans = vec![
+        sun(age, reduced, trouble),
+        Span::styled(" Working", muted()),
+    ];
     if let Some(t) = took(age.as_millis() as u64) {
-        spans.push(Span::styled(format!("  {t}"), dim()));
+        spans.push(Span::styled(format!(" {t}"), dim()));
     }
     if session.is_compacting() {
         spans.push(Span::raw("  "));
@@ -74,7 +77,7 @@ mod tests {
         let now = start + Duration::from_secs(40);
         for background in [true, false] {
             session.apply_at(&chicken_core::types::AgentEvent::CompactionStarted { background }, now);
-            assert_eq!(heading(&session, start, now, true, false).to_string(), "✦  40s  compacting…");
+            assert_eq!(heading(&session, start, now, true, false).to_string(), "✦ Working 40s  compacting…");
         }
     }
 
@@ -82,11 +85,11 @@ mod tests {
     fn only_the_sun_and_turn_clock_show_between_steps() {
         let session = Session::new();
         let start = Instant::now();
-        assert_eq!(heading(&session, start, start, true, false).to_string(), "✦");
+        assert_eq!(heading(&session, start, start, true, false).to_string(), "✦ Working");
         let now = start + Duration::from_secs(18);
         let still = heading(&session, start, now, true, false);
         let trouble = heading(&session, start, now, true, true);
-        assert_eq!(still.to_string(), "✦  18s");
+        assert_eq!(still.to_string(), "✦ Working 18s");
         assert_eq!(trouble.to_string(), still.to_string());
         assert_eq!(trouble.spans[0].style.fg, Some(failed()));
         let mut frames = std::collections::HashSet::new();

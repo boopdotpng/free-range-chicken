@@ -325,7 +325,8 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                             serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
                         let cwd = opts.get("cwd").and_then(|v| v.as_str());
                         let timeout_ms = opts.get("timeout_ms").and_then(|v| v.as_u64());
-                        match b.bash_run(&cmd, cwd, timeout_ms, true).await {
+                        let stdin_pipe = opts.get("stdin").and_then(|v| v.as_bool()).unwrap_or(false);
+                        match b.bash_run(&cmd, cwd, timeout_ms, stdin_pipe, true).await {
                             Ok(r) => Ok::<String, rquickjs::Error>(
                                 serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()),
                             ),
@@ -402,24 +403,29 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             )?;
             globals.set("__chicken_message", message_fn)?;
 
-            // __handoff(note) -> string
+            // __wait(optsJson) -> json
             let b = broker.clone();
             let eg = eg_c.clone();
-            let handoff_fn = Function::new(
+            let wait_fn = Function::new(
                 ctx.clone(),
-                Async(move |note: String| {
+                Async(move |opts_json: String| {
                     let b = b.clone();
                     let eg = eg.clone();
                     async move {
                         guard!(b, eg);
-                        match b.trigger_handoff(note, true).await {
-                            Ok(s) => Ok::<String, rquickjs::Error>(s),
+                        let opts: JsonValue =
+                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                        let job = opts.get("job").and_then(|v| v.as_str()).map(String::from);
+                        let agent = opts.get("agent").and_then(|v| v.as_str()).map(String::from);
+                        let timeout_ms = opts.get("timeout_ms").and_then(|v| v.as_u64());
+                        match b.wait_for(job, agent, timeout_ms, true).await {
+                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
                             Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
                         }
                     }
                 }),
             )?;
-            globals.set("__chicken_handoff", handoff_fn)?;
+            globals.set("__chicken_wait", wait_fn)?;
 
             // __show(path) -> string
             let b = broker.clone();
@@ -455,13 +461,7 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                     let eg = eg.clone();
                     async move {
                         guard!(b, eg);
-                        let list: Vec<String> = b
-                            .mcp
-                            .list_summaries()
-                            .await
-                            .into_iter()
-                            .map(|s| s.js_name)
-                            .collect();
+                        let list = b.mcp.servers_json().await;
                         Ok::<String, rquickjs::Error>(
                             serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
                         )
@@ -470,18 +470,85 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             )?;
             globals.set("__chicken_mcp_servers", mcp_servers_fn)?;
 
-            // __mcp_describe(server) -> string
+            // __chicken_mcp_diagnostics() -> json
             let b = broker.clone();
             let eg = eg_c.clone();
-            let mcp_desc_fn = Function::new(
+            let mcp_diag_fn = Function::new(
+                ctx.clone(),
+                Async(move || {
+                    let b = b.clone();
+                    let eg = eg.clone();
+                    async move {
+                        guard!(b, eg);
+                        let diag = b.mcp.diagnostics_json().await;
+                        Ok::<String, rquickjs::Error>(
+                            serde_json::to_string(&diag).unwrap_or_else(|_| "{}".into()),
+                        )
+                    }
+                }),
+            )?;
+            globals.set("__chicken_mcp_diagnostics", mcp_diag_fn)?;
+
+            // __chicken_mcp_tools(server) -> json
+            let b = broker.clone();
+            let eg = eg_c.clone();
+            let mcp_tools_fn = Function::new(
                 ctx.clone(),
                 Async(move |server: String| {
                     let b = b.clone();
                     let eg = eg.clone();
                     async move {
                         guard!(b, eg);
-                        match b.mcp.describe_server(&server).await {
-                            Ok(s) => Ok::<String, rquickjs::Error>(s),
+                        match b.mcp.tools_json(&server).await {
+                            Ok(v) => Ok::<String, rquickjs::Error>(
+                                serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()),
+                            ),
+                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+                        }
+                    }
+                }),
+            )?;
+            globals.set("__chicken_mcp_tools", mcp_tools_fn)?;
+
+            // __chicken_mcp_describe(server, tool, optsJson) -> json
+            let b = broker.clone();
+            let eg = eg_c.clone();
+            let mcp_desc_fn = Function::new(
+                ctx.clone(),
+                Async(move |server: String, tool: String, opts_json: String| {
+                    let b = b.clone();
+                    let eg = eg.clone();
+                    async move {
+                        guard!(b, eg);
+                        let opts: JsonValue =
+                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
+                        let res = if tool.is_empty() {
+                            let full = opts
+                                .get("full")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            b.mcp.describe_server_json(&server, full).await
+                        } else {
+                            let schema = opts
+                                .get("schema")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            let annotations = opts
+                                .get("annotations")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            let output_schema = opts
+                                .get("outputSchema")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            b.mcp
+                                .describe_tool_json(&server, &tool, schema, annotations, output_schema)
+                                .await
+                        };
+                        match res {
+                            Ok(v) => Ok::<String, rquickjs::Error>(
+                                serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
+                            ),
                             Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
                         }
                     }
@@ -489,7 +556,7 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             )?;
             globals.set("__chicken_mcp_describe", mcp_desc_fn)?;
 
-            // __mcp_call(server, tool, argsJson) -> text
+            // __chicken_mcp_call(server, tool, argsJson) -> structured JSON envelope
             let b = broker.clone();
             let eg = eg_c.clone();
             let ic = imgs_c.clone();
@@ -504,17 +571,37 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                         let args: JsonValue =
                             serde_json::from_str(&args_json).unwrap_or(JsonValue::Null);
                         match b.mcp_call(&server, &tool, args, true).await {
-                            Ok((text, imgs, is_err)) => {
+                            Ok((out, imgs)) => {
                                 if !imgs.is_empty() {
                                     ic.lock().await.extend(imgs);
                                 }
-                                if is_err {
-                                    Ok::<String, rquickjs::Error>(format!("__CHICKEN_ERR__:{text}"))
-                                } else {
-                                    Ok(text)
-                                }
+                                let env = serde_json::json!({
+                                    "ok": true,
+                                    "server": server,
+                                    "tool": tool,
+                                    "isError": out.is_error,
+                                    "content": out.content,
+                                    "structuredContent": out.structured_content,
+                                    "text": out.text,
+                                });
+                                Ok::<String, rquickjs::Error>(
+                                    serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()),
+                                )
                             }
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+                            Err(e) => {
+                                let kind = e
+                                    .downcast_ref::<chicken_mcp::McpError>()
+                                    .map(|me| me.kind.as_str())
+                                    .unwrap_or("transport");
+                                let env = serde_json::json!({
+                                    "ok": false,
+                                    "server": server,
+                                    "tool": tool,
+                                    "kind": kind,
+                                    "message": e.to_string(),
+                                });
+                                Ok(serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()))
+                            }
                         }
                     }
                 }),
@@ -598,7 +685,7 @@ globalThis.bash = async (cmd, opts) => {
 globalThis.jobs = async (action, jobId, input) => JSON.parse(__unwrap(await __chicken_jobs(String(action), jobId ? String(jobId) : "", input ? String(input) : "")));
 globalThis.agent = async (prompt, opts) => __unwrap(await __chicken_agent(String(prompt), JSON.stringify(opts || {})));
 globalThis.message = async (to, text) => __unwrap(await __chicken_message(String(to), String(text)));
-globalThis.handoff = async (note) => __unwrap(await __chicken_handoff(String(note)));
+globalThis.wait = async (opts) => JSON.parse(__unwrap(await __chicken_wait(JSON.stringify(opts || {}))));
 globalThis.sleep = (ms) => __chicken_sleep(Number(ms) || 0);
 {
   let nextId = 1;
@@ -611,9 +698,47 @@ globalThis.sleep = (ms) => __chicken_sleep(Number(ms) || 0);
   globalThis.clearTimeout = (id) => { cancelled.add(id); };
 }
 globalThis.show = async (path) => __unwrap(await __chicken_show(String(path)));
+function __mcpErr(server, tool, kind, message, extra) {
+  const err = new Error(message || "MCP call failed");
+  err.server = server;
+  err.tool = tool;
+  err.kind = kind;
+  if (extra) {
+    if ("isError" in extra) err.isError = extra.isError;
+    if ("content" in extra) err.content = extra.content;
+    if ("structuredContent" in extra && extra.structuredContent !== null) {
+      err.structuredContent = extra.structuredContent;
+    }
+  }
+  return err;
+}
+async function __mcpCallRaw(server, tool, args) {
+  const env = JSON.parse(await __chicken_mcp_call(String(server), String(tool), JSON.stringify(args || {})));
+  if (!env.ok) {
+    throw __mcpErr(env.server, env.tool, env.kind || "transport", env.message, { isError: false });
+  }
+  const out = { content: env.content || [], isError: !!env.isError, text: env.text || "" };
+  if (env.structuredContent !== null && env.structuredContent !== undefined) {
+    out.structuredContent = env.structuredContent;
+  }
+  return out;
+}
 globalThis.mcp = new Proxy({
   servers: async () => JSON.parse(await __chicken_mcp_servers()),
-  describe: async (server) => __unwrap(await __chicken_mcp_describe(String(server))),
+  diagnostics: async () => JSON.parse(await __chicken_mcp_diagnostics()),
+  tools: async (server) => JSON.parse(__unwrap(await __chicken_mcp_tools(String(server)))),
+  describe: async (server, toolOrOpts, maybeOpts) => {
+    let tool = "";
+    let opts = {};
+    if (typeof toolOrOpts === "string") {
+      tool = toolOrOpts;
+      opts = maybeOpts || {};
+    } else if (toolOrOpts && typeof toolOrOpts === "object") {
+      opts = toolOrOpts;
+    }
+    return JSON.parse(__unwrap(await __chicken_mcp_describe(String(server), tool, JSON.stringify(opts))));
+  },
+  callRaw: __mcpCallRaw,
 }, {
   get(target, srv) {
     if (srv in target) return target[srv];
@@ -622,8 +747,21 @@ globalThis.mcp = new Proxy({
       get(_t, tool) {
         if (typeof tool !== "string") return undefined;
         return async (args) => {
-          const raw = __unwrap(await __chicken_mcp_call(srv, tool, JSON.stringify(args || {})));
-          try { return JSON.parse(raw); } catch { return raw; }
+          const res = await __mcpCallRaw(srv, tool, args);
+          if (res.isError) {
+            throw __mcpErr(srv, tool, "tool", res.text || "MCP tool returned isError", res);
+          }
+          if ("structuredContent" in res) {
+            return res.structuredContent;
+          }
+          if (Array.isArray(res.content) && res.content.length === 1 && res.content[0]?.type === "text") {
+            const t = res.content[0].text;
+            try { return JSON.parse(t); } catch { return t; }
+          }
+          if (Array.isArray(res.content) && res.content.length > 1) {
+            return res;
+          }
+          try { return JSON.parse(res.text); } catch { return res.text; }
         };
       }
     });

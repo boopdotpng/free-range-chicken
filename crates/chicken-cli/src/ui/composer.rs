@@ -230,8 +230,11 @@ impl Component for ComposerView {
                 return Outcome::Handled;
             }
             KeyCode::Down if !ctrl && !alt && !key.modifiers.contains(KeyModifiers::SUPER) => {
-                if !self.vertical(true) {
-                    self.history_next();
+                if !self.vertical(true)
+                    && !self.history_next()
+                    && !cx.root.all_agents().is_empty()
+                {
+                    return Outcome::Act(Action::FocusDock);
                 }
                 return Outcome::Handled;
             }
