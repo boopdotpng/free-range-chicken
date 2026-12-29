@@ -9,9 +9,10 @@ use crate::chunker::Chunker;
 use crate::format::{clean, duration, one_line};
 use crate::stretch::{Outcome, Step, Stretch};
 use crate::tuning::{self, PHASE_HOLD};
-use chicken_core::engine::{InboxItem, Wakeup};
+use chicken_core::engine::{InboxItem, Wakeup, is_legacy_job_notification};
+use chicken_core::handoff::{COMPACTION_HEADER, previous_transcript};
 use chicken_core::types::{
-    AgentEvent, HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage,
+    AgentEvent, HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -318,6 +319,32 @@ pub fn job_row(command: &str, exit_code: Option<i32>, duration_ms: u64) -> Strin
     };
     text.push_str(&crate::format::took_suffix(duration_ms));
     text
+}
+
+/// A user-role input isn't necessarily a message from the user. Only use text
+/// recognition for old, untagged inputs; an explicit human source always wins.
+fn restored_input(source: UserSource, text: &str) -> Option<Block> {
+    match source {
+        UserSource::Wakeup => None,
+        UserSource::Legacy if is_legacy_job_notification(text) => None,
+        UserSource::Interrupted => Some(Block::Note("Interrupted".into(), Tone::Muted)),
+        UserSource::Recovery => Some(Block::Note(
+            "Response interrupted after running tools".into(),
+            Tone::Error,
+        )),
+        UserSource::Context | UserSource::Legacy => {
+            let Some(path) = previous_transcript(text) else {
+                return Some(Block::User(clean(text)));
+            };
+            let label = if text.starts_with(COMPACTION_HEADER) {
+                "context compacted"
+            } else {
+                "continued from an earlier thread"
+            };
+            Some(Block::Divider { text: label.into(), detail: clean(path) })
+        }
+        UserSource::Human => Some(Block::User(clean(text))),
+    }
 }
 
 /// Where a call's step lives: (item index, step index).
@@ -1228,8 +1255,8 @@ impl Session {
         self.push(Block::Note(clean(text.as_ref()), tone), true)
     }
 
-    /// Rebuild the timeline from a resumed thread's history. Returns how many user images it
-    /// had, so new attachments continue the numbering.
+    /// Rebuild the visible conversation, not the model's full input. Returns how many user
+    /// images it had, so new attachments continue the numbering.
     pub fn restore(&mut self, history: &[HistoryItem]) -> usize {
         let now = Instant::now();
         let mut images = 0;
@@ -1237,10 +1264,17 @@ impl Session {
         for item in history {
             match item {
                 HistoryItem::User {
-                    text, images: imgs, ..
+                    source, text, images: imgs, audio,
                 } => {
+                    // A notification isn't a new speaker and shouldn't split a tool receipt.
+                    let source = if imgs.is_empty() && audio.is_empty() {
+                        *source
+                    } else {
+                        UserSource::Human
+                    };
+                    let Some(block) = restored_input(source, text) else { continue };
                     self.close_stretch(now);
-                    self.push(Block::User(clean(text)), true);
+                    self.push(block, true);
                     for image in imgs {
                         images += 1;
                         let label = match &image.label {

@@ -10,6 +10,54 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn resume_keeps_wakeups_for_the_model_but_only_shows_the_human_copy() {
+    use chicken_core::broker::JobNotification;
+    use chicken_core::engine::Wakeup;
+    use chicken_core::types::HistoryItem;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let model = ScriptedModel::new(vec![vec![text("Investigating.")], vec![text("Done.")]]);
+    let options = || {
+        let mut opts = EngineOptions::new(tmp.path().to_owned(), Arc::new(model.clone()));
+        opts.home = tmp.path().join("state");
+        opts.connect_mcp = false;
+        opts
+    };
+    let wake = Wakeup {
+        jobs: vec![JobNotification {
+            job_id: "job_13".into(),
+            command: "cargo test".into(),
+            exit_code: Some(101),
+            duration_ms: 9800,
+            tail: "[stderr] test failed".into(),
+            log_path: "/tmp/logs/job_13.log".into(),
+        }],
+        inbox: vec![],
+    };
+    // Pasting a notification to ask about it is different from the engine delivering it.
+    let pasted = wake.text();
+    let (mut engine, _, _) = Engine::new(options()).await.unwrap();
+    engine.run_turn(&pasted, vec![]).await.unwrap();
+    engine.run_wakeup_turn(&wake).await.unwrap();
+    let mut opts = options();
+    opts.resume_session = Some(engine.session_id().await);
+    drop(engine);
+    let (resumed, _, _) = Engine::new(opts).await.unwrap();
+    let inputs: Vec<_> = resumed.history().iter()
+        .filter(|i| matches!(i, HistoryItem::User { .. }))
+        .map(HistoryItem::to_wire_value)
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0], inputs[1]);
+    assert_eq!(inputs[1]["content"][0]["text"], pasted);
+    let mut session = Session::new();
+    session.restore(resumed.history());
+    assert_eq!(session.items.len(), 3);
+    assert!(matches!(&session.items[0].block, Block::User(t) if t == &pasted));
+    assert!(matches!(&session.items[2].block, Block::Assistant(t, _) if t == "Done."));
+}
+
+#[tokio::test]
 async fn real_run_reduces_to_the_expected_timeline() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap().join("workspace");

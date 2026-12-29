@@ -18,6 +18,16 @@ pub const RECENT_BUDGET: usize = 12_000;
 
 pub const HANDOFF_HEADER: &str = "[This conversation continues from an earlier context.]";
 pub const COMPACTION_HEADER: &str = "[The conversation was compacted. The item before this message summarizes the earlier work; the items after it continue verbatim.]";
+const TRANSCRIPT_LABEL: &str = "\nEvery tool call and output: ";
+
+/// Recover the previous thread link from a handoff or compaction, including older sessions.
+pub fn previous_transcript(text: &str) -> Option<&str> {
+    if !matches!(text.lines().next()?, HANDOFF_HEADER | COMPACTION_HEADER) {
+        return None;
+    }
+    let (_, path) = text.rsplit_once(TRANSCRIPT_LABEL)?;
+    (!path.is_empty() && !path.contains('\n')).then_some(path)
+}
 
 /// Something the user said, with the local time it was sent.
 #[derive(Debug, Clone)]
@@ -120,7 +130,7 @@ pub fn handoff_message(f: &HandoffFacts) -> String {
     }
     let _ = write!(
         out,
-        "\nEarlier conversation, messages only: {}\nEvery tool call and output: {}",
+        "\nEarlier conversation, messages only: {}{TRANSCRIPT_LABEL}{}",
         f.prev_conversation.display(),
         f.prev_transcript.display()
     );

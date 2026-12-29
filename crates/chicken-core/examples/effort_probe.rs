@@ -11,6 +11,7 @@ async fn main() -> anyhow::Result<()> {
     let history = vec![
         HistoryItem::Developer { text: "Answer briefly.".into() },
         HistoryItem::User {
+            source: chicken_core::types::UserSource::Human,
             text: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. \
                    Three of these sets plus one extra ball: what is the total cost? Reply with just the number."
                 .into(),

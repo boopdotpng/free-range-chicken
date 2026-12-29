@@ -519,6 +519,9 @@ async fn background_job_result_reaches_model() {
     let outs = tool_outputs(eng.history());
     assert!(outs[0].contains("background as job_"), "{}", outs[0]);
     let reqs = model.requests();
+    assert!(reqs[2].iter().any(|item| matches!(item, HistoryItem::User {
+        source: chicken_core::types::UserSource::Wakeup, ..
+    })));
     let note = user_texts(&reqs[2])
         .into_iter()
         .find(|t| t.contains("Background job"))

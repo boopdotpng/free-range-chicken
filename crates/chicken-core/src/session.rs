@@ -1,5 +1,5 @@
 use crate::auth::chicken_home;
-use crate::types::{AudioAttachment, HistoryItem, TokenUsage};
+use crate::types::{AudioAttachment, HistoryItem, TokenUsage, UserSource};
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -161,7 +161,7 @@ impl SessionStore {
                 self.pending_steps.lock().unwrap().push(name.clone());
                 return Ok(());
             }
-            HistoryItem::User { text, images, audio } => {
+            HistoryItem::User { text, images, audio, .. } => {
                 let mut extra = String::new();
                 if !images.is_empty() {
                     extra.push_str(&format!(" [{} image(s)]", images.len()));
@@ -208,11 +208,13 @@ impl SessionStore {
         let offloaded;
         let item = match item {
             HistoryItem::User {
+                source,
                 text,
                 images,
                 audio,
             } if !audio.is_empty() => {
                 offloaded = HistoryItem::User {
+                    source: *source,
                     text: text.clone(),
                     images: images.clone(),
                     audio: audio
@@ -249,6 +251,7 @@ impl SessionStore {
                 text,
                 images,
                 audio,
+                ..
             } => {
                 writeln!(tf, "## User ({})\n", Utc::now().format("%H:%M:%S"))?;
                 for img in images {
@@ -293,6 +296,15 @@ impl SessionStore {
 
     pub fn load_history(&self) -> Result<Vec<HistoryItem>> {
         let mut out = Vec::new();
+        // Older sessions recorded human words separately. Positive matches take precedence
+        // over recognizing a notice by its text (the user may have pasted a whole job log).
+        // Absence proves nothing: steers can be bundled and rollover tails copied verbatim.
+        let human_words = std::cell::LazyCell::new(|| {
+            self.user_words()
+                .into_iter()
+                .map(|w| w.text)
+                .collect::<std::collections::HashSet<_>>()
+        });
         let raw = fs::read_to_string(&self.events_path)?;
         for (index, line) in raw.lines().enumerate() {
             let location = || {
@@ -305,7 +317,13 @@ impl SessionStore {
             let mut val: serde_json::Value = serde_json::from_str(line).with_context(location)?;
             if val.get("type").and_then(|v| v.as_str()) == Some("history") {
                 let mut item = serde_json::from_value(val["item"].take()).with_context(location)?;
-                if let HistoryItem::User { audio, .. } = &mut item {
+                if let HistoryItem::User { source, text, audio, .. } = &mut item {
+                    if *source == UserSource::Legacy
+                        && text.starts_with('[')
+                        && human_words.contains(text)
+                    {
+                        *source = UserSource::Human;
+                    }
                     audio.iter_mut().for_each(|a| self.rehydrate_audio(a));
                 }
                 out.push(item);
@@ -669,12 +687,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_pasted_notices_are_human_when_recorded_as_user_words() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(home.path(), None, home.path(), "m", None).unwrap();
+        let text = "[Background job job_1 (test) exited 0 after 1.0s. Full log: /s/logs/job_1.log]";
+        let item = HistoryItem::notice(UserSource::Legacy, text.into());
+        store.append_history(&item).unwrap();
+        store.record_user_words(&crate::handoff::UserWords {
+            time: "11:29".into(),
+            text: text.into(),
+        }).unwrap();
+        let loaded = store.load_history().unwrap();
+        assert!(matches!(loaded[0], HistoryItem::User { source: UserSource::Human, .. }));
+        assert_eq!(item.to_wire_value(), loaded[0].to_wire_value());
+    }
+
+    #[test]
     fn audio_persists_as_file_and_replays_bytes() {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("proj");
         let store = SessionStore::open(home.path(), None, &cwd, "m", None).unwrap();
         let wav = b"RIFF....WAVEfmt fake".to_vec();
         let item = HistoryItem::User {
+            source: UserSource::Human,
             text: "listen".into(),
             images: vec![],
             audio: vec![AudioAttachment {

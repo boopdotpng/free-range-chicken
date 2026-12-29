@@ -21,7 +21,7 @@ use crate::repl::CodeRepl;
 use crate::session::{ParentLink, SessionStore};
 use crate::types::{
     AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, ReasoningEffort, ReasoningSummaryMode,
-    TokenUsage, WireToolCall,
+    TokenUsage, UserSource, WireToolCall,
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
 use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER, HANDOFF_HEADER};
@@ -897,10 +897,14 @@ impl Engine {
     ) -> Result<(String, bool, bool)> {
         self.broker.stats.reset();
         self.compactions_this_turn = 0;
-        if !std::mem::take(&mut self.next_turn_is_wake) {
+        let source = if std::mem::take(&mut self.next_turn_is_wake) {
+            UserSource::Wakeup
+        } else {
             self.record_user_words(text).await;
-        }
+            UserSource::Human
+        };
         self.push(HistoryItem::User {
+            source,
             text: text.to_string(),
             images,
             audio,
@@ -992,11 +996,10 @@ impl Engine {
             }
 
             if cancelled {
-                self.push(HistoryItem::User {
-                    text: "[The user interrupted this turn.]".into(),
-                    images: Vec::new(),
-                    audio: Vec::new(),
-                })
+                self.push(HistoryItem::notice(
+                    UserSource::Interrupted,
+                    "[The user interrupted this turn.]".into(),
+                ))
                 .await;
                 final_text.clear();
                 break;
@@ -1009,16 +1012,10 @@ impl Engine {
             }
 
             if had_tool_calls {
-                // Jobs that finished meanwhile go to the model now.
-                // So do finished jobs and subagent mail.
+                // Finished jobs and subagent mail go to the model now.
                 let wake = self.take_wakeup();
                 if !wake.jobs.is_empty() || !wake.inbox.is_empty() {
-                    self.push(HistoryItem::User {
-                        text: wake.text(),
-                        images: Vec::new(),
-                        audio: Vec::new(),
-                    })
-                    .await;
+                    self.push(HistoryItem::notice(UserSource::Wakeup, wake.text())).await;
                 }
             }
 
@@ -1035,6 +1032,7 @@ impl Engine {
                 }
                 let text = messages.join("\n\n");
                 self.push(HistoryItem::User {
+                    source: UserSource::Human,
                     text: text.clone(),
                     images,
                     audio,
@@ -1209,15 +1207,14 @@ impl Engine {
                         ));
                     }
                     let _ = worker.await;
-                    self.push(HistoryItem::User {
-                        text: format!(
+                    self.push(HistoryItem::notice(
+                        UserSource::Recovery,
+                        format!(
                             "[The previous response failed mid-stream ({}). These tool calls had already run:\n{}]",
                             truncate_one_line(&format!("{e:#}"), 200),
                             lines.join("\n")
                         ),
-                        images: Vec::new(),
-                        audio: Vec::new(),
-                    })
+                    ))
                     .await;
                 }
                 return (Err(e), streamed_anything);
@@ -1457,8 +1454,7 @@ impl Engine {
                 // A handoff is a fresh start: no JS state, no read history.
                 self.repl.reset().await;
                 self.broker.clear_read_cache().await;
-                self.push(HistoryItem::User { text: facts, images: Vec::new(), audio: Vec::new() })
-                    .await;
+                self.push(HistoryItem::notice(UserSource::Context, facts)).await;
                 self.emit(AgentEvent::HandoffTriggered {
                     new_session_id: new_id,
                     prev_transcript_path: prev_transcript.display().to_string(),
@@ -1467,8 +1463,7 @@ impl Engine {
             Rollover::Compaction { item, waited_ms, .. } => {
                 // The same work continues: JS state stays, so the verbatim tail still holds.
                 self.push(item).await;
-                self.push(HistoryItem::User { text: facts, images: Vec::new(), audio: Vec::new() })
-                    .await;
+                self.push(HistoryItem::notice(UserSource::Context, facts)).await;
                 for i in tail {
                     self.push(i).await;
                 }
@@ -1504,7 +1499,7 @@ fn approx_tokens(item: &HistoryItem) -> u64 {
     let chars = match item {
         HistoryItem::Developer { text } => text.len(),
         HistoryItem::AdditionalTools { tools } => serde_json::to_string(tools).map_or(0, |s| s.len()),
-        HistoryItem::User { text, images, audio } => {
+        HistoryItem::User { text, images, audio, .. } => {
             text.len() + images.len() * 6_000 + audio.iter().map(|a| a.duration_ms as usize).sum::<usize>() / 10
         }
         HistoryItem::Reasoning { encrypted_content, summary, .. } => {
@@ -1538,6 +1533,21 @@ pub fn job_notification_text(jobs: &[JobNotification]) -> String {
         ));
     }
     out.trim_end().to_string()
+}
+
+/// Before `UserSource`, a wakeup was just text. Match the entire generated first
+/// header, including the matching log name, not a user mentioning a background job.
+/// The rest can be arbitrary output, more jobs, or batched subagent mail.
+pub fn is_legacy_job_notification(text: &str) -> bool {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^\[Background job (job_[0-9]+) \(.*\) (?:exited -?[0-9]+|was killed) ",
+            r"after [0-9]+\.[0-9]s\. Full log: .*/(job_[0-9]+)\.log\]$",
+        ))
+        .unwrap()
+    });
+    text.starts_with("[Background job ")
+        && HEADER.captures(text.lines().next().unwrap_or_default()).is_some_and(|m| m[1] == m[2])
 }
 
 fn is_retryable(e: &anyhow::Error) -> bool {
@@ -2115,7 +2125,10 @@ async fn run_agent(mut a: AgentActor) {
                 }
                 None => break,
             },
-            wake = a.child.next_wakeup() => input = Some(wake.text()),
+            wake = a.child.next_wakeup() => {
+                a.child.next_turn_is_wake = true;
+                input = Some(wake.text());
+            }
         }
     }
     // Closed: anything still running in the background now reports to the parent.

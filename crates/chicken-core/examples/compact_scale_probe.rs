@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
         text: format!("<environment>\ncwd: {}\n</environment>", cwd.display()),
     })?;
     append(&HistoryItem::User {
+        source: chicken_core::types::UserSource::Human,
         text: origin_text.into(),
         images: vec![],
         audio: vec![],

@@ -20,6 +20,7 @@ fn synthetic_history() -> Vec<HistoryItem> {
     vec![
         HistoryItem::Developer { text: "You are a coding agent working in /tmp/demo.".into() },
         HistoryItem::User {
+            source: chicken_core::types::UserSource::Human,
             text: "Port the strided row copy to v3. Constraint: keep the public API stable. The magic word is PERIWINKLE.".into(),
             images: vec![],
             audio: vec![],

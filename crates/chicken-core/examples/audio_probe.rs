@@ -37,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
             text: "You are a concise assistant.".into(),
         },
         HistoryItem::User {
+            source: chicken_core::types::UserSource::Human,
             text: "Describe this audio in one sentence.".into(),
             images: vec![],
             audio: vec![audio],

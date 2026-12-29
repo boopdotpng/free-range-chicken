@@ -479,6 +479,48 @@ fn restore_rebuilds_stretches_with_targets() {
 }
 
 #[test]
+fn resume_omits_old_job_batches_without_splitting_receipts() {
+    let history = serde_json::from_value::<Vec<_>>(json!([
+        {"kind":"user", "text":"[Background job job_13 (build)] what does this mean?"},
+        {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"read", "is_custom":false,
+            "arguments":"{\"path\":\"a.rs\"}"},
+        {"kind":"user", "text":"[Background job job_13 (cargo build) exited 0 after 9.8s. Full log: /tmp/logs/job_13.log]\n[stderr] Finished\n[Background job job_14 (test) exited 1 after 0.9s. Full log: /tmp/logs/job_14.log]\nfailed"},
+        {"kind":"user", "text":"[Background job job_15 (sleep) was killed after 1.0s. Full log: /tmp/logs/job_15.log]"},
+        {"kind":"user", "source":"wakeup", "text":"[message from Pip]: details"},
+        {"kind":"tool_call", "id":"fc_2", "call_id":"c2", "name":"read", "is_custom":false,
+            "arguments":"{\"path\":\"b.rs\"}"},
+        {"kind":"assistant_message", "text":"Done."}
+    ])).unwrap();
+    let mut s = Session::new();
+    s.restore(&history);
+    assert_eq!(labels(&s), [
+        "U: [Background job job_13 (build)] what does this mean?",
+        "[Read a.rs, b.rs]",
+        "A: Done.",
+    ]);
+}
+
+#[test]
+fn resume_folds_context_into_a_link_to_the_previous_thread() {
+    use chicken_core::handoff::{COMPACTION_HEADER, HANDOFF_HEADER};
+
+    for (header, label) in [
+        (COMPACTION_HEADER, "context compacted"),
+        (HANDOFF_HEADER, "continued from an earlier thread"),
+    ] {
+        let facts = format!("{header}\n\nOriginal request (11:29):\nhelp\n\nEarlier conversation, messages only: /s/conversation.md\nEvery tool call and output: /s/transcript.md");
+        let history = serde_json::from_value::<Vec<_>>(json!([
+            {"kind":"user", "text":facts},
+            {"kind":"user", "source":"human", "text":"keep going"}
+        ])).unwrap();
+        let mut s = Session::new();
+        s.restore(&history);
+        assert_eq!(labels(&s), [format!("D: {label}"), "U: keep going".into()]);
+        assert!(matches!(&s.items[0].block, Block::Divider { detail, .. } if detail == "/s/transcript.md"));
+    }
+}
+
+#[test]
 fn restored_checks_only_show_a_pass_for_a_recorded_success() {
     let history: Vec<chicken_core::types::HistoryItem> = serde_json::from_value(json!([
         {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"bash", "is_custom":false,

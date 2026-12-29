@@ -186,6 +186,26 @@ pub struct WireToolCall {
     pub arguments: String,
 }
 
+/// Who supplied a user-role input. Local history only: the model must see the same
+/// message on replay, including notifications that don't belong in the chat window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserSource {
+    #[default]
+    Legacy,
+    Human,
+    Wakeup,
+    Context,
+    Interrupted,
+    Recovery,
+}
+
+impl UserSource {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
 /// Items stored in durable conversation history (strictly Responses API wire-compatible).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -197,6 +217,8 @@ pub enum HistoryItem {
         tools: Vec<Value>,
     },
     User {
+        #[serde(default, skip_serializing_if = "UserSource::is_legacy")]
+        source: UserSource,
         text: String,
         #[serde(default)]
         images: Vec<ImageAttachment>,
@@ -243,6 +265,10 @@ pub enum HistoryItem {
 }
 
 impl HistoryItem {
+    pub(crate) fn notice(source: UserSource, text: String) -> Self {
+        Self::User { source, text, images: Vec::new(), audio: Vec::new() }
+    }
+
     /// Convert into an exact OpenAI Responses API `input` element obeying all GPT-6.2+/6.3 rules:
     /// - Replays `status: "completed"` on every historical tool call (prevents `prefix_mismatch` #12367)
     /// - Preserves `fc_*` / `ctc_*` IDs (<= 64 chars)
@@ -270,6 +296,7 @@ impl HistoryItem {
                 text,
                 images,
                 audio,
+                ..
             } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {
@@ -613,6 +640,7 @@ mod audio_tests {
     #[test]
     fn user_audio_wire_shape() {
         let item = HistoryItem::User {
+            source: UserSource::Human,
             text: "what do you hear?".into(),
             images: vec![],
             audio: vec![AudioAttachment {
@@ -639,14 +667,8 @@ mod audio_tests {
     fn old_user_items_still_load() {
         let item: HistoryItem =
             serde_json::from_str(r#"{"kind":"user","text":"hi","images":[]}"#).unwrap();
-        assert!(matches!(item, HistoryItem::User { audio, .. } if audio.is_empty()));
-        // And audio-less items serialize exactly as before.
-        let back = serde_json::to_string(&HistoryItem::User {
-            text: "hi".into(),
-            images: vec![],
-            audio: vec![],
-        })
-        .unwrap();
+        assert!(matches!(&item, HistoryItem::User { source: UserSource::Legacy, audio, .. } if audio.is_empty()));
+        let back = serde_json::to_string(&item).unwrap();
         assert_eq!(back, r#"{"kind":"user","text":"hi","images":[]}"#);
     }
 
