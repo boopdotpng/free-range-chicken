@@ -109,10 +109,8 @@ impl App {
         let dir = self.attachments.clone();
         match mic.stop(&dir) {
             Ok(att) => {
-                let Some(path) = att.path else { return };
-                let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
                 let composer = &mut self.pane().composer.model;
-                let i = composer.add_audio(path, att.duration_ms, bytes);
+                let i = composer.add_audio(att.path, att.duration_ms, att.bytes);
                 composer.draft.insert_chip(i);
                 self.warn_modality("audio");
             }

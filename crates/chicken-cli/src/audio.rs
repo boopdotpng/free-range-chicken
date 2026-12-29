@@ -1,4 +1,4 @@
-//! Voice-note recorder: default microphone -> mono 24 kHz 16-bit PCM WAV -> `AudioAttachment`.
+//! Voice-note recorder: default microphone -> mono 24 kHz 16-bit PCM WAV -> `SavedAudio`.
 //!
 //! Capture runs on cpal's callback thread. The callback downmixes and resamples each buffer as it
 //! arrives (the resampler keeps its state across buffers) and hands finished `i16` chunks to an
@@ -12,8 +12,6 @@
 
 use crate::bridge::{self, BridgeStream};
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
-use chicken_core::types::AudioAttachment;
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
@@ -22,7 +20,7 @@ use std::io::{Read as _, Write as _};
 #[cfg(any(target_os = "macos", feature = "local-mic", test))]
 use std::net::TcpListener;
 use std::net::Shutdown;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -88,6 +86,7 @@ impl Recording {
             channels,
             resampler: Resampler::new(rate, SAMPLE_RATE),
             mono: Vec::new(),
+            resampled: Vec::new(),
         };
         let stream = match format {
             SampleFormat::I8 => build::<i8>(&device, config, sink, &shared),
@@ -124,17 +123,15 @@ impl Recording {
         self.shared.capped.load(Ordering::Relaxed)
     }
 
-    /// Stop capturing, write `audio-<timestamp>.wav` into `save_dir`, and return the attachment
-    /// (with both the file path and the base64 bytes filled in).
-    pub fn stop(self, save_dir: &Path) -> Result<AudioAttachment> {
+    /// Stop capturing, write `audio-<timestamp>.wav` into `save_dir`, and return its metadata.
+    pub fn stop(self, save_dir: &Path) -> Result<SavedAudio> {
         let Recording {
             stream, shared, rx, ..
         } = self;
         let _ = stream.pause();
         drop(stream); // Drops the callback, and with it the sender: the drain below terminates.
-        let samples: Vec<i16> = rx.iter().flatten().collect();
         let error = shared.error.lock().unwrap().take();
-        finish(&samples, error, save_dir)
+        finish_chunks(rx, shared.samples.load(Ordering::Relaxed), error, save_dir)
     }
 }
 
@@ -269,7 +266,7 @@ impl RemoteRecording {
         self.shared.capped.load(Ordering::Relaxed)
     }
 
-    pub fn stop(mut self, save_dir: &Path) -> Result<AudioAttachment> {
+    pub fn stop(mut self, save_dir: &Path) -> Result<SavedAudio> {
         self.stop_flag.store(true, Ordering::Relaxed);
         let _ = self.stream.shutdown(Shutdown::Both);
         let samples = self
@@ -365,31 +362,48 @@ pub fn serve_mic(_bind: &str) -> Result<()> {
     bail!("mic-serve requires local microphone capture (run it on your Mac, or build Linux with --features local-mic)")
 }
 
-/// Validate captured samples, write `audio-<timestamp>.wav` into `save_dir`, and build the
-/// attachment. Shared by the real and the fake recorder.
-fn finish(samples: &[i16], error: Option<String>, save_dir: &Path) -> Result<AudioAttachment> {
-    if samples.is_empty() {
+/// Only the send path (`app::voice::encode_audio`) needs base64. The composer
+/// needs just a file, including for recordings that end up discarded.
+#[derive(Debug)]
+pub struct SavedAudio {
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub bytes: u64,
+}
+
+fn finish(samples: &[i16], error: Option<String>, save_dir: &Path) -> Result<SavedAudio> {
+    finish_chunks([samples], samples.len() as u64, error, save_dir)
+}
+
+// Drain the callback queue straight into the WAV, without a second full PCM buffer.
+fn finish_chunks(
+    chunks: impl IntoIterator<Item = impl AsRef<[i16]>>,
+    sample_count: u64,
+    error: Option<String>,
+    save_dir: &Path,
+) -> Result<SavedAudio> {
+    if sample_count == 0 {
         bail!(
             "recording captured no audio{}",
             error.map(|e| format!(": {e}")).unwrap_or_default()
         );
     }
-    if samples.len() as u64 >= SAMPLE_RATE as u64 / 2 && samples.iter().all(|&s| s == 0) {
+    let wav = encode_wav(chunks, sample_count, SAMPLE_RATE);
+    anyhow::ensure!(wav.len() as u64 == 44 + sample_count * 2, "incomplete recording");
+    if sample_count >= SAMPLE_RATE as u64 / 2 && wav[44..].iter().all(|&b| b == 0) {
         // macOS hands a denied app a stream of exact zeros instead of an error.
         bail!("the microphone delivered pure silence; {PERMISSION_HINT}");
     }
-    let wav = encode_wav(samples, SAMPLE_RATE);
     std::fs::create_dir_all(save_dir)?;
     let path = save_dir.join(format!(
         "audio-{}.wav",
         chrono::Local::now().format("%Y%m%d-%H%M%S%.3f")
     ));
     std::fs::write(&path, &wav).with_context(|| format!("writing {}", path.display()))?;
-    Ok(AudioAttachment {
-        format: "wav".into(),
-        data_base64: base64::engine::general_purpose::STANDARD.encode(&wav),
-        duration_ms: samples.len() as u64 * 1000 / SAMPLE_RATE as u64,
-        path: Some(path),
+    Ok(SavedAudio {
+        path,
+        bytes: wav.len() as u64,
+        duration_ms: sample_count * 1000 / SAMPLE_RATE as u64,
     })
 }
 
@@ -455,7 +469,7 @@ impl Mic {
             }
     }
 
-    pub fn stop(self, save_dir: &Path) -> Result<AudioAttachment> {
+    pub fn stop(self, save_dir: &Path) -> Result<SavedAudio> {
         match self {
             #[cfg(any(target_os = "macos", feature = "local-mic"))]
             Mic::Real(r) => r.stop(save_dir),
@@ -487,7 +501,7 @@ impl FakeRecording {
         Self::envelope(now.duration_since(self.started).as_secs_f32())
     }
 
-    fn stop_at(self, now: Instant, save_dir: &Path) -> Result<AudioAttachment> {
+    fn stop_at(self, now: Instant, save_dir: &Path) -> Result<SavedAudio> {
         let secs = now.duration_since(self.started).min(MAX_DURATION).as_secs_f32();
         let n = (secs * SAMPLE_RATE as f32) as usize;
         let samples: Vec<i16> = (0..n)
@@ -566,6 +580,7 @@ struct Sink {
     channels: usize,
     resampler: Resampler,
     mono: Vec<f32>,
+    resampled: Vec<f32>,
 }
 
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
@@ -584,8 +599,9 @@ impl Sink {
         self.shared
             .level
             .store(rms(&self.mono).to_bits(), Ordering::Relaxed);
-        let mut out = Vec::with_capacity(self.mono.len() * SAMPLE_RATE as usize / 8000 + 2);
-        self.resampler.process(&self.mono, &mut out);
+        let out = &mut self.resampled;
+        out.clear();
+        self.resampler.process(&self.mono, out);
         let have = self.shared.samples.load(Ordering::Relaxed);
         let room = MAX_SAMPLES.saturating_sub(have) as usize;
         if out.len() >= room {
@@ -693,8 +709,12 @@ impl Resampler {
 }
 
 /// A canonical 44-byte-header PCM WAV: mono, 16-bit, little-endian.
-fn encode_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
+fn encode_wav(
+    chunks: impl IntoIterator<Item = impl AsRef<[i16]>>,
+    sample_count: u64,
+    sample_rate: u32,
+) -> Vec<u8> {
+    let data_len = (sample_count * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -708,8 +728,10 @@ fn encode_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
+    for chunk in chunks {
+        for s in chunk.as_ref() {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
     }
     out
 }
@@ -774,7 +796,7 @@ mod tests {
 
     #[test]
     fn wav_header_is_canonical() {
-        let wav = encode_wav(&[0, 1, -1, i16::MAX], SAMPLE_RATE);
+        let wav = encode_wav([[0, 1], [-1, i16::MAX]], 4, SAMPLE_RATE);
         assert_eq!(wav.len(), 44 + 8);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 8);
@@ -806,10 +828,9 @@ mod tests {
         let silent = vec![0i16; SAMPLE_RATE as usize];
         assert!(finish(&silent, None, dir.path()).unwrap_err().to_string().contains("silence"));
         let att = finish(&[1, -1, 2, -2], None, dir.path()).unwrap();
-        let path = att.path.unwrap();
+        let path = att.path;
         assert_eq!(std::fs::read(&path).unwrap().len(), 44 + 8);
         assert!(path.starts_with(dir.path()));
-        assert_eq!(att.format, "wav");
     }
 
     #[test]
@@ -823,8 +844,8 @@ mod tests {
             .stop_at(t0 + Duration::from_millis(2_500), dir.path())
             .unwrap();
         assert_eq!(att.duration_ms, 2_500);
-        assert_eq!(att.duration_label(), "0:02");
-        let wav = std::fs::read(att.path.unwrap()).unwrap();
+        assert_eq!(att.bytes, 44 + 2 * 60_000);
+        let wav = std::fs::read(att.path).unwrap();
         assert_eq!(wav.len(), 44 + 2 * 60_000);
     }
 
@@ -854,6 +875,7 @@ mod tests {
             channels: 1,
             resampler: Resampler::new(SAMPLE_RATE, SAMPLE_RATE),
             mono: Vec::new(),
+            resampled: Vec::new(),
         };
         sink.push(&[0.5f32; 100]);
         assert!((f32::from_bits(shared.level.load(Ordering::Relaxed)) - 0.5).abs() < 1e-6);
@@ -887,9 +909,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let att = rec.stop(dir.path()).unwrap();
         let _ = server.join();
-        assert_eq!(att.format, "wav");
         assert!(att.duration_ms >= 40, "duration_ms={}", att.duration_ms);
-        let wav = std::fs::read(att.path.unwrap()).unwrap();
+        let wav = std::fs::read(att.path).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
     }
 }
@@ -902,10 +923,16 @@ fn perf_audio() {
     let (tx, rx) = mpsc::channel();
     let mut sink = Sink {
         shared: Arc::new(Shared {
-            level: AtomicU32::new(0), samples: AtomicU64::new(0),
-            capped: AtomicBool::new(false), error: Mutex::new(None),
+            level: AtomicU32::new(0),
+            samples: AtomicU64::new(0),
+            capped: AtomicBool::new(false),
+            error: Mutex::new(None),
         }),
-        tx, channels: 2, resampler: Resampler::new(48_000, SAMPLE_RATE), mono: vec![],
+        tx,
+        channels: 2,
+        resampler: Resampler::new(48_000, SAMPLE_RATE),
+        mono: vec![],
+        resampled: vec![],
     };
     let stereo = [0.25f32; 960]; // 10 ms buffers, fed without sleeping
     let mut samples = Vec::with_capacity(60_000);
@@ -916,8 +943,7 @@ fn perf_audio() {
     }
     drop(sink);
     let t = Instant::now();
-    let pcm: Vec<i16> = rx.iter().flatten().collect();
-    let saved = finish(&pcm, None, dir.path()).unwrap();
+    let saved = finish_chunks(rx, MAX_SAMPLES, None, dir.path()).unwrap();
     println!("PERF stop_600s [{}]", t.elapsed().as_nanos());
     assert_eq!(saved.duration_ms, 600_000);
     println!("PERF capture_10ms {samples:?}");

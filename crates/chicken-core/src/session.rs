@@ -22,7 +22,7 @@ pub struct SessionStore {
     pub conversation_path: PathBuf,
     pub logs_dir: PathBuf,
     pub attachments_dir: PathBuf,
-    telemetry_db: PathBuf,
+    telemetry: std::sync::Mutex<Connection>,
     /// Tool names called since the last message, for the next stretch line in conversation.md.
     pending_steps: std::sync::Mutex<Vec<String>>,
 }
@@ -73,9 +73,7 @@ impl SessionStore {
 
         let transcript_path = session_dir.join("transcript.md");
         let conversation_path = session_dir.join("conversation.md");
-        let telemetry_db = home.join("telemetry.sqlite");
-
-        init_telemetry_db(&telemetry_db)?;
+        let telemetry = init_telemetry_db(&home.join("telemetry.sqlite"))?;
         if resume.is_none() {
             let header = format!(
                 "# chicken session `{session_id}`\n- started: {}\n- cwd: `{}`\n- model: `{model}`\n\n---\n\n",
@@ -91,10 +89,9 @@ impl SessionStore {
                 .create(true)
                 .append(true)
                 .open(&events_path)?;
-            writeln!(
-                f,
-                "{}",
-                json!({
+            write_json_line(
+                &mut f,
+                &json!({
                     "type": "session_meta",
                     "session_id": session_id,
                     "cwd": cwd.display().to_string(),
@@ -115,7 +112,7 @@ impl SessionStore {
             conversation_path,
             logs_dir,
             attachments_dir,
-            telemetry_db,
+            telemetry: std::sync::Mutex::new(telemetry),
             pending_steps: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -126,7 +123,7 @@ impl SessionStore {
             .create(true)
             .append(true)
             .open(self.session_dir.join("user_words.jsonl"))?;
-        writeln!(f, "{}", json!({"time": w.time, "text": w.text}))?;
+        write_json_line(&mut f, &json!({"time": w.time, "text": w.text}))?;
         Ok(())
     }
 
@@ -230,15 +227,17 @@ impl SessionStore {
             .create(true)
             .append(true)
             .open(&self.events_path)?;
-        writeln!(
-            f,
-            "{}",
-            json!({
-                "type": "history",
-                "timestamp": Utc::now().to_rfc3339(),
-                "item": item
-            })
-        )?;
+        #[derive(serde::Serialize)]
+        struct HistoryLine<'a> {
+            r#type: &'static str,
+            timestamp: String,
+            item: &'a HistoryItem,
+        }
+        write_json_line(&mut f, &HistoryLine {
+            r#type: "history",
+            timestamp: Utc::now().to_rfc3339(),
+            item,
+        })?;
 
         let _ = self.mirror_conversation(item);
         // Mirror human-readable transcript.md for free-range `/handoff` and `rg` lookup.
@@ -386,34 +385,34 @@ impl SessionStore {
         wall_ms: u64,
         aborted: bool,
     ) -> Result<()> {
-        let conn = Connection::open(&self.telemetry_db)?;
-        conn.execute(
+        let conn = self.telemetry.lock().unwrap();
+        let mut insert = conn.prepare_cached(
             "INSERT INTO turn_telemetry (
                 session_id, ts, model, effort,
                 input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
                 tool_calls, tool_errors, duplicate_reads, wall_ms, aborted
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                self.session_id,
-                Utc::now().to_rfc3339(),
-                model,
-                effort,
-                usage.input_tokens as i64,
-                usage.cached_input_tokens as i64,
-                usage.output_tokens as i64,
-                usage.reasoning_output_tokens as i64,
-                tool_calls as i64,
-                tool_errors as i64,
-                duplicate_reads as i64,
-                wall_ms as i64,
-                if aborted { 1i64 } else { 0i64 }
-            ],
         )?;
+        insert.execute(params![
+            self.session_id,
+            Utc::now().to_rfc3339(),
+            model,
+            effort,
+            usage.input_tokens as i64,
+            usage.cached_input_tokens as i64,
+            usage.output_tokens as i64,
+            usage.reasoning_output_tokens as i64,
+            tool_calls as i64,
+            tool_errors as i64,
+            duplicate_reads as i64,
+            wall_ms as i64,
+            if aborted { 1i64 } else { 0i64 }
+        ])?;
         Ok(())
     }
 
     pub fn query_context_rot_stats(&self) -> Result<String> {
-        let conn = Connection::open(&self.telemetry_db)?;
+        let conn = self.telemetry.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT
                 CASE
@@ -754,7 +753,16 @@ fn clip_for_transcript(s: &str) -> String {
     format!("{}… [{} bytes]", &s[..cut], s.len())
 }
 
-fn init_telemetry_db(path: &Path) -> Result<()> {
+// `writeln!(file, "{}", value)` writes individual JSON fragments to the OS.
+// Coalesce a single record, but don't defer persistence past this call.
+fn write_json_line(file: &mut fs::File, record: &impl serde::Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec(record)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
+    Ok(())
+}
+
+fn init_telemetry_db(path: &Path) -> Result<Connection> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
@@ -777,12 +785,25 @@ fn init_telemetry_db(path: &Path) -> Result<()> {
             aborted INTEGER NOT NULL
         );",
     )?;
-    Ok(())
+    Ok(conn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_is_visible_to_other_readers_between_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = SessionStore::open(home, None, home, "m", None).unwrap();
+        let usage = TokenUsage { input_tokens: 5, ..Default::default() };
+        for n in 1..=3 {
+            store.record_turn_telemetry("m", "high", &usage, 1, 0, 0, 10, false).unwrap();
+            let (total, calls) = load_session_usage(home, &store.session_id);
+            assert_eq!((total.input_tokens, calls), (5 * n, n));
+        }
+    }
 
     #[test]
     fn legacy_pasted_notices_are_human_when_recorded_as_user_words() {

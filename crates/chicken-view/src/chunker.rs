@@ -1,13 +1,9 @@
-//! Commit buffer for streamed prose. Astra emits 10–20 tokens/s, so per-token painting shows
-//! half words and flickering Markdown. Prefer sentences, lines and fenced blocks, but let
-//! plain prose through in short, whole-word phrases when a sentence takes a while.
+//! Commit complete words as soon as they arrive. Only coalesce faster-than-frame
+//! bursts; never hold a sentence, line or complete code row for the frame timer.
 use std::time::{Duration, Instant};
 
-/// Smooth whole-word phrase cadence (~220 ms) when delimiters are balanced. Never delays
-/// an earlier sentence or line boundary.
-const PHRASE: Duration = Duration::from_millis(220);
-/// Give open/unbalanced Markdown spans more time to close before falling back.
-pub const STALL: Duration = Duration::from_millis(1200);
+/// Minimum spacing for word-only updates (roughly one 120 Hz frame).
+const PHRASE: Duration = Duration::from_millis(8);
 
 const ABBREVIATIONS: [&str; 16] = [
     "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "cf", "approx", "fig", "no", "jr",
@@ -21,8 +17,9 @@ pub struct Chunker {
     fence: bool,
     /// The pending text starts at the beginning of a line.
     line_start: bool,
-    /// When the oldest held text arrived, or the last commit.
-    since: Option<Instant>,
+    /// Byte length of the complete, safe prefix awaiting the next frame.
+    ready: usize,
+    last_commit: Option<Instant>,
 }
 
 impl Default for Chunker {
@@ -31,66 +28,43 @@ impl Default for Chunker {
             pending: String::new(),
             fence: false,
             line_start: true,
-            since: None,
+            ready: 0,
+            last_commit: None,
         }
     }
 }
 
 impl Chunker {
     pub fn push(&mut self, delta: &str, now: Instant) -> Option<String> {
-        if self.pending.is_empty() {
-            self.since = Some(now);
-        }
         self.pending.push_str(delta);
-        let (end, _) = self.boundary();
-        self.take(end, now)
+        let (urgent, ready) = self.boundaries();
+        self.ready = ready;
+        // Check on arrival as well as on the timer: a busy stream may never go idle.
+        if self.deadline().is_some_and(|t| now < t) {
+            self.take(urgent, now)
+        } else {
+            self.take(ready, now)
+        }
     }
 
-    /// Commit whole words (or whole code lines) once the stream has stalled.
     pub fn tick(&mut self, now: Instant) -> Option<String> {
         if now < self.deadline()? {
             return None;
         }
-        let end = if self.boundary().1 {
-            self.pending.rfind('\n').map_or(0, |i| i + 1)
-        } else {
-            self.pending
-                .char_indices()
-                .filter(|&(_, c)| c.is_whitespace())
-                .map(|(i, c)| i + c.len_utf8())
-                .rfind(|&i| balanced(&self.pending[..i]))
-                .unwrap_or(0)
-        };
-        let out = self.take(end, now);
-        if out.is_none() {
-            // Nothing safe to show yet; check again after another stall rather than every tick.
-            self.since = Some(now);
-        }
-        out
+        self.take(self.ready, now)
     }
 
-    /// When `tick` could next commit held text, so an idle frontend can sleep until then.
+    /// An incomplete word or open span can't progress without new data; don't poll it.
     pub fn deadline(&self) -> Option<Instant> {
-        let since = self.since?;
-        if self.pending.is_empty() {
+        if self.ready == 0 {
             return None;
         }
-        // Only hold longer when an inline/table/link construct is genuinely unclosed; already-
-        // balanced inline code (`foo`) or **bold** can stream smoothly at phrase cadence.
-        let unclosed_link = self.pending.contains('[') && !self.pending.contains(')');
-        let table_or_fence_start = self.pending.trim_start().starts_with('|')
-            || self.pending.trim_start().starts_with("```")
-            || self.pending.trim_start().starts_with("~~~");
-        let waiting_markdown =
-            self.fence || !balanced(&self.pending) || unclosed_link || table_or_fence_start;
-        Some(since + if waiting_markdown { STALL } else { PHRASE })
+        Some(self.last_commit? + PHRASE)
     }
 
     /// Everything held, e.g. at TextDone or cancellation. The next message starts fresh.
     pub fn flush(&mut self) -> String {
-        let out = std::mem::take(&mut self.pending);
-        *self = Self::default();
-        out
+        std::mem::take(self).pending
     }
 
     fn take(&mut self, end: usize, now: Instant) -> Option<String> {
@@ -98,62 +72,114 @@ impl Chunker {
             return None;
         }
         let chunk: String = self.pending.drain(..end).collect();
-        let mut line_start = self.line_start;
         for line in chunk.split_inclusive('\n') {
-            if line_start && line.ends_with('\n') && is_fence(line) {
+            if self.line_start && line.ends_with('\n') && is_fence(line) {
                 self.fence = !self.fence;
             }
-            line_start = line.ends_with('\n');
+            self.line_start = line.ends_with('\n');
         }
-        self.line_start = line_start;
-        self.since = Some(now);
+        self.ready -= end;
+        self.last_commit = Some(now);
         Some(chunk)
     }
 
-    /// The longest prefix of pending text that is safe to show, and whether the pending text
-    /// ends inside a code block.
-    fn boundary(&self) -> (usize, bool) {
-        let text = &self.pending;
+    /// Last sentence/line and last complete word, in bytes. Track spans forward
+    /// so a long unfinished span doesn't require rechecking each possible prefix.
+    fn boundaries(&self) -> (usize, usize) {
+        let (mut urgent, mut ready) = (0, 0);
         let mut fence = self.fence;
-        let mut best = 0;
+        let mut spans = Spans::default();
         let mut start = 0;
-        let mut at_line_start = self.line_start;
-        while let Some(nl) = text[start..].find('\n') {
-            let end = start + nl + 1;
-            let line = &text[start..end - 1];
-            let fence_line = at_line_start && is_fence(line);
-            if fence {
-                // Stream fenced code blocks line-by-line as each complete line arrives so long
-                // code blocks don't freeze the screen waiting for the closing fence.
-                if fence_line {
-                    fence = false;
+        for line in self.pending.split_inclusive('\n') {
+            let end = start + line.len();
+            let at_start = start > 0 || self.line_start;
+            let marker = at_start && is_fence(line);
+            let table = at_start && line.trim_start().starts_with('|');
+            if fence || marker || table {
+                // These rows can contain spaces and sentence punctuation too.
+                if !line.ends_with('\n') {
+                    break;
                 }
-                best = end;
-            } else if fence_line {
-                fence = true;
-                best = end;
+                fence ^= marker;
+                spans = Spans::default();
+                urgent = end;
+                ready = end;
             } else {
-                for s in sentence_ends(line) {
-                    if balanced(&text[best..start + s]) {
-                        best = start + s;
-                    }
+                let (sentence, word) = spans.scan(line, at_start);
+                if sentence > 0 {
+                    urgent = start + sentence;
                 }
-                // Emphasis never spans a blank line, so a paragraph break always commits.
-                if line.trim().is_empty() || balanced(&text[best..end]) {
-                    best = end;
+                if word > 0 {
+                    ready = start + word;
                 }
             }
             start = end;
-            at_line_start = true;
         }
-        if !fence {
-            for s in sentence_ends(&text[start..]) {
-                if balanced(&text[best..start + s]) {
-                    best = start + s;
+        (urgent, ready)
+    }
+}
+
+#[derive(Default)]
+struct Spans {
+    code: bool,
+    bold: bool,
+    label: usize,
+    url: usize,
+}
+
+impl Spans {
+    /// Scan the remaining prose, carrying unclosed spans across soft line breaks.
+    fn scan(&mut self, line: &str, at_start: bool) -> (usize, usize) {
+        let mut chars = line.char_indices().peekable();
+        let mut content = false;
+        let (mut sentence, mut word) = (0, 0);
+        while let Some((i, c)) = chars.next() {
+            if c.is_whitespace() {
+                // A paragraph break always ends a span, even if markup was malformed.
+                if c == '\n' && (!content || self.closed()) {
+                    *self = Self::default();
+                    return (line.len(), line.len());
                 }
+                if !content || !self.closed() {
+                    continue;
+                }
+                let before = &line[..i];
+                if at_start && word == 0 && bare_marker(before) {
+                    continue;
+                }
+                word = i + c.len_utf8();
+                if c == ' ' && sentence_end(before) {
+                    sentence = word;
+                }
+                continue;
+            }
+            content = true;
+            match c {
+                '`' => self.code = !self.code,
+                _ if self.code => (),
+                '\\' => {
+                    chars.next_if(|&(_, next)| next.is_ascii_punctuation());
+                }
+                '*' if chars.next_if(|&(_, next)| next == '*').is_some() => {
+                    self.bold = !self.bold;
+                }
+                '[' => self.label += 1,
+                ']' if self.label > 0 => {
+                    self.label -= 1;
+                    if chars.next_if(|&(_, next)| next == '(').is_some() {
+                        self.url += 1;
+                    }
+                }
+                '(' if self.url > 0 => self.url += 1,
+                ')' if self.url > 0 => self.url -= 1,
+                _ => (),
             }
         }
-        (best, fence)
+        (sentence, word)
+    }
+
+    fn closed(&self) -> bool {
+        !self.code && !self.bold && self.label == 0 && self.url == 0
     }
 }
 
@@ -162,37 +188,24 @@ fn is_fence(line: &str) -> bool {
     t.starts_with("```") || t.starts_with("~~~")
 }
 
-/// No unclosed inline code or bold span.
-fn balanced(s: &str) -> bool {
-    s.matches('`').count() % 2 == 0 && s.matches("**").count() % 2 == 0
+fn bare_marker(before: &str) -> bool {
+    let s = before.trim();
+    matches!(
+        s,
+        "*" | "-" | "+" | ">" | "#" | "##" | "###" | "####" | "#####" | "######"
+    ) || s
+        .strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// Byte offsets just past `. `, `! ` or `? ` (and any closing quotes or brackets) that end a
-/// sentence. The following space is included so the next chunk doesn't start with one.
-fn sentence_ends(line: &str) -> Vec<usize> {
-    let bytes = line.as_bytes();
-    let mut ends = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if !matches!(c, b'.' | b'!' | b'?') {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        while j < bytes.len() && matches!(bytes[j], b'.' | b'!' | b'?') {
-            j += 1;
-        }
-        while j < bytes.len() && matches!(bytes[j], b')' | b']' | b'"' | b'\'' | b'*' | b'_' | b'`')
-        {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j] == b' ' && (c != b'.' || !abbreviation(&line[..i])) {
-            ends.push(j + 1);
-        }
-        i = j;
+fn sentence_end(before: &str) -> bool {
+    let s = before.trim_end_matches([')', ']', '"', '\'', '*', '_', '`']);
+    let stem = s.trim_end_matches(['.', '!', '?']);
+    match s.as_bytes().get(stem.len()) {
+        Some(b'.') => !abbreviation(stem),
+        Some(_) => true,
+        None => false,
     }
-    ends
 }
 
 /// The word before a period makes it a non-boundary: `e.g.`, `Dr.`, `J.`, or a list number.
@@ -223,7 +236,7 @@ mod tests {
     fn commits_whole_sentences() {
         let mut c = Chunker::default();
         let out = feed(&mut c, &["Hel", "lo there", ". How", " are", " you? I'm"]);
-        assert_eq!(out, ["Hello there. ", "How are you? "]);
+        assert_eq!(out, ["Hello ", "there. ", "How are you? "]);
         assert_eq!(c.flush(), "I'm");
     }
 
@@ -235,9 +248,12 @@ mod tests {
             ["Use e.g. this or Dr. Who. "]
         );
         let mut c = Chunker::default();
-        assert!(feed(&mut c, &["Version 1.5 is out", " and 2. "]).is_empty());
+        assert_eq!(
+            feed(&mut c, &["Version 1.5 is out", " and 2. "]),
+            ["Version 1.5 is "]
+        );
         let mut c = Chunker::default();
-        assert!(feed(&mut c, &["See J. "]).is_empty());
+        assert_eq!(feed(&mut c, &["See ", "J. "]), ["See "]);
     }
 
     #[test]
@@ -245,8 +261,11 @@ mod tests {
         let mut c = Chunker::default();
         assert_eq!(feed(&mut c, &["- one\n- t"]), ["- one\n"]);
         let mut c = Chunker::default();
-        assert!(feed(&mut c, &["Run `cargo. test` now"]).is_empty());
-        assert_eq!(feed(&mut c, &[". Next"]), ["Run `cargo. test` now. "]);
+        assert_eq!(
+            feed(&mut c, &["Run `cargo. test` now"]),
+            ["Run `cargo. test` "]
+        );
+        assert_eq!(feed(&mut c, &[". Next"]), ["now. "]);
         let mut c = Chunker::default();
         assert!(feed(&mut c, &["**Bold. still\n"]).is_empty());
         assert_eq!(
@@ -284,36 +303,93 @@ mod tests {
     }
 
     #[test]
-    fn plain_phrases_arrive_early_but_markdown_waits() {
+    fn first_word_and_spaced_tokens_do_not_wait_for_a_timer() {
         let t = Instant::now();
         let mut c = Chunker::default();
-        c.push("Here is the first pa", t);
-        assert_eq!(c.deadline(), Some(t + PHRASE));
-        assert_eq!(c.tick(t + PHRASE).as_deref(), Some("Here is the first "));
-        assert_eq!(c.push("rt. Next", t + PHRASE).as_deref(), Some("part. "));
-        assert_eq!(c.flush(), "Next");
-        for input in ["See [the docs", "| Name | Time", "```rs", "**Hello there"] {
-            c.push(input, t);
-            assert!(c.tick(t + PHRASE).is_none());
-            assert_eq!(c.flush(), input);
-        }
-        // Already-balanced inline code still streams at smooth phrase cadence.
-        c.push("Check `foo` and bar", t);
-        assert_eq!(c.tick(t + PHRASE).as_deref(), Some("Check `foo` and "));
-        assert_eq!(c.flush(), "bar");
+        assert!(c.push("Hel", t).is_none());
+        assert_eq!(c.deadline(), None);
+        assert_eq!(c.push("lo wor", t).as_deref(), Some("Hello "));
+        assert_eq!(c.deadline(), None);
+        let later = t + Duration::from_secs(2);
+        assert_eq!(c.push("ld ", later).as_deref(), Some("world "));
+        assert_eq!(c.flush(), "");
+        assert_eq!(c.push("First ", later).as_deref(), Some("First "));
     }
 
     #[test]
-    fn stalls_flush_whole_words() {
+    fn bursts_share_a_frame_without_sliding_the_deadline() {
         let mut c = Chunker::default();
-        let t0 = Instant::now();
-        assert!(c.push("a long run on sentence with no end", t0).is_none());
-        assert!(c.tick(t0 + PHRASE / 2).is_none());
+        let t = Instant::now();
+        assert_eq!(c.push("First ", t).as_deref(), Some("First "));
+        assert!(c.push("second ", t).is_none());
+        assert!(c.push("third part", t + PHRASE / 2).is_none());
+        assert_eq!(c.deadline(), Some(t + PHRASE));
+        assert!(c.tick(t + PHRASE / 2).is_none());
+        assert_eq!(c.tick(t + PHRASE).as_deref(), Some("second third "));
+        assert_eq!(c.deadline(), None);
         assert_eq!(
-            c.tick(t0 + STALL).as_deref(),
-            Some("a long run on sentence with no ")
+            c.push("ial. Next word", t + PHRASE).as_deref(),
+            Some("partial. ")
         );
-        assert_eq!(c.flush(), "end");
+        assert_eq!(c.tick(t + 2 * PHRASE).as_deref(), Some("Next "));
+        assert_eq!(c.flush(), "word");
+    }
+
+    #[test]
+    fn only_the_open_construct_waits() {
+        let t = Instant::now();
+        let mut c = Chunker::default();
+        for span in [
+            "**hello there",
+            "`some code",
+            "[the docs. here",
+            "[a link](a url",
+        ] {
+            assert_eq!(c.push(&format!("Look {span}"), t).as_deref(), Some("Look "));
+            assert_eq!(c.deadline(), None);
+            assert!(c.tick(t + Duration::from_secs(2)).is_none());
+            assert_eq!(c.flush(), span);
+        }
+        for input in [
+            "| Name. | Time",
+            "```rs ",
+            "~~~rs ",
+            "1. ",
+            "- ",
+            "### ",
+            "  ",
+        ] {
+            assert!(c.push(input, t).is_none());
+            assert_eq!(c.deadline(), None);
+            assert_eq!(c.flush(), input);
+        }
+        assert_eq!(
+            c.push("[a link](url) then ", t).as_deref(),
+            Some("[a link](url) then ")
+        );
+    }
+
+    #[test]
+    fn arbitrary_splits_preserve_utf8_and_order() {
+        let text = "café ☕\u{2003}**two words** [the docs](url)\n```rs\nlet x = 1;\n```\nDone.";
+        for delay in [Duration::ZERO, PHRASE / 3, PHRASE * 2] {
+            let mut c = Chunker::default();
+            let mut now = Instant::now();
+            let mut out = String::new();
+            for ch in text.chars() {
+                if let Some(chunk) = c.push(&ch.to_string(), now) {
+                    out.push_str(&chunk);
+                }
+                now += delay;
+            }
+            out.push_str(&c.flush());
+            assert_eq!(out, text);
+        }
+    }
+
+    #[test]
+    fn incomplete_fence_lines_wait() {
+        let t0 = Instant::now();
         // Inside a fence, complete lines stream immediately while partial lines wait.
         let mut c = Chunker::default();
         assert_eq!(

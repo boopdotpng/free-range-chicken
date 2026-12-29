@@ -183,12 +183,17 @@ fn prose_commits_by_sentence_and_flushes_before_tools() {
     s.begin_turn(t0);
     s.apply_at(&ev(text("Checking the wor")), t0);
     assert_eq!(s.turn.as_ref().unwrap().shown, Phase::Writing);
-    assert!(s.items.is_empty(), "half a sentence is held");
+    assert_eq!(labels(&s), ["A: Checking the "], "only the partial word is held");
+    let first = s.prose_rev().unwrap();
     s.apply_at(&ev(text("kspace. Then")), t0);
     assert_eq!(labels(&s), ["A: Checking the workspace. "]);
+    let second = s.prose_rev().unwrap();
+    assert_ne!(first, second);
     s.apply_at(&ev(text(" more words")), t0);
+    assert_eq!(s.prose_rev(), Some(second));
     assert!(s.deadline().is_some());
     assert!(s.tick(t0 + Duration::from_secs(3)));
+    assert_ne!(s.prose_rev(), Some(second));
     assert_eq!(labels(&s), ["A: Checking the workspace. Then more "]);
     s.apply_at(&ev(call("c1", "read")), t0);
     assert_eq!(s.items.len(), 2);

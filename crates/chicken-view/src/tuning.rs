@@ -31,7 +31,7 @@ pub fn spinner(elapsed: Duration) -> char {
 pub const JOB_GLYPH: char = '~';
 
 /// Newly committed prose warms up to full ink over this long.
-pub const INK_FADE: Duration = Duration::from_millis(420);
+pub const INK_FADE: Duration = Duration::from_millis(120);
 /// A finished stretch's receipt glows, then cools to its resting color.
 pub const RECEIPT_GLOW: Duration = Duration::from_millis(900);
 

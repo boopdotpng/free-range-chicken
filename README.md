@@ -11,6 +11,8 @@ This is my attempt at fixing it. We treat your models like free range chickens o
 
 **Backend first.** The fullscreen terminal client is an early prototype. [Harness design](docs/design.md) pairs the audit findings with the decisions they informed and the tests we use to check them.
 
+[Performance audit](docs/performance.md) · `uv run scripts/perf.py` benchmarks startup, shutdown, terminal input, streaming, audio, tools and local WebSockets without inference.
+
 ## try it
 
 From a trusted project, run `cargo run -p chicken-cli -- --no-mcp` in this workspace. Use `--demo` for an offline scripted turn, `status` to check ChatGPT credentials, or `login` to sign in. Pass a quoted prompt for one-shot output instead of fullscreen chat.

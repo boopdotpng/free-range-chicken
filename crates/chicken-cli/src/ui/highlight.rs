@@ -3,15 +3,15 @@
 //! code renders in the plain code color rather than blocking a frame. Results are cached per
 //! block, so streaming more prose doesn't re-highlight earlier code.
 use ratatui::style::{Color, Modifier, Style};
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::OnceLock;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-pub(crate) struct Assets {
+struct Assets {
     syntaxes: SyntaxSet,
     dark: Theme,
     light: Theme,
@@ -21,8 +21,25 @@ pub(crate) struct Assets {
 pub type Highlighted = Vec<Vec<(Style, String)>>;
 
 static ASSETS: OnceLock<Assets> = OnceLock::new();
-/// Highlighted code by hash of (is_light, language, code).
-static CACHE: OnceLock<Mutex<HashMap<u64, Highlighted>>> = OnceLock::new();
+
+// A streaming fence grows a line at a time. Keep its parser and replace the
+// previous prefix instead of retaining a quadratic number of styled spans.
+struct Block {
+    light: bool,
+    token: String,
+    code: String,
+    styled: Highlighted,
+    // Lean uses its own highlighter instead of Syntect.
+    parser: Option<HighlightLines<'static>>,
+}
+
+// Only the UI thread renders. Bound both the number of parsers and the total
+// source bytes they cover, including blocks from earlier conversations.
+const MAX_BLOCKS: usize = 32;
+const MAX_SOURCE: usize = 256 * 1024;
+thread_local! {
+    static CACHE: RefCell<VecDeque<Block>> = const { RefCell::new(VecDeque::new()) };
+}
 
 pub fn preload() {
     std::thread::spawn(|| {
@@ -30,7 +47,12 @@ pub fn preload() {
     });
 }
 
-pub(crate) fn load_assets() -> &'static Assets {
+#[cfg(test)]
+pub(crate) fn preload_sync() {
+    load_assets();
+}
+
+fn load_assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let mut themes = ThemeSet::load_defaults();
         let dark = themes
@@ -54,37 +76,81 @@ pub(crate) fn load_assets() -> &'static Assets {
 pub fn highlight(lang: &str, code: &str) -> Option<Highlighted> {
     let light = super::theme::is_light();
     let token = lang.split([',', ' ', '{']).next().unwrap_or("").trim();
-    let mut h = DefaultHasher::new();
-    (light, token, code).hash(&mut h);
-    let key = h.finish();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().ok()?.get(&key) {
-        return Some(hit.clone());
+    let cached = CACHE.with_borrow_mut(|cache| {
+        // Never resume after a partial line: new bytes can change its tokenization.
+        let idx = cache.iter().rposition(|b| {
+            b.light == light
+                && b.token == token
+                && (b.code == code || (b.code.ends_with('\n') && code.starts_with(&b.code)))
+        })?;
+        cache.remove(idx)
+    });
+    let mut block = if let Some(block) = cached {
+        block
+    } else {
+        let parser = if matches!(token.to_ascii_lowercase().as_str(), "lean" | "lean4") {
+            None
+        } else {
+            let assets = ASSETS.get()?;
+            let syntax = assets
+                .syntaxes
+                .find_syntax_by_token(token)
+                .or_else(|| assets.syntaxes.find_syntax_by_extension(alias(token)))?;
+            let theme = if light { &assets.light } else { &assets.dark };
+            Some(HighlightLines::new(syntax, theme))
+        };
+        Block {
+            light,
+            token: token.to_owned(),
+            code: String::new(),
+            styled: Vec::new(),
+            parser,
+        }
+    };
+    let suffix = &code[block.code.len()..];
+    if !suffix.is_empty() {
+        match &mut block.parser {
+            Some(parser) => {
+                append_lines(&mut block.styled, parser, suffix, &ASSETS.get()?.syntaxes)?
+            }
+            None => block.styled = highlight_lean(code, light),
+        }
+        block.code.push_str(suffix);
     }
-    if matches!(token.to_ascii_lowercase().as_str(), "lean" | "lean4") {
-        let out = highlight_lean(code, light);
-        cache.lock().ok()?.insert(key, out.clone());
-        return Some(out);
+    if code.len() + token.len() > MAX_SOURCE {
+        return Some(block.styled);
     }
-    let assets = ASSETS.get()?;
-    let syntax = assets
-        .syntaxes
-        .find_syntax_by_token(token)
-        .or_else(|| assets.syntaxes.find_syntax_by_extension(alias(token)))?;
-    let theme = if light { &assets.light } else { &assets.dark };
-    let mut lines = HighlightLines::new(syntax, theme);
-    let mut out = Vec::new();
+    let styled = block.styled.clone();
+    CACHE.with_borrow_mut(|cache| {
+        let mut bytes = code.len()
+            + token.len()
+            + cache
+                .iter()
+                .map(|b| b.code.len() + b.token.len())
+                .sum::<usize>();
+        while cache.len() >= MAX_BLOCKS || bytes > MAX_SOURCE {
+            let evicted = cache.pop_front().unwrap();
+            bytes -= evicted.code.len() + evicted.token.len();
+        }
+        cache.push_back(block);
+    });
+    Some(styled)
+}
+
+fn append_lines(
+    out: &mut Highlighted,
+    parser: &mut HighlightLines<'_>,
+    code: &str,
+    syntaxes: &SyntaxSet,
+) -> Option<()> {
     for line in LinesWithEndings::from(code) {
-        let ranges = lines.highlight_line(line, &assets.syntaxes).ok()?;
+        let ranges = parser.highlight_line(line, syntaxes).ok()?;
         out.push(
             ranges
                 .into_iter()
                 .map(|(s, text)| {
-                    let mut style = Style::new().fg(Color::Rgb(
-                        s.foreground.r,
-                        s.foreground.g,
-                        s.foreground.b,
-                    ));
+                    let mut style =
+                        Style::new().fg(Color::Rgb(s.foreground.r, s.foreground.g, s.foreground.b));
                     if s.font_style.contains(FontStyle::BOLD) {
                         style = style.add_modifier(Modifier::BOLD);
                     }
@@ -96,8 +162,7 @@ pub fn highlight(lang: &str, code: &str) -> Option<Highlighted> {
                 .collect(),
         );
     }
-    cache.lock().ok()?.insert(key, out.clone());
-    Some(out)
+    Some(())
 }
 
 /// Fence names whose common markdown tag differs from syntect/two-face's token.
@@ -412,6 +477,38 @@ fn is_lean_keyword(w: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growing_fence_matches_full_parse_and_replaces_prefixes() {
+        load_assets();
+        CACHE.with_borrow_mut(VecDeque::clear);
+        let mut code = String::new();
+        for line in ["/* comment\n", "still a comment */\n", "let x = 42;\n"] {
+            code.push_str(line);
+            highlight("rust", &code).unwrap();
+        }
+        assert_eq!(CACHE.with_borrow(VecDeque::len), 1);
+        let incremental = highlight("rust", &code).unwrap();
+        CACHE.with_borrow_mut(VecDeque::clear);
+        assert_eq!(incremental, highlight("rust", &code).unwrap());
+        highlight("rust", "le").unwrap();
+        let completed = highlight("rust", "let x = 2;").unwrap();
+        CACHE.with_borrow_mut(VecDeque::clear);
+        assert_eq!(completed, highlight("rust", "let x = 2;").unwrap());
+    }
+
+    #[test]
+    fn cache_evicts_old_blocks_and_bounds_source_bytes() {
+        CACHE.with_borrow_mut(VecDeque::clear);
+        for n in 0..MAX_BLOCKS + 1 {
+            highlight("lean", &format!("-- {n}\n")).unwrap();
+        }
+        assert_eq!(CACHE.with_borrow(VecDeque::len), MAX_BLOCKS);
+        for ch in ["a", "b"] {
+            highlight("lean", &format!("-- {}", ch.repeat(MAX_SOURCE / 2))).unwrap();
+        }
+        assert_eq!(CACHE.with_borrow(VecDeque::len), 1);
+    }
 
     #[test]
     fn highlights_lean4_keywords_types_and_commands() {

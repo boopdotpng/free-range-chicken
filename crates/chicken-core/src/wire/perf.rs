@@ -13,17 +13,35 @@ async fn perf_websocket() {
     let mut deltas = vec![];
     let client = CodexWireClient::new(reqwest::Client::new());
     let cfg = RequestConfig {
-        model: "offline".into(), effort: ReasoningEffort::High,
-        summary_mode: ReasoningSummaryMode::Off, fast_tier: false,
-        session_id: "bench".into(), tools: vec![],
+        model: "offline".into(),
+        effort: ReasoningEffort::High,
+        summary_mode: ReasoningSummaryMode::Off,
+        fast_tier: false,
+        session_id: "bench".into(),
+        tools: vec![],
     };
     *client.session_id.lock().await = Some(cfg.session_id.clone());
     // Invalid headers also prevent any outbound request on an unexpected fallback.
-    let creds = AuthCredentials { access_token: "\n".into(), account_id: "\n".into(), plan_type: None };
-    let mut history = vec![HistoryItem::Developer { text: "x".repeat(1024) }; 1024];
-    history.push(HistoryItem::Developer { text: "tail".into() });
+    let creds = AuthCredentials {
+        access_token: "\n".into(),
+        account_id: "\n".into(),
+        plan_type: None,
+    };
+    let mut history = vec![
+        HistoryItem::Developer {
+            text: "x".repeat(1024)
+        };
+        1024
+    ];
+    history.push(HistoryItem::Developer {
+        text: "tail".into(),
+    });
     for _ in 0..300 {
-        let accept = async { accept_async(server.accept().await.unwrap().0).await.unwrap() };
+        let accept = async {
+            accept_async(server.accept().await.unwrap().0)
+                .await
+                .unwrap()
+        };
         let t = Instant::now();
         let (socket, mut peer) = tokio::join!(connect_async(&url), accept);
         let (mut stream, _) = socket.unwrap();
@@ -35,7 +53,11 @@ async fn perf_websocket() {
                     assert_eq!(body["previous_response_id"], "prev");
                     assert_eq!(body["input"].as_array().unwrap().len(), 1);
                     assert_eq!(body["input"][0]["content"][0]["text"], "tail");
-                    peer.send(WsMessage::text(r#"{"type":"response.completed","response":{"id":"next"}}"#)).await.unwrap();
+                    peer.send(WsMessage::text(
+                        r#"{"type":"response.completed","response":{"id":"next"}}"#,
+                    ))
+                    .await
+                    .unwrap();
                     return;
                 }
             }
@@ -45,14 +67,19 @@ async fn perf_websocket() {
         assert!(answers_ping(&mut stream).await);
         pings.push(t.elapsed().as_nanos());
         *client.ws.lock().await = Some(WsState {
-            stream, connected_at: Instant::now(), last_response_id: Some("prev".into()),
+            stream,
+            connected_at: Instant::now(),
+            last_response_id: Some("prev".into()),
             last_input_len: history.len() - 1,
             last_static_fingerprint: CodexWireClient::static_fingerprint(&cfg),
         });
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_cancel, rx) = watch::channel(false);
         let t = Instant::now();
-        let turn = client.stream_turn(&creds, &cfg, &history, tx, rx).await.unwrap();
+        let turn = client
+            .stream_turn(&creds, &cfg, &history, tx, rx)
+            .await
+            .unwrap();
         deltas.push(t.elapsed().as_nanos());
         assert_eq!(turn.response_id.as_deref(), Some("next"));
         reply.await.unwrap();
