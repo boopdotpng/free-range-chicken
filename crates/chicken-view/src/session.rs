@@ -118,10 +118,9 @@ impl Turn {
     fn enter(&mut self, phase: Phase, now: Instant) {
         let prev = self.phase;
         self.phase = phase;
-        // Advance immediately when real work starts (a tool begins running, a new call starts
-        // after another call, or compaction blocks) so the label never contradicts what's already
-        // executing on screen. Still hold brief Thinking/Waiting bursts to prevent flicker.
-        let immediate = matches!(phase, Phase::Running(_) | Phase::Compacting)
+        // Advance immediately when prose or execution starts so the label never contradicts
+        // visible output. Still hold brief Thinking/Waiting bursts to prevent flicker.
+        let immediate = matches!(phase, Phase::Writing | Phase::Running(_) | Phase::Compacting)
             || (matches!(prev, Phase::Calling(_)) && matches!(phase, Phase::Calling(_)));
         if immediate && self.shown != phase {
             self.shown = phase;
@@ -330,8 +329,97 @@ pub struct Session {
     message_args: HashMap<String, String>,
     /// Bounded prefix of streamed arguments per call, to peek at targets while writing.
     call_args: HashMap<String, String>,
+    /// Streaming `+`/`−` line counters for in-progress `edit` patches and `bash` heredocs.
+    patch_counters: HashMap<String, PatchCounter>,
     /// Messages this thread sent to its parent, for the parent's timeline.
     to_parent: Vec<String>,
+}
+
+/// Incremental line-level `+`/`−` counter for streaming `edit` patches and `bash` heredocs.
+#[derive(Clone, Debug, Default)]
+struct PatchCounter {
+    line_buf: String,
+    line_done: bool,
+    added: usize,
+    removed: usize,
+    files: Vec<String>,
+    /// For JSON-escaped `bash` heredocs: saw trailing backslash at end of previous delta.
+    json_esc: bool,
+    /// Number of `\n` escapes seen in a `bash` heredoc command string.
+    heredoc_lines: usize,
+}
+
+impl PatchCounter {
+    /// Feed a chunk of freeform `edit` patch text. Returns the latest file label if updated.
+    fn push_patch(&mut self, delta: &str) -> Option<String> {
+        let mut latest_label = None;
+        for ch in delta.chars() {
+            if ch == '\n' {
+                if let Some(rest) = self.line_buf.strip_prefix("*** ")
+                    && let Some((_, path)) = rest.split_once(" File: ")
+                {
+                    let name = activity::file_name(path);
+                    if !name.is_empty() {
+                        if !self.files.contains(&name) {
+                            self.files.push(name.clone());
+                        }
+                        latest_label = Some(if self.files.len() > 1 {
+                            format!("{name} +{}", self.files.len() - 1)
+                        } else {
+                            name
+                        });
+                    }
+                } else if self.line_buf.starts_with('+') && !self.line_buf.starts_with("+++") {
+                    self.added += 1;
+                } else if self.line_buf.starts_with('-') && !self.line_buf.starts_with("---") {
+                    self.removed += 1;
+                }
+                self.line_buf.clear();
+                self.line_done = false;
+            } else if !self.line_done {
+                if self.line_buf.len() < 160 {
+                    self.line_buf.push(ch);
+                } else {
+                    self.line_done = true;
+                }
+            }
+        }
+        latest_label
+    }
+
+    /// Feed a chunk of JSON-encoded `bash` heredoc input; counts `\n` line breaks after the
+    /// header line as added lines.
+    fn push_heredoc_json(&mut self, delta: &str) {
+        for ch in delta.chars() {
+            if self.json_esc {
+                if ch == 'n' {
+                    self.heredoc_lines += 1;
+                    // First newline ends the `cat > file <<'EOF'` header; subsequent ones are body.
+                    if self.heredoc_lines > 1 {
+                        self.added = self.heredoc_lines - 1;
+                    }
+                }
+                self.json_esc = false;
+            } else if ch == '\\' {
+                self.json_esc = true;
+            }
+        }
+    }
+
+    fn diffstat(&self) -> Option<(usize, usize)> {
+        (self.added > 0 || self.removed > 0).then_some((self.added, self.removed))
+    }
+}
+
+fn is_image_path(path: &str) -> bool {
+    matches!(
+        std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
 }
 
 impl Session {
@@ -400,32 +488,52 @@ impl Session {
                 if let Some(args) = self.message_args.get_mut(call_id) {
                     args.push_str(delta);
                 }
-                let peeked = if let Some(buf) = self.call_args.get_mut(call_id) {
-                    if buf.len() < 1024 {
-                        let room = 1024 - buf.len();
-                        let take = delta
-                            .char_indices()
-                            .take_while(|(i, _)| *i < room)
-                            .last()
-                            .map(|(i, c)| i + c.len_utf8())
-                            .unwrap_or(0);
-                        buf.push_str(&delta[..take]);
-                    }
-                    Some(buf.clone())
-                } else {
-                    None
-                };
+                // Once the prefix is full, just advance the counter. Don't keep cloning
+                // and parsing the same first kilobyte throughout a long edit.
+                let peeked = self.call_args.get_mut(call_id).filter(|s| s.len() < 1024).map(|buf| {
+                    let take = delta.ceil_char_boundary(1024 - buf.len());
+                    buf.push_str(&delta[..take]);
+                    buf.clone()
+                });
                 if let Some(&at) = self.calls.get(call_id) {
-                    let step = self.step(at);
-                    step.written += delta.len();
-                    if step.preview_target.is_none()
-                        && let Some(buf) = peeked
-                        && let Some((kind, target)) = activity::peek_input(&step.tool, &buf)
-                    {
-                        if let Some(k) = kind {
-                            step.base = k;
+                    let (tool_name, is_edit_tool) = {
+                        let step = self.step(at);
+                        step.written += delta.len();
+                        // JS and shell previews can grow from a program name to a full target.
+                        if let Some(buf) = peeked
+                            && let Some((kind, target)) = activity::peek_input(&step.tool, &buf)
+                        {
+                            if let Some(k) = kind {
+                                step.base = k;
+                            }
+                            step.preview_target = Some(target);
                         }
-                        step.preview_target = Some(target);
+                        let is_edit_tool = matches!(
+                            step.tool.as_str(),
+                            "edit" | "apply_patch" | "patch"
+                        );
+                        (step.tool.clone(), is_edit_tool)
+                    };
+                    let is_bash_heredoc = matches!(tool_name.as_str(), "bash" | "shell" | "exec")
+                        && self.step(at).base == StepKind::Edit;
+                    if is_edit_tool {
+                        let counter = self.patch_counters.entry(call_id.clone()).or_default();
+                        let file_label = counter.push_patch(delta);
+                        let diffstat = counter.diffstat();
+                        let step = self.step(at);
+                        if let Some(lbl) = file_label {
+                            step.preview_target = Some(lbl);
+                        }
+                        if diffstat.is_some() {
+                            step.live_diffstat = diffstat;
+                        }
+                    } else if is_bash_heredoc {
+                        let counter = self.patch_counters.entry(call_id.clone()).or_default();
+                        counter.push_heredoc_json(delta);
+                        let diffstat = counter.diffstat();
+                        if diffstat.is_some() {
+                            self.step(at).live_diffstat = diffstat;
+                        }
                     }
                     self.touch(at.0);
                 }
@@ -473,6 +581,7 @@ impl Session {
                 }
                 let kind = StepKind::from_activity(*category, "");
                 let step = self.step(at);
+                step.live_tail.clear();
                 let message = step.base == StepKind::Message;
                 let mark = if *ok { "" } else { "! " };
                 step.details
@@ -500,6 +609,7 @@ impl Session {
                 }
                 if let Some(cid) = call_id {
                     self.call_args.remove(cid);
+                    self.patch_counters.remove(cid);
                 }
                 self.touch(at.0);
                 let said = (message && *ok && !nested)
@@ -508,6 +618,22 @@ impl Session {
                     .and_then(|args| parse_message(&args));
                 if let Some((to, text)) = said {
                     self.message_sent(at, to, text);
+                }
+            }
+            ToolOutputTail {
+                activity_id,
+                call_id,
+                lines,
+            } => {
+                let target_at = self
+                    .activities
+                    .get(activity_id)
+                    .map(|(at, _)| *at)
+                    .or_else(|| call_id.as_ref().and_then(|c| self.calls.get(c).copied()));
+                if let Some(at) = target_at {
+                    let step = self.step(at);
+                    step.live_tail = lines.clone();
+                    self.touch(at.0);
                 }
             }
             CodeBlockExecuted {
@@ -557,6 +683,9 @@ impl Session {
             Subagent { activity_id, event } => self.subagent(activity_id, event, now),
             ImageDisplayed { image, caption } => {
                 self.flush_prose(now);
+                // Close any open stretch first so standalone images stay in chronological
+                // order and scroll up instead of pinning beneath a growing stretch.
+                self.close_stretch(now);
                 let path = PathBuf::from(&image.path);
                 self.push(
                     Block::Image(ImageRef {
@@ -795,6 +924,9 @@ impl Session {
         };
         let step = self.step(at);
         if nested {
+            // The first nested operation proves that the program has started executing.
+            step.outcome = Outcome::Running;
+            step.run_started.get_or_insert(now);
             step.ops.push(shown_kind);
         } else {
             // A command that only searches or reads counts as that.
@@ -806,6 +938,12 @@ impl Session {
         }
         if !shown.is_empty() && kind != StepKind::Agent {
             step.targets.push(shown);
+        }
+        if kind == StepKind::Read
+            && let Some(raw) = target.as_deref()
+            && is_image_path(raw)
+        {
+            step.image_path = Some(PathBuf::from(raw));
         }
         if kind == StepKind::Agent {
             step.agent = Some(activity_id.to_owned());

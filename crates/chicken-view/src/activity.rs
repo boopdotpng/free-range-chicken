@@ -253,10 +253,53 @@ fn redirect_write_target(words: &[&str], program: &str) -> Option<String> {
     None
 }
 
+/// Return the first command before a single unquoted pipe `|` (ignoring `||` and pipes inside
+/// quotes or `$(...)`), so both `cat a.rs | head` and `cat a.rs|head` keep `a.rs` clean.
+fn first_pipe_segment(seg: &str) -> &str {
+    let bytes = seg.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 => {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    continue;
+                }
+                return seg[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    seg
+}
+
 /// Classify a single shell segment. Returns `(kind, target, is_boilerplate)`.
 fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
-    // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`).
-    let primary = seg.split(" | ").next().unwrap_or(seg);
+    // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`
+    // or `cat activity.rs|head`).
+    let primary = first_pipe_segment(seg);
     let words = strip_shell_keywords(shell_words(primary));
     let &raw_prog = words.first()?;
     if matches!(
@@ -343,14 +386,26 @@ fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
 /// boilerplate (`cd`, `export`, `VAR=...`, `sleep`, `mktemp`, `echo`) to surface the
 /// substantive command.
 pub fn classify_command(command: &str) -> (StepKind, String) {
+    // Unwrap a single outer subshell `(cd foo && cargo test)` so inner segments are visible.
+    let trimmed = command.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
     let mut best: Option<(StepKind, String)> = None;
     let mut fallback: Option<(StepKind, String)> = None;
-    for seg in split_segments(command) {
+    for seg in split_segments(inner) {
         let Some((kind, target, boiler)) = classify_segment(seg) else {
             continue;
         };
         if boiler {
-            fallback.get_or_insert((kind, target));
+            // Never prefer `cd` / `export` boilerplate as a label when a command is really a
+            // compound shell script whose substantive command was wrapped; keep only non-cd
+            // fallbacks unless nothing else exists.
+            if target != "cd" {
+                fallback.get_or_insert((kind, target));
+            }
             continue;
         }
         // Prefer Edit or Run over Read/Search if a compound command does both
@@ -418,10 +473,8 @@ fn json_str_field(partial: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Extract the first complete line (or full value if single-line) of a JSON string field
-/// while it is still streaming. Lets `bash` heredocs like `cat > pair.py <<'PY'\n...` surface
-/// `edit pair.py` within milliseconds instead of waiting for 9 KB of file contents to finish.
-fn json_str_first_line(partial: &str, key: &str) -> Option<String> {
+/// First line of a streaming command, and whether the line (or JSON value) is complete.
+fn json_str_first_line(partial: &str, key: &str) -> Option<(String, bool)> {
     let needle = format!("\"{key}\"");
     let idx = partial.find(&needle)?;
     let rest = &partial[idx + needle.len()..];
@@ -437,7 +490,7 @@ fn json_str_first_line(partial: &str, key: &str) -> Option<String> {
         match bytes[i] {
             b'\\' if i + 1 < bytes.len() => {
                 match bytes[i + 1] {
-                    b'n' => return Some(out),
+                    b'n' => return Some((out, true)),
                     b't' => out.push('\t'),
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
@@ -445,12 +498,33 @@ fn json_str_first_line(partial: &str, key: &str) -> Option<String> {
                 }
                 i += 2;
             }
-            b'"' => return Some(out),
+            b'"' => return Some((out, true)),
             _ => {
                 let ch = rest[i..].chars().next()?;
                 out.push(ch);
                 i += ch.len_utf8();
             }
+        }
+    }
+    Some((out, false))
+}
+
+/// For a long single-line command we may spend seconds receiving flags and arguments.
+/// Show a known, complete program name, never an unfinished word or its arguments.
+fn draft_program(command: &str) -> Option<String> {
+    for segment in split_segments(command) {
+        let words = strip_shell_keywords(shell_words(segment));
+        let Some(&program) = words.first() else { continue };
+        if words.len() == 1 && command.ends_with(program) {
+            continue;
+        }
+        let name = file_name(program);
+        if SUBCOMMANDS.contains(&name.as_str())
+            || RUNNERS.contains(&name.as_str())
+            || SEARCHERS.contains(&name.as_str())
+            || READERS.contains(&name.as_str())
+        {
+            return Some(name);
         }
     }
     None
@@ -487,7 +561,11 @@ pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String
                 .map(|s| (None, s))
         }
         "bash" | "shell" | "exec" => {
-            let cmd = json_str_first_line(partial, "command")?;
+            let (cmd, complete) = json_str_first_line(partial, "command")?;
+            if !complete {
+                // Don't reclassify a partial command: `cat` may yet become a heredoc edit.
+                return draft_program(&cmd).map(|name| (None, name));
+            }
             let (kind, target) = classify_command(&cmd);
             (!target.is_empty()).then_some((Some(kind), target))
         }
@@ -688,6 +766,17 @@ mod tests {
             (StepKind::Run, "curl".into())
         );
         assert_eq!(c("ls"), (StepKind::Read, ".".into()));
+        // Unspaced pipes never leak into filenames, and outer subshells unwrap cleanly.
+        assert_eq!(
+            c("cat crates/chicken-view/src/activity.rs|head -n 20"),
+            (StepKind::Read, "activity.rs".into())
+        );
+        assert_eq!(
+            c("(cd /tmp/work && cargo test)"),
+            (StepKind::Run, "cargo test".into())
+        );
+        // Pure `cd` preamble without a recognized command shouldn't show `ran cd`.
+        assert_eq!(c("cd /tmp/work && [[ -f ok ]]"), (StepKind::Run, String::new()));
     }
 
     #[test]
@@ -704,6 +793,14 @@ mod tests {
         assert_eq!(
             peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/pat"),
             None
+        );
+        assert_eq!(
+            peek_input("bash", r#"{"command":"cd repo && carg"#),
+            None
+        );
+        assert_eq!(
+            peek_input("bash", r#"{"command":"cd repo && cargo test -p"#),
+            Some((None, "cargo".into()))
         );
         assert_eq!(
             peek_input_target("bash", r#"{"command":"cd repo && cargo test -p x"}"#),

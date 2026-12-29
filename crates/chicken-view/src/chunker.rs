@@ -1,10 +1,13 @@
 //! Commit buffer for streamed prose. Astra emits 10–20 tokens/s, so per-token painting shows
-//! half words and flickering Markdown. Text is held until a sentence, line or fenced block is
-//! complete, then committed in one piece; wrapping and styling run once per chunk.
+//! half words and flickering Markdown. Prefer sentences, lines and fenced blocks, but let
+//! plain prose through in short, whole-word phrases when a sentence takes a while.
 use std::time::{Duration, Instant};
 
-/// With no boundary for this long, commit whole words so run-on sentences still appear.
-pub const STALL: Duration = Duration::from_millis(2500);
+/// Smooth whole-word phrase cadence (~220 ms) when delimiters are balanced. Never delays
+/// an earlier sentence or line boundary.
+const PHRASE: Duration = Duration::from_millis(220);
+/// Give open/unbalanced Markdown spans more time to close before falling back.
+pub const STALL: Duration = Duration::from_millis(1200);
 
 const ABBREVIATIONS: [&str; 16] = [
     "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "cf", "approx", "fig", "no", "jr",
@@ -45,8 +48,7 @@ impl Chunker {
 
     /// Commit whole words (or whole code lines) once the stream has stalled.
     pub fn tick(&mut self, now: Instant) -> Option<String> {
-        let since = self.since?;
-        if self.pending.is_empty() || now.duration_since(since) < STALL {
+        if now < self.deadline()? {
             return None;
         }
         let end = if self.boundary().1 {
@@ -69,7 +71,19 @@ impl Chunker {
 
     /// When `tick` could next commit held text, so an idle frontend can sleep until then.
     pub fn deadline(&self) -> Option<Instant> {
-        self.since.filter(|_| !self.pending.is_empty()).map(|t| t + STALL)
+        let since = self.since?;
+        if self.pending.is_empty() {
+            return None;
+        }
+        // Only hold longer when an inline/table/link construct is genuinely unclosed; already-
+        // balanced inline code (`foo`) or **bold** can stream smoothly at phrase cadence.
+        let unclosed_link = self.pending.contains('[') && !self.pending.contains(')');
+        let table_or_fence_start = self.pending.trim_start().starts_with('|')
+            || self.pending.trim_start().starts_with("```")
+            || self.pending.trim_start().starts_with("~~~");
+        let waiting_markdown =
+            self.fence || !balanced(&self.pending) || unclosed_link || table_or_fence_start;
+        Some(since + if waiting_markdown { STALL } else { PHRASE })
     }
 
     /// Everything held, e.g. at TextDone or cancellation. The next message starts fresh.
@@ -109,13 +123,15 @@ impl Chunker {
             let line = &text[start..end - 1];
             let fence_line = at_line_start && is_fence(line);
             if fence {
-                // A code block appears whole, when its closing fence arrives.
+                // Stream fenced code blocks line-by-line as each complete line arrives so long
+                // code blocks don't freeze the screen waiting for the closing fence.
                 if fence_line {
                     fence = false;
-                    best = end;
                 }
+                best = end;
             } else if fence_line {
                 fence = true;
+                best = end;
             } else {
                 for s in sentence_ends(line) {
                     if balanced(&text[best..start + s]) {
@@ -240,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_arrive_whole() {
+    fn code_fences_stream_line_by_line() {
         let mut c = Chunker::default();
         let out = feed(
             &mut c,
@@ -253,8 +269,9 @@ mod tests {
         assert_eq!(
             out,
             [
-                "Look:\n",
-                "```rust\nfn main() {}\nlet x = 1. ;\n```\nDone. "
+                "Look:\n```rust\nfn main() {}\n",
+                "let x = 1. ;\n",
+                "```\nDone. "
             ]
         );
     }
@@ -267,24 +284,43 @@ mod tests {
     }
 
     #[test]
+    fn plain_phrases_arrive_early_but_markdown_waits() {
+        let t = Instant::now();
+        let mut c = Chunker::default();
+        c.push("Here is the first pa", t);
+        assert_eq!(c.deadline(), Some(t + PHRASE));
+        assert_eq!(c.tick(t + PHRASE).as_deref(), Some("Here is the first "));
+        assert_eq!(c.push("rt. Next", t + PHRASE).as_deref(), Some("part. "));
+        assert_eq!(c.flush(), "Next");
+        for input in ["See [the docs", "| Name | Time", "```rs", "**Hello there"] {
+            c.push(input, t);
+            assert!(c.tick(t + PHRASE).is_none());
+            assert_eq!(c.flush(), input);
+        }
+        // Already-balanced inline code still streams at smooth phrase cadence.
+        c.push("Check `foo` and bar", t);
+        assert_eq!(c.tick(t + PHRASE).as_deref(), Some("Check `foo` and "));
+        assert_eq!(c.flush(), "bar");
+    }
+
+    #[test]
     fn stalls_flush_whole_words() {
         let mut c = Chunker::default();
         let t0 = Instant::now();
         assert!(c.push("a long run on sentence with no end", t0).is_none());
-        assert!(c.tick(t0 + Duration::from_secs(1)).is_none());
+        assert!(c.tick(t0 + PHRASE / 2).is_none());
         assert_eq!(
             c.tick(t0 + STALL).as_deref(),
             Some("a long run on sentence with no ")
         );
         assert_eq!(c.flush(), "end");
-        // Inside a fence a stall shows complete code lines only.
+        // Inside a fence, complete lines stream immediately while partial lines wait.
         let mut c = Chunker::default();
-        assert!(c.push("```\nline one\nline t", t0).is_none());
-        assert_eq!(c.tick(t0 + STALL).as_deref(), Some("```\nline one\n"));
-        assert!(c.push("wo\n", t0 + STALL).is_none());
         assert_eq!(
-            c.push("```\n", t0 + STALL).as_deref(),
-            Some("line two\n```\n")
+            c.push("```\nline one\nline t", t0).as_deref(),
+            Some("```\nline one\n")
         );
+        assert!(c.push("wo\n", t0).as_deref() == Some("line two\n"));
+        assert_eq!(c.push("```\n", t0).as_deref(), Some("```\n"));
     }
 }

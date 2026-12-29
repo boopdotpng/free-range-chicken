@@ -1,6 +1,6 @@
 //! A thumbnail floating above the composer while the cursor touches an image chip, or a
 //! one-line summary for an audio chip.
-use super::theme::{CHIP, RULE};
+use super::theme::{chip, rule};
 use super::{Canvas, Component, Cx, Placement};
 use crate::images::{self, Graphics, Slot};
 use chicken_view::draft::AudioChip;
@@ -51,9 +51,9 @@ impl Component for ImagePreview {
             let rect = Rect::new(area.x + area.width - w - 2, area.bottom() - 1, w, 1);
             Clear.render(rect, canvas.buf);
             Line::from(vec![
-                Span::styled("│ ", RULE),
-                Span::styled(text, Style::new().fg(CHIP)),
-                Span::styled(" │", RULE),
+                Span::styled("│ ", rule()),
+                Span::styled(text, Style::new().fg(chip())),
+                Span::styled(" │", rule()),
             ])
             .render(rect, canvas.buf);
             return;

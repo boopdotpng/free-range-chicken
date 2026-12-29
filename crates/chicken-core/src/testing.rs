@@ -87,7 +87,7 @@ impl ScriptedModel {
         }
     }
 
-    /// Stream text in small chunks with this delay between them (for UI work).
+    /// Stream prose and tool inputs in small chunks with this delay between them (for UI work).
     pub fn with_token_delay(responses: Vec<Vec<Step>>, delay: Duration) -> Self {
         let m = Self::new(responses);
         Self {
@@ -281,10 +281,29 @@ impl ModelClient for ScriptedModel {
                         name: name.clone(),
                         is_custom,
                     });
-                    let _ = event_tx.send(WireEvent::ToolCallArgsDelta {
-                        item_id: id.clone(),
-                        delta: args.clone(),
-                    });
+                    // Approximate a few bytes per token without splitting UTF-8. Undelayed
+                    // fixtures still emit one delta, including for an empty argument.
+                    let delay = self.inner.token_delay;
+                    let mut rest = args.as_str();
+                    loop {
+                        let end = if delay.is_zero() {
+                            rest.len()
+                        } else {
+                            rest.ceil_char_boundary(4)
+                        };
+                        let _ = event_tx.send(WireEvent::ToolCallArgsDelta {
+                            item_id: id.clone(),
+                            delta: rest[..end].to_owned(),
+                        });
+                        rest = &rest[end..];
+                        if rest.is_empty() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = crate::wire::wait_cancelled(cancel_rx.clone()) => return Ok(TurnOutput::cancelled(items)),
+                        }
+                    }
                     let tc = WireToolCall {
                         id: id.clone(),
                         call_id: call_id.clone(),

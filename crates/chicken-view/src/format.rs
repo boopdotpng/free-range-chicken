@@ -71,14 +71,12 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// `340 B`, `1.2 KB`, `14 KB`: human-readable byte size for streamed arguments.
+/// Keep ~10-byte resolution even on long edits. At 10 tokens/s a whole KB can take 25 s.
 pub fn bytes_short(n: usize) -> String {
     if n < 1024 {
         format!("{n} B")
-    } else if n < 10 * 1024 {
-        format!("{:.1} KB", n as f64 / 1024.)
     } else {
-        format!("{} KB", n / 1024)
+        format!("{:.2} KB", n as f64 / 1024.)
     }
 }
 
@@ -106,8 +104,8 @@ mod tests {
         assert_eq!(tokens(1900), "1.9k");
         assert_eq!(tokens(12_345), "12k");
         assert_eq!(bytes_short(340), "340 B");
-        assert_eq!(bytes_short(1536), "1.5 KB");
-        assert_eq!(bytes_short(14_000), "13 KB");
+        assert_eq!(bytes_short(1536), "1.50 KB");
+        assert_eq!(bytes_short(14_000), "13.67 KB");
         assert_eq!(one_line("\n  first line  \nsecond", 5), "firs…");
         assert_eq!(clean("a\x1b[2Jb\nc"), "a[2Jb\nc");
         assert_eq!(file_name("/x/src/lib.rs/"), "lib.rs");

@@ -22,7 +22,7 @@ use crate::ui::commands::CommandMenu;
 use crate::ui::composer::ComposerView;
 use crate::ui::expanded::ExpandedImage;
 use crate::ui::footer::Footer;
-use crate::ui::jobs::{JobLog, JobsLine};
+use crate::ui::jobs::JobLog;
 use crate::ui::models::ModelList;
 use crate::ui::picker::ResumeOverlay;
 use crate::ui::preview::ImagePreview;
@@ -80,7 +80,6 @@ pub struct Pane {
     pub composer: ComposerView,
     menu: CommandMenu,
     status: StatusLine,
-    jobs: JobsLine,
     footer: Footer,
     preview: ImagePreview,
     /// The subagent this pane follows (activity ID); its session lives in the root's.
@@ -95,7 +94,6 @@ impl Pane {
             composer: ComposerView::default(),
             menu: CommandMenu::default(),
             status: StatusLine,
-            jobs: JobsLine,
             footer: Footer::default(),
             preview: ImagePreview::default(),
             agent: None,
@@ -164,10 +162,14 @@ pub struct App {
     persist: bool,
     /// Mouse reporting is on (off with `CHICKEN_NO_MOUSE`).
     mouse: bool,
-    /// The screen row of the status line last frame (clicked to return to the bottom).
-    status_row: Option<u16>,
-    /// The screen row of the jobs line last frame (clicked to peek at the log tail).
-    jobs_row: Option<u16>,
+    /// The 1-row bottom bar directly underneath the composer rule (for click hit-testing).
+    bottom_row: Option<u16>,
+    /// Right-aligned footer badge columns `(start_x, end_x)` on `bottom_row` (clicks cycle effort).
+    footer_cols: Option<(u16, u16)>,
+    /// Last known terminal height, updated on draw & resize (avoids a syscall per keystroke).
+    screen_height: u16,
+    /// Whether the terminal window currently has OS focus (via `?1004` focus events).
+    focused: bool,
     /// Screen rectangle of the active bottom-anchored overlay (clicks outside dismiss it).
     overlay_rect: Option<Rect>,
     /// Active mouse-drag text selection (highlighted on screen and copied on release).
@@ -182,6 +184,8 @@ pub struct App {
     title_requested: bool,
     /// Delivers generated titles from the background `gpt-6-luna` task.
     title_tx: mpsc::UnboundedSender<String>,
+    /// Whether live macOS appearance polling should auto-switch light/dark theme.
+    follow_os_theme: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What `chat` needs beyond the engine: the model catalog and where settings live.
@@ -303,17 +307,18 @@ impl App {
             composer,
             menu,
             status,
-            jobs,
             footer,
             preview,
             agent,
         } = pane;
         let (session, root, agent) = agents::shown(session, agent.as_deref(), root_session);
         let mouse = *mouse;
-        let mut status_row = None;
-        let mut jobs_row = None;
+        let mut bottom_row = None;
+        let mut footer_cols = None;
+        let mut screen_height = self.screen_height;
         let mut overlay_rect = None;
         term.draw(gallery, |area, canvas: &mut Canvas| {
+            screen_height = area.height;
             let cx = Cx {
                 now,
                 session,
@@ -333,7 +338,9 @@ impl App {
                 agent,
             };
             let mut queue = QueueLines;
-            let mut bottom: [&mut dyn Component; 5] = [&mut queue, jobs, status, menu, composer];
+            // Above composer: queued steers and `/` menu (0 rows when inactive).
+            // Below composer: unified 1-row bottom bar (status/jobs left, effort/fast/context right).
+            let mut bottom: [&mut dyn Component; 4] = [&mut queue, menu, composer, status];
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
             let used = heights.iter().sum::<u16>().min(area.height);
             let main = Rect::new(area.x, area.y, area.width, area.height - used);
@@ -343,16 +350,17 @@ impl App {
             let below = Rect::new(main.x, main.y + head, main.width, main.height - head);
             transcript.render(below, canvas, &cx);
             let mut y = main.bottom();
-            // Actual text rows of JobsLine and StatusLine (directly above the composer rule).
-            jobs_row = (heights[1] > 0).then(|| y + heights[0] + heights[1] - 1);
-            status_row = (heights[2] > 0).then(|| y + heights[0] + heights[1] + heights[2] - 1);
-            for (c, h) in bottom.iter_mut().zip(&heights) {
+            for (idx, (c, h)) in bottom.iter_mut().zip(&heights).enumerate() {
                 let h = (*h).min(area.bottom() - y);
+                if idx == 3 && h > 0 {
+                    bottom_row = Some(y);
+                }
                 c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
                 y += h;
             }
-            if let Some(sr) = status_row {
-                footer.render(Rect::new(area.x, sr, area.width, 1), canvas, &cx);
+            if let Some(br) = bottom_row {
+                footer.render(Rect::new(area.x, br, area.width, 1), canvas, &cx);
+                footer_cols = footer.hit_cols;
             }
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
             if let Some(o) = overlay {
@@ -369,8 +377,9 @@ impl App {
                 paint_selection(canvas.buf, area, sel.anchor, sel.focus);
             }
         })?;
-        self.status_row = status_row;
-        self.jobs_row = jobs_row;
+        self.bottom_row = bottom_row;
+        self.footer_cols = footer_cols;
+        self.screen_height = screen_height;
         self.overlay_rect = overlay_rect;
         self.sync_terminal_chrome();
         Ok(())
@@ -434,10 +443,13 @@ impl App {
         let now = Instant::now();
         let root = &self.stack[0];
         let pane = self.stack.last().expect("root pane");
-        let animating =
-            root.session.is_running() || pane.session.is_running() || self.agents_running();
+        let active = root.session.is_running()
+            || pane.session.is_running()
+            || self.agents_running()
+            || !root.session.jobs.is_empty();
+        let cadence = if self.reduced_motion { Duration::from_secs(1) } else { TICK };
         [
-            animating.then(|| now + TICK),
+            active.then(|| now + cadence),
             pane.session.deadline(),
             root.session.deadline(),
             self.quit_until,
@@ -661,6 +673,7 @@ impl App {
             }
             "/resume" => self.resume_command(),
             "/stats" => self.overlay = Some(Box::new(StatsPanel)),
+            "/theme" => self.theme_command(args),
             "/copy" => self.copy_command(args),
             "/voice" => self.toggle_recording(),
             "/agents" => return self.agent_action(Action::OpenAgents),
@@ -763,6 +776,44 @@ impl App {
     fn cycle_effort(&mut self) {
         let next = view_models::next_effort(self.handle.settings().effort, &self.handle.model());
         self.set_effort(next);
+    }
+
+    /// `/theme [auto|dark|light]`: switch color scheme, or toggle dark ↔ light when bare.
+    fn theme_command(&mut self, arg: &str) {
+        use std::sync::atomic::Ordering;
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "" => {
+                let next = !crate::ui::theme::is_light();
+                self.follow_os_theme.store(false, Ordering::Relaxed);
+                crate::ui::theme::set_light(next);
+                self.note(
+                    if next { "↳ Theme: light" } else { "↳ Theme: dark" },
+                    Tone::Muted,
+                );
+            }
+            "light" => {
+                self.follow_os_theme.store(false, Ordering::Relaxed);
+                crate::ui::theme::set_light(true);
+                self.note("↳ Theme: light", Tone::Muted);
+            }
+            "dark" => {
+                self.follow_os_theme.store(false, Ordering::Relaxed);
+                crate::ui::theme::set_light(false);
+                self.note("↳ Theme: dark", Tone::Muted);
+            }
+            "auto" => {
+                self.follow_os_theme.store(true, Ordering::Relaxed);
+                if let Some(light) = term::os_light_mode() {
+                    crate::ui::theme::set_light(light);
+                }
+                let label = if crate::ui::theme::is_light() { "light" } else { "dark" };
+                self.note(format!("↳ Theme: auto ({label})"), Tone::Muted);
+            }
+            _ => self.note(
+                format!("Unknown “{arg}” · /theme, /theme dark, /theme light or /theme auto"),
+                Tone::Muted,
+            ),
+        }
     }
 
     /// `/fast` toggles fast mode (the `priority` service tier, billed higher); `/fast on|off`
@@ -968,14 +1019,26 @@ impl App {
                                 }
                             }
                         }
-                        // `↑ Scrolled · click to return`.
-                        if self.status_row == Some(m.row) && self.pane().transcript.scroll > 0 {
-                            self.pane().transcript.scroll = 0;
+                        // Unified bottom bar beneath the composer rule.
+                        if self.bottom_row == Some(m.row) {
+                            if let Some((x0, x1)) = self.footer_cols
+                                && m.column >= x0
+                                && m.column < x1
+                            {
+                                self.cycle_effort();
+                                return Next::Stay;
+                            }
+                            if self.pane().transcript.scroll > 0 {
+                                self.pane().transcript.scroll = 0;
+                                return Next::Stay;
+                            }
+                            if !self.stack[0].session.jobs.is_empty() {
+                                return self.act(Action::OpenJob(None));
+                            }
+                            if self.agents_running() {
+                                return self.act(Action::OpenAgents);
+                            }
                             return Next::Stay;
-                        }
-                        // Clicking the bottom jobs line peeks at the running job's log tail.
-                        if self.jobs_row == Some(m.row) && !self.stack[0].session.jobs.is_empty() {
-                            return self.act(Action::OpenJob(None));
                         }
                         if let Some(id) = self.pane().transcript.agent_at(m.row) {
                             let id = id.to_owned();
@@ -989,7 +1052,12 @@ impl App {
                             self.pane().transcript.image_at(m.column, m.row)
                         {
                             let label = label.to_owned();
-                            let path = path.to_path_buf();
+                            let raw_path = path.to_path_buf();
+                            let path = if raw_path.is_absolute() {
+                                raw_path
+                            } else {
+                                self.cwd.join(raw_path)
+                            };
                             self.gallery.request(&path, None);
                             self.overlay = Some(Box::new(ExpandedImage { label, path }));
                             return Next::Stay;
@@ -1000,8 +1068,17 @@ impl App {
                     _ => return Next::Stay,
                 }
             }
-            Event::Resize(..) => {
+            Event::Resize(_, h) => {
+                self.screen_height = h;
                 self.dirty = true;
+                return Next::Stay;
+            }
+            Event::FocusGained => {
+                self.focused = true;
+                return Next::Stay;
+            }
+            Event::FocusLost => {
+                self.focused = false;
                 return Next::Stay;
             }
             _ => return Next::Stay,
@@ -1073,7 +1150,7 @@ impl App {
         let now = Instant::now();
         let settings = self.handle.settings();
         let model = self.handle.model();
-        let height = crossterm::terminal::size().map_or(24, |s| s.1);
+        let height = self.screen_height.max(1);
         let Self {
             term,
             stack,
@@ -1165,14 +1242,22 @@ impl App {
                 self.attach_file(path);
             }
         } else {
-            self.pane().composer.model.draft.insert(&sanitize(s));
+            let cleaned = sanitize(s);
+            let lines = cleaned.lines().count();
+            if lines >= 8 || cleaned.chars().count() >= 600 {
+                let composer = &mut self.pane().composer.model;
+                let i = composer.add_paste(cleaned);
+                composer.draft.insert_chip(i);
+            } else {
+                self.pane().composer.model.draft.insert(&cleaned);
+            }
         }
     }
 
-    /// The focused draft as plain text for Vim (chips as `[Image #N]`).
+    /// The focused draft as plain text for Vim (chips as `[Image #N]` / `[Pasted text #N]`).
     fn draft_text(&mut self) -> String {
         let c = &self.pane().composer.model;
-        c.expand(&c.draft.text)
+        c.expand_for_editor(&c.draft.text)
     }
 
     fn edited(&mut self, result: std::io::Result<Option<String>>) {
@@ -1205,6 +1290,18 @@ impl App {
             }
             draft.insert(&followups);
             self.note("↳ Follow-ups returned to draft", Tone::Accent);
+        }
+        if let Ok(report) = result
+            && !self.focused
+            && !report.cancelled
+            && report.elapsed_ms >= 15_000
+        {
+            let title = self.thread_title.as_deref().unwrap_or("chicken");
+            let msg = match chicken_view::format::took(report.elapsed_ms) {
+                Some(t) => format!("{title} finished ({t})"),
+                None => format!("{title} finished"),
+            };
+            let _ = self.term.notify(&msg);
         }
         self.dirty = true;
     }
@@ -1311,7 +1408,7 @@ fn paint_selection(buf: &mut ratatui::buffer::Buffer, area: Rect, a: (u16, u16),
     } else {
         (b, a)
     };
-    let style = ratatui::style::Style::new().bg(crate::ui::theme::SELECT_BG);
+    let style = ratatui::style::Style::new().bg(crate::ui::theme::select_bg());
     for row in r0..=r1 {
         let start_c = if row == r0 { c0 } else { area.x };
         let end_c = if row == r1 { c1 } else { area.right() - 1 };
@@ -1357,13 +1454,43 @@ pub async fn chat(
     }
     let mouse = std::env::var_os("CHICKEN_NO_MOUSE").is_none();
     let (term, _restore) = Term::enter(mouse)?;
+    let (initial_light, auto_follow_os) = term.detect_light_mode();
+    crate::ui::theme::set_light(initial_light);
+    let follow_os_theme = Arc::new(std::sync::atomic::AtomicBool::new(auto_follow_os));
+    let (theme_tx, mut theme_rx) = mpsc::unbounded_channel();
+    {
+        let follow = follow_os_theme.clone();
+        let tx = theme_tx.clone();
+        tokio::spawn(async move {
+            let mut last = initial_light;
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if !follow.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                if let Ok(Some(cur)) = tokio::task::spawn_blocking(term::os_light_mode).await
+                    && cur != last
+                {
+                    last = cur;
+                    if tx.send(cur).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
     let (loaded_tx, mut loaded) = mpsc::unbounded_channel();
     let (title_tx, mut titles) = mpsc::unbounded_channel();
     let cwd = std::env::current_dir()?;
     let sid = engine.session_id().await;
     let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
     let mut root = Pane::new(Some(cwd_label(&cwd)));
-    root.transcript.pose = 0;
+    let reduced_motion = std::env::var_os("CHICKEN_REDUCED_MOTION").is_some();
+    if !reduced_motion {
+        root.transcript.pose = 0;
+    }
     let restored = root.session.restore(engine.history());
     root.composer.model.skip_images(restored);
     root.composer
@@ -1380,7 +1507,7 @@ pub async fn chat(
         details: opts.verbose,
         quit_until: None,
         quit_confirm: false,
-        reduced_motion: std::env::var_os("CHICKEN_REDUCED_MOTION").is_some(),
+        reduced_motion,
         followups: VecDeque::new(),
         intro: Instant::now(),
         dirty: true,
@@ -1390,8 +1517,10 @@ pub async fn chat(
         home: opts.home,
         persist: !opts.demo,
         mouse,
-        status_row: None,
-        jobs_row: None,
+        bottom_row: None,
+        footer_cols: None,
+        screen_height: crossterm::terminal::size().map_or(24, |s| s.1),
+        focused: true,
         overlay_rect: None,
         selection: None,
         toast: None,
@@ -1399,6 +1528,7 @@ pub async fn chat(
         thread_title: saved_title,
         title_requested: false,
         title_tx,
+        follow_os_theme,
     };
     crate::ui::highlight::preload();
     let mut keys = EventStream::new();
@@ -1436,6 +1566,11 @@ pub async fn chat(
                     Some(title) = titles.recv() => {
                         app.thread_title = Some(title);
                         app.dirty = true;
+                    }
+                    Some(light) = theme_rx.recv() => {
+                        if crate::ui::theme::set_light(light) {
+                            app.dirty = true;
+                        }
                     }
                     Some(ev) = events.recv() => app.event(ev),
                     _ = sleep_until(deadline) => app.timer(),
@@ -1475,15 +1610,15 @@ pub async fn chat(
         let result = match start {
             Start::User(prompt, images, audio) => {
                 let run = engine.run_turn_media(&prompt, images, audio);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
             }
             Start::Wake(wake) => {
                 let run = engine.run_wakeup_turn(&wake);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
             }
             Start::Handoff => {
                 let run = engine.ask_for_handoff();
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles).await?
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut theme_rx).await?
             }
         };
         let Some(result) = result else { return Ok(Exit::Quit) };
@@ -1502,6 +1637,7 @@ async fn drive(
     events: &mut mpsc::UnboundedReceiver<AgentEvent>,
     loaded: &mut mpsc::UnboundedReceiver<Loaded>,
     titles: &mut mpsc::UnboundedReceiver<String>,
+    theme_rx: &mut mpsc::UnboundedReceiver<bool>,
 ) -> Result<Option<Result<TurnReport>>> {
     let result = loop {
         app.draw()?;
@@ -1544,6 +1680,11 @@ async fn drive(
             Some(title) = titles.recv() => {
                 app.thread_title = Some(title);
                 app.dirty = true;
+            }
+            Some(light) = theme_rx.recv() => {
+                if crate::ui::theme::set_light(light) {
+                    app.dirty = true;
+                }
             }
             Some(ev) = events.recv() => {
                 app.event(ev);

@@ -1,6 +1,6 @@
 //! `/model`: compact bottom-anchored picker for model and reasoning effort together.
 //! ↑↓ choose model, ←→ choose effort for that model, Enter applies both, Esc cancels.
-use super::theme::{ACCENT, CHIP, DIM, INK, MUTED, PAPER, RULE, STRAW};
+use super::theme::{accent, chip, dim, ink, muted, paper, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::types::ReasoningEffort;
@@ -67,10 +67,10 @@ impl Component for ModelList {
 
         // Top separator rule with inline title.
         let rule_fill = "─".repeat(panel.width as usize);
-        Span::styled(rule_fill, RULE).render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
+        Span::styled(rule_fill, rule()).render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
         Line::from(vec![
-            Span::styled("─ ", RULE),
-            Span::styled("Model & effort ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("─ ", rule()),
+            Span::styled("Model & effort ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
         ])
         .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
 
@@ -92,30 +92,30 @@ impl Component for ModelList {
             if active {
                 canvas
                     .buf
-                    .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(PAPER));
+                    .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(paper()));
             }
             let mut spans = vec![
-                Span::styled(if active { "❯ " } else { "  " }, ACCENT),
-                Span::styled(if current { "● " } else { "  " }, STRAW),
+                Span::styled(if active { "❯ " } else { "  " }, accent()),
+                Span::styled(if current { "● " } else { "  " }, straw()),
                 Span::styled(
                     format!("{:<name_w$}  ", m.display_name),
                     if active {
-                        Style::new().fg(INK).add_modifier(Modifier::BOLD)
+                        Style::new().fg(ink()).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(MUTED)
+                        Style::new().fg(muted())
                     },
                 ),
-                Span::styled(format!("{:>4}", context_label(m.context_window)), DIM),
+                Span::styled(format!("{:>4}", context_label(m.context_window)), dim()),
             ];
             if m.accepts("audio") {
-                spans.push(Span::styled("  audio", CHIP));
+                spans.push(Span::styled("  audio", chip()));
             }
             if !m.accepts("image") {
-                spans.push(Span::styled("  no images", DIM));
+                spans.push(Span::styled("  no images", dim()));
             }
             let mut line = Line::from(truncate(spans, width));
             if active {
-                line = line.style(Style::new().bg(PAPER));
+                line = line.style(Style::new().bg(paper()));
             }
             line.render(Rect::new(panel.x + 2, sy, width as u16, 1), canvas.buf);
         }
@@ -125,7 +125,7 @@ impl Component for ModelList {
         if let Some(m) = p.chosen() {
             let levels = efforts(m);
             let selected_e = m.clamp_effort(self.effort);
-            let mut espans = vec![Span::styled("  Effort   ", DIM)];
+            let mut espans = vec![Span::styled("  Effort   ", dim())];
             for (idx, &e) in levels.iter().enumerate() {
                 if idx > 0 {
                     espans.push(Span::raw("  "));
@@ -135,14 +135,14 @@ impl Component for ModelList {
                     espans.push(Span::styled(
                         format!(" {} {} ", effort_pip(e), e.as_wire()),
                         Style::new()
-                            .fg(ACCENT)
-                            .bg(PAPER)
+                            .fg(accent())
+                            .bg(paper())
                             .add_modifier(Modifier::BOLD),
                     ));
                 } else {
                     espans.push(Span::styled(
                         format!("{} {}", effort_pip(e), e.as_wire()),
-                        DIM,
+                        dim(),
                     ));
                 }
             }
@@ -151,7 +151,7 @@ impl Component for ModelList {
 
         // Footer key hint.
         let hint_y = panel.height.saturating_sub(1);
-        Line::styled("↑↓ model · ←→ effort · ↵ apply · esc cancel", DIM)
+        Line::styled("↑↓ model · ←→ effort · ↵ apply · esc cancel", dim())
             .render(row(hint_y), canvas.buf);
     }
 

@@ -242,13 +242,13 @@ async fn main() -> Result<ExitCode> {
                 ],
                 vec![
                     text("Now one batch in QuickJS."),
-                    code("(await read('.')).split('\\n')[0]"),
+                    code("const entries = await read('.')\nentries.split('\\n').filter(line => line.includes('Cargo')).join('\\n')"),
                 ],
                 vec![text(
                     "Offline demo complete. Everything ran through the real engine and broker.\n\n```sh\ncargo run -p chicken-cli -- --demo\n```\nThat's all.",
                 )],
             ],
-            Duration::from_millis(55),
+            Duration::from_millis(75),
         ))
     } else {
         auth::load_credentials(&http).await?;
@@ -269,6 +269,7 @@ async fn main() -> Result<ExitCode> {
             "pass a prompt to use redirected stdout"
         );
         let (mut handle, mut events) = (handle, events);
+        let mut is_resumed = cli.resume.is_some();
         loop {
             let chat_opts = app::ChatOptions {
                 catalog: catalog.clone(),
@@ -282,12 +283,24 @@ async fn main() -> Result<ExitCode> {
             let result = app::chat(&mut engine, handle, events, chat_opts).await?;
             let resume_session = match result {
                 app::Exit::Quit => {
-                    eprintln!("chicken resume {}", engine.session_id().await);
+                    if engine.has_messages() {
+                        eprintln!("chicken resume {}", engine.session_id().await);
+                    } else if !is_resumed {
+                        let dir = engine.session_dir().await;
+                        drop(engine);
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
                 app::Exit::NewThread => None,
                 app::Exit::OpenThread(thread) => Some(thread),
             };
+            if !engine.has_messages() && !is_resumed {
+                let dir = engine.session_dir().await;
+                drop(engine);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            is_resumed = resume_session.is_some();
             let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
             opts.http = http.clone();
             opts.effort = effort_now;

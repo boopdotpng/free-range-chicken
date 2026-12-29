@@ -1,6 +1,6 @@
 //! `/stats`: compact bottom-anchored panel matching `/model` and `The flock` — context meter,
 //! cache hit rate, session activity counts, and current model/effort. Works at any time.
-use super::theme::{ACCENT, DIM, FAILED, GREEN, INK, MUTED, RULE, STRAW};
+use super::theme::{accent, dim, failed, green, ink, muted, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_view::activity::StepKind;
@@ -30,11 +30,11 @@ impl Component for StatsPanel {
         let width = panel.width.saturating_sub(4) as usize;
 
         // Top separator rule with inline title.
-        Span::styled("─".repeat(panel.width as usize), RULE)
+        Span::styled("─".repeat(panel.width as usize), rule())
             .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
         Line::from(vec![
-            Span::styled("─ ", RULE),
-            Span::styled("Stats ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("─ ", rule()),
+            Span::styled("Stats ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
         ])
         .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
 
@@ -51,16 +51,16 @@ impl Component for StatsPanel {
                 let filled = ((ratio * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
                 let empty = BAR_CELLS - filled;
                 let fill_color = if ratio >= 0.9 {
-                    FAILED
+                    failed()
                 } else if ratio >= 0.75 {
-                    ACCENT
+                    accent()
                 } else {
-                    STRAW
+                    straw()
                 };
                 vec![
-                    Span::styled("Context   ", DIM),
+                    Span::styled("Context   ", dim()),
                     Span::styled("▰".repeat(filled), fill_color),
-                    Span::styled("▱".repeat(empty), RULE),
+                    Span::styled("▱".repeat(empty), rule()),
                     Span::styled(
                         format!(
                             "  {} / {} ({:.0}%)",
@@ -68,14 +68,14 @@ impl Component for StatsPanel {
                             tokens(window),
                             ratio * 100.0
                         ),
-                        INK,
+                        ink(),
                     ),
                 ]
             }
             None => vec![
-                Span::styled("Context   ", DIM),
-                Span::styled("▱".repeat(BAR_CELLS), RULE),
-                Span::styled(format!("  0 / {}", tokens(window)), MUTED),
+                Span::styled("Context   ", dim()),
+                Span::styled("▱".repeat(BAR_CELLS), rule()),
+                Span::styled(format!("  0 / {}", tokens(window)), muted()),
             ],
         };
         Line::from(truncate(context_line, width)).render(row(2), canvas.buf);
@@ -85,9 +85,9 @@ impl Component for StatsPanel {
             Some(u) => {
                 let pct = 100.0 * u.cached_input_tokens as f64 / u.input_tokens.max(1) as f64;
                 let uncached = u.input_tokens.saturating_sub(u.cached_input_tokens);
-                let pct_color = if pct >= 70.0 { GREEN } else { MUTED };
+                let pct_color = if pct >= 70.0 { green() } else { muted() };
                 let mut spans = vec![
-                    Span::styled("Cache     ", DIM),
+                    Span::styled("Cache     ", dim()),
                     Span::styled(format!("{pct:.0}% cached"), pct_color),
                     Span::styled(
                         format!(
@@ -96,20 +96,20 @@ impl Component for StatsPanel {
                             tokens(uncached),
                             tokens(u.output_tokens),
                         ),
-                        MUTED,
+                        muted(),
                     ),
                 ];
                 if u.reasoning_output_tokens > 0 {
                     spans.push(Span::styled(
                         format!(" · {} reasoning", tokens(u.reasoning_output_tokens)),
-                        DIM,
+                        dim(),
                     ));
                 }
                 spans
             }
             None => vec![
-                Span::styled("Cache     ", DIM),
-                Span::styled("no requests yet", MUTED),
+                Span::styled("Cache     ", dim()),
+                Span::styled("no requests yet", muted()),
             ],
         };
         Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
@@ -162,8 +162,8 @@ impl Component for StatsPanel {
         };
         Line::from(truncate(
             vec![
-                Span::styled("Session   ", DIM),
-                Span::styled(session_text, MUTED),
+                Span::styled("Session   ", dim()),
+                Span::styled(session_text, muted()),
             ],
             width,
         ))
@@ -171,24 +171,24 @@ impl Component for StatsPanel {
 
         // Row 5: Model + effort + fast.
         let mut model_spans = vec![
-            Span::styled("Model     ", DIM),
-            Span::styled(cx.model.display_name.clone(), INK),
-            Span::styled(format!(" · {}", cx.settings.effort.as_wire()), MUTED),
+            Span::styled("Model     ", dim()),
+            Span::styled(cx.model.display_name.clone(), ink()),
+            Span::styled(format!(" · {}", cx.settings.effort.as_wire()), muted()),
         ];
         if cx.settings.fast {
-            model_spans.push(Span::styled(" · ⚡ fast", ACCENT));
+            model_spans.push(Span::styled(" · ⚡ fast", accent()));
         }
         let jobs = cx.root.jobs.len();
         if jobs > 0 {
             model_spans.push(Span::styled(
                 format!(" · {jobs} background job{}", if jobs == 1 { "" } else { "s" }),
-                DIM,
+                dim(),
             ));
         }
         Line::from(truncate(model_spans, width)).render(row(5), canvas.buf);
 
         // Bottom hint.
-        Line::styled("esc back", DIM).render(row(panel.height.saturating_sub(1)), canvas.buf);
+        Line::styled("esc back", dim()).render(row(panel.height.saturating_sub(1)), canvas.buf);
     }
 
     fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {

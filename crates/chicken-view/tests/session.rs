@@ -138,11 +138,38 @@ fn code_programs_are_one_step_of_their_main_kind() {
 }
 
 #[test]
+fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
+    let delta = |id: &str, text: &str| {
+        json!({"type": "tool_input_delta", "call_id": id, "delta": text})
+    };
+    let mut s = replay(&[
+        call("p", "code"),
+        delta("p", "cons"),
+        delta("p", "t entries = await read('.')\n"),
+        delta("p", &"x".repeat(2048)),
+    ]);
+    let step = stretch(&s, 0).current().unwrap();
+    assert_eq!(step.preview_target.as_deref(), Some("const entries = await read('.')"));
+    assert!(step.written > 2048);
+    assert_eq!(step.outcome, Outcome::Writing);
+    s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
+    assert_eq!(stretch(&s, 0).current().unwrap().outcome, Outcome::Running);
+
+    let mut s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > "#)]);
+    assert_eq!(stretch(&s, 0).current().unwrap().preview_target.as_deref(), Some("cat"));
+    s.apply(&ev(delta("c", r#"src/a.rs <<'EOF'\n"#)));
+    let step = stretch(&s, 0).current().unwrap();
+    assert_eq!(step.kind(), StepKind::Edit);
+    assert_eq!(step.preview_target.as_deref(), Some("a.rs"));
+}
+
+#[test]
 fn prose_commits_by_sentence_and_flushes_before_tools() {
     let mut s = Session::new();
     let t0 = Instant::now();
     s.begin_turn(t0);
     s.apply_at(&ev(text("Checking the wor")), t0);
+    assert_eq!(s.turn.as_ref().unwrap().shown, Phase::Writing);
     assert!(s.items.is_empty(), "half a sentence is held");
     s.apply_at(&ev(text("kspace. Then")), t0);
     assert_eq!(labels(&s), ["A: Checking the workspace. "]);
@@ -546,4 +573,50 @@ fn a_job_that_wakes_the_model_gets_one_compact_row() {
         inbox: vec![],
     });
     assert_eq!(labels(&s), ["B: cargo test finished · 8s", "B: pytest failed · exit 2"]);
+}
+
+#[test]
+fn streaming_edit_accumulates_live_plus_minus_and_shell_tail_clears_on_finish() {
+    let s = replay(&[
+        call("e1", "edit"),
+        json!({"type": "tool_input_delta", "call_id": "e1", "delta": "*** Begin Patch\n*** Update File: src/app.rs\n@@\n-old1\n-old2\n+new1\n"}),
+        json!({"type": "tool_input_delta", "call_id": "e1", "delta": "+new2\n+new3\n*** Update File: src/ui.rs\n+hi\n"}),
+    ]);
+    let step = &stretch(&s, 0).steps[0];
+    assert_eq!(step.live_diffstat, Some((4, 2)));
+    assert_eq!(step.preview_target.as_deref(), Some("ui.rs +1"));
+
+    let mut s = replay(&[
+        call("b1", "bash"),
+        start("a1", "b1", "bash", Some("cargo test"), false),
+        json!({"type": "tool_output_tail", "activity_id": "a1", "call_id": "b1",
+            "lines": ["Compiling chicken-cli", "running 28 tests"]}),
+    ]);
+    assert_eq!(
+        stretch(&s, 0).steps[0].live_tail,
+        ["Compiling chicken-cli", "running 28 tests"]
+    );
+    s.apply(&ev(finish("a1", "bash", true, "Ran `cargo test`", "ok")));
+    assert!(stretch(&s, 0).steps[0].live_tail.is_empty());
+}
+
+#[test]
+fn standalone_image_closes_open_stretch_so_subsequent_work_goes_below() {
+    let s = replay(&[
+        call("c1", "read"),
+        start("a1", "c1", "read", Some("src/main.rs"), false),
+        finish("a1", "read", true, "Read src/main.rs", "ok"),
+        json!({
+            "type": "image_displayed",
+            "image": {"path": "/tmp/chart.png", "mime_type": "image/png", "data_base64": "AA=="},
+            "caption": "chart.png"
+        }),
+        call("c2", "read"),
+        start("a2", "c2", "read", Some("src/lib.rs"), false),
+        finish("a2", "read", true, "Read src/lib.rs", "ok"),
+    ]);
+    assert_eq!(
+        labels(&s),
+        ["[Read 1 file]", "I: chart.png", "[Read 1 file]"]
+    );
 }

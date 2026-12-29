@@ -1,6 +1,6 @@
 //! Fullscreen image lightbox: opened by clicking any image in the transcript, `/image N`, or
 //! Ctrl+O on an image chip. Click anywhere or press any key to close.
-use super::theme::{DIM, INK, MUTED};
+use super::theme::{dim, ink, muted};
 use super::wrap;
 use super::{Action, Canvas, Component, Cx, Link, Outcome, Overlay, Placement};
 use crate::images::{self, Graphics, Slot};
@@ -27,9 +27,9 @@ impl Component for ExpandedImage {
         let header_w = area.width.saturating_sub(2) as usize;
         let title = Line::from(wrap::truncate(
             vec![
-                Span::styled(self.label.clone(), INK),
-                Span::styled(format!("  {}", self.path.display()), MUTED),
-                Span::styled(" · click or press any key to close", DIM),
+                Span::styled(self.label.clone(), ink()),
+                Span::styled(format!("  {}", self.path.display()), muted()),
+                Span::styled(" · click or press any key to close", dim()),
             ],
             header_w,
         ));

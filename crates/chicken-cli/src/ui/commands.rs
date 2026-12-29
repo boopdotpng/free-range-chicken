@@ -2,7 +2,7 @@
 //! and a line about each, directly above the composer. ↑↓ select, Tab completes, Enter
 //! completes and runs (or, for a command with arguments not yet typed in full, completes so
 //! they can follow), Esc hides it until the draft changes. Other keys go on to the composer.
-use super::theme::{ACCENT, DIM, MUTED, RULE};
+use super::theme::{accent, dim, muted, rule};
 use super::{Action, Canvas, Component, Cx, Outcome};
 use chicken_view::commands::{Command, matching};
 use chicken_view::tuning::COMMAND_ROWS;
@@ -61,12 +61,12 @@ impl Component for CommandMenu {
         let width = area.width.saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN);
         for (r, (i, c)) in list.iter().enumerate().skip(first).take(rows).enumerate() {
             let here = i == selected;
-            let (marker, name) = if here { ("› ", ACCENT) } else { ("  ", MUTED) };
+            let (marker, name) = if here { ("› ", accent()) } else { ("  ", muted()) };
             let line = Line::from(vec![
-                Span::styled(marker, ACCENT),
+                Span::styled(marker, accent()),
                 Span::styled(format!("{:<name_w$}  ", c.name), name),
-                Span::styled(format!("{:<args_w$}  ", c.args), RULE),
-                Span::styled(c.about, if here { MUTED } else { DIM }),
+                Span::styled(format!("{:<args_w$}  ", c.args), rule()),
+                Span::styled(c.about, if here { muted() } else { dim() }),
             ]);
             line.render(Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, area.y + r as u16, width, 1), canvas.buf);
         }

@@ -40,6 +40,12 @@ pub struct Step {
     pub job_ended: Option<(Option<i32>, u64)>,
     /// Line diffstat `(added, removed)` for edits.
     pub diffstat: Option<(usize, usize)>,
+    /// Live streaming `(added, removed)` line counts while the model writes an edit or heredoc.
+    pub live_diffstat: Option<(usize, usize)>,
+    /// Live rolling stdout/stderr tail (last 2–3 lines) while a foreground shell command runs.
+    pub live_tail: Vec<String>,
+    /// Image file path when a `read` step inspected an image (Option A: clickable in-stretch).
+    pub image_path: Option<std::path::PathBuf>,
     /// First substantive error line when a step fails.
     pub error_hint: Option<String>,
     /// Live target peeked from streaming arguments before tool execution begins.
@@ -67,6 +73,9 @@ impl Step {
             job: None,
             job_ended: None,
             diffstat: None,
+            live_diffstat: None,
+            live_tail: Vec::new(),
+            image_path: None,
             error_hint: None,
             preview_target: None,
             code_hint: None,
@@ -190,6 +199,8 @@ pub struct Beat {
     pub took_ms: Option<u64>,
     pub background: bool,
     pub agent: Option<String>,
+    /// Image path when this beat included reading an image (for click-to-expand).
+    pub image_path: Option<std::path::PathBuf>,
 }
 
 impl Stretch {
@@ -458,6 +469,9 @@ impl Stretch {
                 if let Some(ms) = took_ms {
                     prev.took_ms = Some(ms);
                 }
+                if let Some(p) = &step.image_path {
+                    prev.image_path = Some(p.clone());
+                }
             } else {
                 // Dedupe targets within a single step (e.g. a code block reading the same file twice).
                 let mut deduped = Vec::new();
@@ -479,6 +493,7 @@ impl Stretch {
                     took_ms,
                     background,
                     agent: step.agent.clone(),
+                    image_path: step.image_path.clone(),
                 });
             }
         }

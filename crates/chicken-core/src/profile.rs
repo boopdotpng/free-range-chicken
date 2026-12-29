@@ -231,6 +231,25 @@ pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
     tools
 }
 
+/// Shell used to run agent `bash` tool commands. Prefers modern `bash` (Homebrew bash 5 on
+/// macOS, then `/bin/bash`, then `/bin/sh`) over the user's interactive `$SHELL` (e.g. `zsh`,
+/// whose `NOMATCH`, 1-indexed arrays, and word-splitting trip up LLM-generated commands).
+/// Set `CHICKEN_SHELL` to override explicitly.
+pub fn resolve_shell() -> String {
+    if let Ok(explicit) = std::env::var("CHICKEN_SHELL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    for candidate in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_owned();
+        }
+    }
+    "/bin/sh".to_owned()
+}
+
 /// The developer message at the start of every conversation. Deliberately small: the optional
 /// user override (`~/.chicken/system.md`), facts about the environment, project instructions
 /// and an MCP index. Behavior comes from the tools, not from prose rules.
@@ -252,7 +271,7 @@ pub fn developer_prompt(
         std::env::consts::OS,
         std::env::consts::ARCH,
         chrono::Local::now().format("%Y-%m-%d"),
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+        resolve_shell(),
     ));
 
     for (path, text) in &workspace.instruction_files {
@@ -285,4 +304,20 @@ pub fn context_hint(context_tokens: u64, ceiling: u64, transcript_path: &Path) -
         ratio * 100.0,
         transcript_path.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_shell_prefers_bash_over_zsh() {
+        if std::env::var_os("CHICKEN_SHELL").is_none() {
+            let shell = resolve_shell();
+            assert!(
+                shell.ends_with("/bash") || shell.ends_with("/sh"),
+                "expected bash or sh, got {shell}"
+            );
+        }
+    }
 }

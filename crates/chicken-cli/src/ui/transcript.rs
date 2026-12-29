@@ -2,16 +2,15 @@
 //! Each item is laid out once per revision, width and detail setting; a frame only lays out
 //! items that changed and draws the rows on screen.
 use super::blocks::{self, Laid};
-use super::stretch::phase_spans;
-use super::theme::{ACCENT, DIM, INK, MUTED, pulse};
-use super::{Canvas, Component, Cx, Link, Placement};
+use super::theme::{accent, dim, ink, muted, rule};
+use super::{Canvas, Component, Cx, Link, Placement, live, stretch};
 use crate::images::Graphics;
 use crate::mascot::{self, Breed, Pose};
-use chicken_view::activity::StepKind;
+use chicken_view::activity::{StepKind, classify_command};
 use chicken_view::tuning::{BANNER_MARGIN, TRANSCRIPT_MARGIN};
 use chicken_view::{Block, Phase};
 use ratatui::layout::Rect;
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Stylize;
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
@@ -33,6 +32,7 @@ pub struct TranscriptView {
     cache: Vec<Option<Cached>>,
     width: usize,
     details: bool,
+    light: bool,
     /// Rows scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
     /// Total rows last frame, to keep a scrolled reader's place as output grows below.
@@ -63,6 +63,7 @@ impl TranscriptView {
             cache: Vec::new(),
             width: 0,
             details: false,
+            light: super::theme::is_light(),
             scroll: 0,
             total: 0,
             max_scroll: 0,
@@ -131,8 +132,12 @@ impl TranscriptView {
                 _ => 0,
             };
             let expanded = cx.details ^ self.toggled.contains(&i);
+            // The open block also depends on turn phases between steps. Only its header
+            // changes on a pure animation tick, and that's painted separately below.
+            let open = cx.session.open_stretch() == Some(i);
+            let rev = if open { cx.session.rev() } else { item.rev };
             let stale = self.cache[i].as_ref().is_none_or(|c| {
-                c.rev != item.rev
+                c.rev != rev
                     || c.tag != tag
                     || c.expanded != expanded
                     || c.laid.volatile
@@ -142,7 +147,6 @@ impl TranscriptView {
                         .any(|img| cx.gallery.tag(&img.path) != img.tag)
             });
             if stale {
-                let open = cx.session.open_stretch() == Some(i);
                 let laid = blocks::layout(&item.block, open, self.width, expanded, cx);
                 // The decode may have started (or finished) during layout.
                 let tag = match &item.block {
@@ -150,7 +154,7 @@ impl TranscriptView {
                     _ => 0,
                 };
                 self.cache[i] = Some(Cached {
-                    rev: item.rev,
+                    rev,
                     tag,
                     expanded,
                     laid,
@@ -220,7 +224,7 @@ impl TranscriptView {
             if row > 0 {
                 return;
             }
-            Span::styled("chicken", ACCENT).bold().render(
+            Span::styled("chicken", accent()).bold().render(
                 Rect::new(x, y, area.width.saturating_sub(x - area.x), 1),
                 canvas.buf,
             );
@@ -237,12 +241,12 @@ impl TranscriptView {
             return;
         }
         let label = match line {
-            1 => Span::styled("chicken", INK).bold(),
+            1 => Span::styled("chicken", ink()).bold(),
             2 => Span::styled(
                 format!("{} · {}", cx.model.display_name, cx.settings.effort.as_wire()),
-                MUTED,
+                muted(),
             ),
-            3 => Span::styled(cwd.clone(), DIM),
+            3 => Span::styled(cwd.clone(), dim()),
             _ => return,
         };
         label.render(
@@ -255,16 +259,17 @@ impl TranscriptView {
 impl Component for TranscriptView {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
         let width = area.width.saturating_sub(2 * TRANSCRIPT_MARGIN) as usize;
-        if width != self.width || cx.details != self.details {
+        let light = super::theme::is_light();
+        if width != self.width || cx.details != self.details || light != self.light {
             self.width = width;
             if cx.details != self.details {
                 // Global Ctrl+O resets individual per-stretch overrides so all match.
                 self.toggled.clear();
             }
             self.details = cx.details;
+            self.light = light;
             self.cache.clear();
         }
-        let glow = pulse(self.epoch, cx.now, cx.reduced_motion);
         let total = self.layout(cx);
         self.hits.clear();
         self.job_hits.clear();
@@ -276,16 +281,23 @@ impl Component for TranscriptView {
         self.total = total;
         let height = area.height as usize;
         let banner = self.banner_rows(area);
-        // Inline `● waiting` / `● thinking` / `● writing` right below the latest block whenever
-        // a turn is running with no stretch open, so it morphs in place into `● Working` instead
-        // of jumping from the composer up to the top of the screen.
+        // Inline the phase right below the latest block whenever a turn is running
+        // with no stretch open, so it morphs in place into `✦ Working…` instead
+        // of jumping from the composer up to the top of the screen. When idle with
+        // background commands running, show a calm inline `✦ Waiting on <cmd>…`.
         let inline_turn = cx
             .session
             .turn
             .as_ref()
             .filter(|_| cx.session.open_stretch().is_none());
-        let inline_gap = usize::from(inline_turn.is_some() && total > 0);
-        let inline_rows = inline_gap + usize::from(inline_turn.is_some());
+        let waiting_job = if inline_turn.is_none() && cx.session.turn.is_none() {
+            cx.session.jobs.first()
+        } else {
+            None
+        };
+        let has_inline = inline_turn.is_some() || waiting_job.is_some();
+        let inline_gap = usize::from(has_inline && total > 0);
+        let inline_rows = inline_gap + usize::from(has_inline);
         let rows = total + banner + inline_rows;
         self.max_scroll = rows.saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
@@ -336,6 +348,15 @@ impl Component for TranscriptView {
                 if let Some((_, id)) = cached.laid.jobs.iter().find(|(r, _)| *r == li) {
                     self.job_hits.push((sy, id.clone()));
                 }
+                if let Some((_, label, path)) =
+                    cached.laid.image_rows.iter().find(|(r, _, _)| *r == li)
+                {
+                    self.image_hits.push((
+                        Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
+                        label.clone(),
+                        path.clone(),
+                    ));
+                }
                 for (k, img_box) in cached.laid.images.iter().enumerate() {
                     if li >= img_box.row_start && li < img_box.row_start + img_box.rows as usize {
                         if li == img_box.row_start {
@@ -356,12 +377,8 @@ impl Component for TranscriptView {
                         .set_style(Rect::new(area.x, sy, area.width, 1), line.style);
                 }
                 let rect = Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1);
-                if li == 0 && cached.laid.live {
-                    let mut line = line.clone();
-                    if let Some(dot) = line.spans.first_mut() {
-                        dot.style = Style::new().fg(glow);
-                    }
-                    line.render(rect, canvas.buf);
+                if li == 0 && let Block::Stretch(st) = &item.block && st.live() {
+                    stretch::header(st, cached.laid.trouble, width, cx).render(rect, canvas.buf);
                 } else {
                     line.render(rect, canvas.buf);
                 }
@@ -411,12 +428,54 @@ impl Component for TranscriptView {
                 put(&mut v, &mut y);
             }
             if let Some(sy) = put(&mut v, &mut y) {
-                let mut spans = vec![Span::styled("● ", Style::new().fg(glow))];
-                spans.extend(phase_spans(turn, cx.now));
-                ratatui::text::Line::from(spans).render(
+                live::inline(turn, cx.now, cx.reduced_motion).render(
                     Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                     canvas.buf,
                 );
+            }
+        } else if let Some(job) = waiting_job {
+            if inline_gap > 0 {
+                put(&mut v, &mut y);
+            }
+            if let Some(sy) = put(&mut v, &mut y) {
+                let (_, name) = classify_command(&job.command);
+                let name = if name.is_empty() {
+                    job.command
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("command")
+                        .to_owned()
+                } else {
+                    name
+                };
+                let extra = cx.session.jobs.len().saturating_sub(1);
+                self.job_hits.push((sy, job.id.clone()));
+                live::waiting_job(&name, job.since, extra, cx.now, cx.reduced_motion).render(
+                    Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
+                    canvas.buf,
+                );
+            }
+        }
+        // Subtle right-edge scrollbar thumb whenever the transcript overflows the viewport.
+        if self.max_scroll > 0 && area.height >= 4 && area.width >= 8 {
+            let track_h = area.height as usize;
+            let thumb_h = ((track_h * track_h) / rows.max(1)).clamp(1, track_h);
+            let travel = track_h.saturating_sub(thumb_h);
+            // scroll == 0 is bottom, scroll == max_scroll is top.
+            let from_top = self.max_scroll.saturating_sub(self.scroll);
+            let thumb_top = if self.max_scroll == 0 {
+                travel
+            } else {
+                (from_top * travel + self.max_scroll / 2) / self.max_scroll
+            };
+            let x = area.right() - 1;
+            for r in 0..track_h {
+                let sy = area.y + r as u16;
+                if r >= thumb_top && r < thumb_top + thumb_h {
+                    Span::styled("┃", dim()).render(Rect::new(x, sy, 1, 1), canvas.buf);
+                } else if self.scroll > 0 {
+                    Span::styled("│", rule()).render(Rect::new(x, sy, 1, 1), canvas.buf);
+                }
             }
         }
     }

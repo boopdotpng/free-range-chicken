@@ -491,6 +491,13 @@ pub enum AgentEvent {
         ok: bool,
         from_code_mode: bool,
     },
+    /// Throttled rolling tail of stdout/stderr from a running foreground command.
+    ToolOutputTail {
+        activity_id: String,
+        #[serde(default)]
+        call_id: Option<String>,
+        lines: Vec<String>,
+    },
     CodeBlockExecuted {
         /// The `code` tool call that ran this program.
         #[serde(default)]

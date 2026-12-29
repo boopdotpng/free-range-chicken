@@ -10,12 +10,13 @@ use crate::ui::{Canvas, Placement};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::DefaultTerminal;
-use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::io::{self, Write as _};
 
 const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
+const FOCUS_ON: &str = "\x1b[?1004h";
+const FOCUS_OFF: &str = "\x1b[?1004l";
 const PROGRESS_CLEAR: &str = "\x1b]9;4;0;\x07";
 const PROGRESS_WORKING: &str = "\x1b]9;4;3;\x07";
 const PROGRESS_ERROR: &str = "\x1b]9;4;2;100\x07";
@@ -33,8 +34,6 @@ pub struct Term {
     graphics: Graphics,
     /// Protocol images currently on screen, with the screen size they were placed at.
     placed: Vec<(Placement, Rect)>,
-    /// Last drawn cell buffer, for extracting mouse-dragged text selections.
-    last_buf: Option<Buffer>,
     last_title: String,
     last_progress: Progress,
 }
@@ -50,6 +49,7 @@ impl Drop for Restore {
         }
         let _ = out.write_all(PROGRESS_CLEAR.as_bytes());
         let _ = out.write_all(b"\x1b]0;\x07");
+        let _ = out.write_all(FOCUS_OFF.as_bytes());
         let _ = out.write_all(MOUSE_OFF.as_bytes());
         let _ = crossterm::execute!(out, EndSynchronizedUpdate, DisableBracketedPaste);
         ratatui::restore();
@@ -62,15 +62,17 @@ impl Term {
         let term = ratatui::try_init()?;
         let restore = Restore;
         crossterm::execute!(io::stdout(), EnableBracketedPaste)?;
+        let mut out = io::stdout();
+        out.write_all(FOCUS_ON.as_bytes())?;
         if mouse {
-            io::stdout().write_all(MOUSE_ON.as_bytes())?;
+            out.write_all(MOUSE_ON.as_bytes())?;
         }
+        out.flush()?;
         Ok((
             Self {
                 term,
                 graphics: Graphics::detect(),
                 placed: Vec::new(),
-                last_buf: None,
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
             },
@@ -78,11 +80,34 @@ impl Term {
         ))
     }
 
-    /// Extract plain text from the last rendered frame between two `(col, row)` endpoints.
-    pub fn extract_selection(&self, a: (u16, u16), b: (u16, u16)) -> String {
-        let Some(buf) = &self.last_buf else {
-            return String::new();
-        };
+    /// Detect whether the host terminal currently uses a light background.
+    /// Must be called after raw mode is enabled and before `EventStream` starts reading stdin.
+    /// Priority: `CHICKEN_THEME` env -> DSR `?996n` / OSC 11 query -> `COLORFGBG` -> macOS OS theme.
+    pub fn detect_light_mode(&self) -> (bool, bool) {
+        if let Ok(v) = std::env::var("CHICKEN_THEME") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "light" => return (true, false),
+                "dark" => return (false, false),
+                _ => {}
+            }
+        }
+        let queried = query_terminal_light_mode().or_else(colorfgbg_is_light);
+        let os = os_light_mode();
+        match (queried, os) {
+            (Some(term_light), Some(os_light)) => {
+                // Follow live macOS appearance flips only when the terminal itself tracks OS mode.
+                (term_light, term_light == os_light)
+            }
+            (Some(term_light), None) => (term_light, false),
+            (None, Some(os_light)) => (os_light, true),
+            (None, None) => (false, false),
+        }
+    }
+
+    /// Extract plain text from the live rendered frame buffer between two `(col, row)` endpoints,
+    /// reading directly from ratatui's current buffer with zero per-frame cloning.
+    pub fn extract_selection(&mut self, a: (u16, u16), b: (u16, u16)) -> String {
+        let buf = self.term.current_buffer_mut();
         let area = buf.area;
         if area.width == 0 || area.height == 0 {
             return String::new();
@@ -152,12 +177,20 @@ impl Term {
         Ok(())
     }
 
+    /// Send a native desktop notification (OSC 9, supported by Ghostty/iTerm2) when a long
+    /// turn finishes while the terminal is unfocused.
+    pub fn notify(&mut self, message: &str) -> io::Result<()> {
+        let clean: String = message.chars().filter(|c| !c.is_control()).collect();
+        let mut stdout = io::stdout();
+        write!(stdout, "\x1b]9;{clean}\x07")?;
+        stdout.flush()
+    }
+
     pub fn draw(&mut self, gallery: &Gallery, paint: impl FnOnce(Rect, &mut Canvas)) -> io::Result<()> {
         crossterm::execute!(io::stdout(), BeginSynchronizedUpdate)?;
         let mut links = Vec::new();
         let mut placements = Vec::new();
         let mut area = Rect::default();
-        let mut snapshot = None;
         let result = self.term.draw(|frame| {
             area = frame.area();
             let mut canvas = Canvas::new(frame.buffer_mut());
@@ -165,14 +198,10 @@ impl Term {
             let cursor = canvas.cursor;
             links = std::mem::take(&mut canvas.links);
             placements = std::mem::take(&mut canvas.placements);
-            snapshot = Some(frame.buffer_mut().clone());
             if let Some(c) = cursor {
                 frame.set_cursor_position(c);
             }
         });
-        if snapshot.is_some() {
-            self.last_buf = snapshot;
-        }
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
@@ -261,6 +290,7 @@ impl Term {
         }
         out.write_all(PROGRESS_CLEAR.as_bytes())?;
         self.last_progress = Progress::Hidden;
+        out.write_all(FOCUS_OFF.as_bytes())?;
         out.write_all(MOUSE_OFF.as_bytes())?;
         crossterm::execute!(out, DisableBracketedPaste, crossterm::cursor::Show)?;
         ratatui::try_restore()?;
@@ -271,7 +301,10 @@ impl Term {
             crossterm::terminal::EnterAlternateScreen,
             EnableBracketedPaste
         )?;
-        io::stdout().write_all(MOUSE_ON.as_bytes())?;
+        let mut out = io::stdout();
+        out.write_all(FOCUS_ON.as_bytes())?;
+        out.write_all(MOUSE_ON.as_bytes())?;
+        out.flush()?;
         // Start with an empty diff buffer. Terminal::clear asks the TTY for a cursor
         // position, which can block over SSH or consume input meant for the composer.
         self.term =
@@ -331,4 +364,147 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     write!(out, "\x1b]52;c;{b64}\x07")?;
     out.flush()
+}
+
+/// Query the terminal's current color scheme (DSR `?996n`, supported by Ghostty/Kitty/WezTerm)
+/// and background RGB color (OSC 11, supported by nearly all modern terminals) with a short
+/// non-blocking timeout so unsupported or slow terminals never stall startup.
+#[cfg(unix)]
+fn query_terminal_light_mode() -> Option<bool> {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    let mut out = io::stdout();
+    if out.write_all(b"\x1b[?996n\x1b]11;?\x07").is_err() || out.flush().is_err() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let mut buf = Vec::with_capacity(128);
+    let mut stdin = io::stdin();
+    let mut tmp = [0u8; 64];
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid pollfd pointing to stdin fd 0.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(80) as libc::c_int) };
+        if rc <= 0 {
+            break;
+        }
+        let Ok(n) = stdin.read(&mut tmp) else { break };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(light) = parse_terminal_theme_reply(&buf) {
+            // Drain any trailing bytes from the second reply within a 10ms window so they
+            // don't leak into `EventStream`.
+            let drain_until = Instant::now() + Duration::from_millis(12);
+            while Instant::now() < drain_until {
+                let mut pfd = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5) };
+                if rc <= 0 {
+                    break;
+                }
+                if stdin.read(&mut tmp).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            return Some(light);
+        }
+    }
+    parse_terminal_theme_reply(&buf)
+}
+
+#[cfg(not(unix))]
+fn query_terminal_light_mode() -> Option<bool> {
+    None
+}
+
+/// Parse DSR `?997;<1|2>n` or OSC 11 `rgb:RRRR/GGGG/BBBB` replies into `Some(is_light)`.
+pub fn parse_terminal_theme_reply(bytes: &[u8]) -> Option<bool> {
+    let s = String::from_utf8_lossy(bytes);
+    if s.contains("\x1b[?997;2n") {
+        return Some(true);
+    }
+    if s.contains("\x1b[?997;1n") {
+        return Some(false);
+    }
+    if let Some(idx) = s.find("11;rgb:") {
+        let rest = &s[idx + "11;rgb:".len()..];
+        let end = rest
+            .find(['\x07', '\x1b'])
+            .unwrap_or(rest.len());
+        let mut parts = rest[..end].split('/');
+        let r = parse_hex_channel(parts.next()?)?;
+        let g = parse_hex_channel(parts.next()?)?;
+        let b = parse_hex_channel(parts.next()?)?;
+        // Relative luminance (sRGB approx): > 0.5 means light background.
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        return Some(lum > 0.5);
+    }
+    None
+}
+
+fn parse_hex_channel(hex: &str) -> Option<f64> {
+    if hex.is_empty() || hex.len() > 4 {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    let max = ((1u32 << (hex.len() * 4)) - 1) as f64;
+    Some(val as f64 / max)
+}
+
+fn colorfgbg_is_light() -> Option<bool> {
+    let v = std::env::var("COLORFGBG").ok()?;
+    let bg: u32 = v.rsplit(';').next()?.trim().parse().ok()?;
+    Some(bg == 7 || bg >= 10)
+}
+
+/// Check macOS system appearance (`defaults read -g AppleInterfaceStyle`).
+/// Returns `Some(false)` in Dark mode, `Some(true)` in Light mode, `None` on non-macOS.
+pub fn os_light_mode() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(!text.trim().eq_ignore_ascii_case("dark"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn parses_dsr_and_osc11_replies() {
+        assert_eq!(parse_terminal_theme_reply(b"\x1b[?997;2n"), Some(true));
+        assert_eq!(parse_terminal_theme_reply(b"\x1b[?997;1n"), Some(false));
+        assert_eq!(
+            parse_terminal_theme_reply(b"\x1b]11;rgb:ffff/fafa/f0f0\x07"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_terminal_theme_reply(b"\x1b]11;rgb:1818/1818/1818\x1b\\"),
+            Some(false)
+        );
+        assert_eq!(parse_terminal_theme_reply(b"garbage"), None);
+    }
 }

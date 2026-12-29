@@ -1,6 +1,6 @@
-//! Background commands still running, on one line, plus a compact bottom-anchored log-tail
-//! overlay (`JobLog`) opened by clicking the jobs line or a `~ <cmd>` line in a stretch.
-use super::theme::{ACCENT, DIM, INK, MUTED, RULE};
+//! Compact bottom-anchored log-tail overlay (`JobLog`) opened by clicking the bottom bar's
+//! background-command indicator or a `~ <cmd>` line in a stretch.
+use super::theme::{accent, dim, ink, muted, rule};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_view::activity::classify_command;
@@ -12,61 +12,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 use std::io::{Read, Seek, SeekFrom};
-
-pub struct JobsLine;
-
-impl Component for JobsLine {
-    fn height(&mut self, _width: u16, cx: &Cx) -> u16 {
-        if cx.session.jobs.is_empty() {
-            0
-        } else if cx.session.queue.items.is_empty() {
-            // Keep one breathing row off the transcript when no queued steers sit above us.
-            2
-        } else {
-            1
-        }
-    }
-
-    fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if area.height == 0 {
-            return;
-        }
-        let jobs = &cx.session.jobs;
-        let Some(first) = jobs.first() else { return };
-        let n = jobs.len();
-        let ms = cx.now.saturating_duration_since(first.since).as_millis() as u64;
-        let mut spans = vec![Span::styled(
-            format!(
-                "{JOB_GLYPH} {n} background command{}{}",
-                if n == 1 { "" } else { "s" },
-                took_suffix(ms)
-            ),
-            MUTED,
-        )];
-        if cx.details {
-            for job in jobs {
-                spans.push(Span::styled(
-                    format!(" · {}: {}", job.id, one_line(&job.command, 40)),
-                    DIM,
-                ));
-            }
-        } else if cx.mouse {
-            spans.push(Span::styled(" · click to peek log", DIM));
-        }
-        let width = area
-            .width
-            .saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN);
-        Line::from(truncate(spans, width as usize)).render(
-            Rect::new(
-                area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
-                area.y + area.height - 1,
-                width,
-                1,
-            ),
-            canvas.buf,
-        );
-    }
-}
 
 /// Compact bottom-anchored log-tail peek for a running background job.
 pub struct JobLog {
@@ -123,17 +68,17 @@ impl Component for JobLog {
         let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
         let width = panel.width.saturating_sub(4) as usize;
 
-        Span::styled("─".repeat(panel.width as usize), RULE)
+        Span::styled("─".repeat(panel.width as usize), rule())
             .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
 
         if jobs.is_empty() {
             Line::from(vec![
-                Span::styled("─ ", RULE),
-                Span::styled("Background job ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled("─ ", rule()),
+                Span::styled("Background job ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
             ])
             .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
-            Span::styled("No background commands running", MUTED).render(row(2), canvas.buf);
-            Line::styled("esc back", DIM).render(row(panel.height - 1), canvas.buf);
+            Span::styled("No background commands running", muted()).render(row(2), canvas.buf);
+            Line::styled("esc back", dim()).render(row(panel.height - 1), canvas.buf);
             return;
         }
 
@@ -152,31 +97,31 @@ impl Component for JobLog {
             String::new()
         };
         Line::from(vec![
-            Span::styled("─ ", RULE),
+            Span::styled("─ ", rule()),
             Span::styled(
                 format!("{JOB_GLYPH} {name}{} ", took_suffix(ms)),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(accent()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{}{count_tag} ", job.id), DIM),
+            Span::styled(format!("{}{count_tag} ", job.id), dim()),
         ])
         .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
 
         Line::from(truncate(
-            vec![Span::styled(one_line(&job.command, width), DIM)],
+            vec![Span::styled(one_line(&job.command, width), dim())],
             width,
         ))
         .render(row(1), canvas.buf);
 
         let tail = read_tail(&job.log_path, max_log_rows.max(1));
         if tail.is_empty() {
-            Span::styled("(no output yet)", DIM).render(row(3), canvas.buf);
+            Span::styled("(no output yet)", dim()).render(row(3), canvas.buf);
         } else {
             for (i, line) in tail.iter().enumerate() {
                 let y = 3 + i as u16;
                 if y >= panel.height.saturating_sub(1) {
                     break;
                 }
-                Line::from(truncate(vec![Span::styled(line.clone(), INK)], width))
+                Line::from(truncate(vec![Span::styled(line.clone(), ink())], width))
                     .render(row(y), canvas.buf);
             }
         }
@@ -186,7 +131,7 @@ impl Component for JobLog {
         } else {
             "k stop background jobs · esc back"
         };
-        Line::styled(hint, DIM).render(row(panel.height.saturating_sub(1)), canvas.buf);
+        Line::styled(hint, dim()).render(row(panel.height.saturating_sub(1)), canvas.buf);
     }
 
     fn key(&mut self, key: &KeyEvent, cx: &Cx) -> Outcome {

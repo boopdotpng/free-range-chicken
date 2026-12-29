@@ -1,7 +1,7 @@
 //! Layout for one timeline block at one width. Pure apart from asking the gallery to decode an
 //! image it is about to show; the transcript caches the result per item revision.
 use super::{Cx, markdown, stretch};
-use super::theme::{CHIP, DIM, FAILED, INK, MUTED, PAPER, SETTLED};
+use super::theme::{self, chip, dim, ink, muted, settled};
 use super::wrap::wrap;
 use crate::images::{self, Gallery, Slot};
 use chicken_view::tuning::chick_name;
@@ -36,14 +36,16 @@ pub struct Laid {
     pub lines: Vec<Line<'static>>,
     /// (row, column, label, url) of a label to hyperlink.
     pub link: Option<(usize, usize, String, String)>,
-    /// The first line's dot breathes.
-    pub live: bool,
-    /// Changes with time (a live stretch's timers and breathing pip): lay out every frame.
+    /// A streak of failures overrides the live header's animation.
+    pub trouble: bool,
+    /// Child rows have independent clocks and heartbeats.
     pub volatile: bool,
     /// (row, activity ID) of subagent lines, to open that chick's view on click.
     pub agents: Vec<(usize, String)>,
     /// (row, job ID) of background job lines, to peek at the log tail on click.
     pub jobs: Vec<(usize, String)>,
+    /// (row, label, path) of `read` image beats/steps (click to expand).
+    pub image_rows: Vec<(usize, String, PathBuf)>,
     /// True for stretches (row 0 is clickable to fold/unfold just that stretch).
     pub stretch: bool,
     /// Inline image frames inside this block (for Retina placement + click-to-expand).
@@ -82,7 +84,7 @@ pub fn layout(
                     ready: img.ready,
                 })
                 .collect();
-            hanging("● ", Style::new().fg(INK), md_lines)
+            hanging("● ", Style::new().fg(ink()), md_lines)
         }
         Block::Stretch(st) => {
             let s = stretch::layout(
@@ -94,24 +96,25 @@ pub fn layout(
                 cx.now,
                 cx.reduced_motion,
             );
-            laid.live = s.breathing;
-            laid.volatile = st.live() || !st.agents.is_empty() || !st.jobs.is_empty();
+            laid.trouble = s.trouble;
+            laid.volatile = !st.agents.is_empty() || !st.jobs.is_empty();
             laid.agents = s.agents;
             laid.jobs = s.jobs;
+            laid.image_rows = s.image_rows;
             laid.stretch = true;
             s.lines
         }
         Block::Status { text, failed } => {
-            let dot = if *failed { FAILED } else { MUTED };
+            let dot = if *failed { theme::failed() } else { muted() };
             let shown = rewrite_chick_prefix(text);
-            let mut lines = prefixed("● ", "  ", &[Span::styled(shown, SETTLED)], width);
+            let mut lines = prefixed("● ", "  ", &[Span::styled(shown, settled())], width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
                 first.style = Style::new().fg(dot);
             }
             lines
         }
         Block::Job { text, failed } => {
-            let color = if *failed { FAILED } else { DIM };
+            let color = if *failed { theme::failed() } else { dim() };
             let glyph = format!("{} ", chicken_view::tuning::JOB_GLYPH);
             prefixed(&glyph, "  ", &[Span::styled(text.clone(), color)], width)
                 .into_iter()
@@ -126,36 +129,36 @@ pub fn layout(
         Block::Message { from, text } => {
             let sender = chick_name(from);
             let spans = [
-                Span::styled(format!("{sender}: "), Style::new().fg(CHIP)),
-                Span::styled(text.trim_end().to_owned(), INK),
+                Span::styled(format!("{sender}: "), Style::new().fg(chip())),
+                Span::styled(text.trim_end().to_owned(), ink()),
             ];
             let mut lines = prefixed("✉ ", "  ", &spans, width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                first.style = Style::new().fg(CHIP);
+                first.style = Style::new().fg(chip());
             }
             // A compact row; Ctrl+O shows the whole message.
             if !cx.details && lines.len() > MESSAGE_ROWS {
                 lines.truncate(MESSAGE_ROWS);
                 if let Some(last) = lines.last_mut() {
-                    last.spans.push(Span::styled(" …", Style::new().fg(MUTED)));
+                    last.spans.push(Span::styled(" …", Style::new().fg(muted())));
                 }
             }
             lines
         }
         Block::Note(text, tone) => {
             let color = match tone {
-                Tone::Muted => MUTED,
-                Tone::Accent => super::theme::ACCENT,
-                Tone::Good => super::theme::GREEN,
-                Tone::Error => FAILED,
+                Tone::Muted => muted(),
+                Tone::Accent => super::theme::accent(),
+                Tone::Good => super::theme::green(),
+                Tone::Error => theme::failed(),
             };
             prefixed("", "", &[Span::styled(text.clone(), color)], width)
         }
         Block::Divider { text, detail } => {
-            let dim = Style::new().fg(super::theme::DIM);
+            let dim = Style::new().fg(super::theme::dim());
             let mut lines = prefixed("── ", "   ", &[Span::styled(text.clone(), dim)], width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                first.style = Style::new().fg(super::theme::RULE);
+                first.style = Style::new().fg(super::theme::rule());
             }
             // Ctrl+O: where the thread before it lives.
             if cx.details && !detail.is_empty() {
@@ -199,14 +202,14 @@ fn rewrite_chick_prefix(text: &str) -> String {
 
 /// A user message or delivered steer: a marker and text on a full-width paper background.
 fn paper(marker: &str, text: &str, width: usize) -> Vec<Line<'static>> {
-    let ink = [Span::styled(text.trim_end().to_owned(), INK)];
+    let ink = [Span::styled(text.trim_end().to_owned(), ink())];
     prefixed(marker, "  ", &ink, width)
         .into_iter()
         .map(|mut line| {
             if let Some(first) = line.spans.first_mut() {
-                first.style = Style::new().fg(MUTED);
+                first.style = Style::new().fg(muted());
             }
-            line.style(Style::new().bg(PAPER))
+            line.style(Style::new().bg(theme::paper()))
         })
         .collect()
 }
@@ -248,8 +251,8 @@ fn hanging(marker: &str, style: Style, lines: Vec<Line<'static>>) -> Vec<Line<'s
 fn image(img: &ImageRef, width: usize, gallery: &Gallery) -> (Vec<Line<'static>>, Option<ImageBox>) {
     gallery.request(&img.path, img.data_base64.as_deref());
     let mut lines = vec![Line::from(vec![
-        Span::styled("  └ ", MUTED),
-        Span::styled(img.label.clone(), INK),
+        Span::styled("  └ ", muted()),
+        Span::styled(img.label.clone(), ink()),
     ])];
     let (thumb, note) = match gallery.get(&img.path) {
         Some(Slot::Ready(t)) => (Some(t), String::new()),

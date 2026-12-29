@@ -45,11 +45,21 @@ pub fn clock(ms: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// A large pasted text block folded into a single compact chip in the composer, expanded back
+/// to its full contents when submitted to the model.
+#[derive(Clone, Debug)]
+pub struct PasteChip {
+    pub n: usize,
+    pub lines: usize,
+    pub text: String,
+}
+
 /// An attachment in the draft.
 #[derive(Clone, Debug)]
 pub enum Chip {
     Image(ImageChip),
     Audio(AudioChip),
+    Paste(PasteChip),
 }
 
 impl Chip {
@@ -57,6 +67,13 @@ impl Chip {
         match self {
             Chip::Image(img) => format!("[Image #{}]", img.n),
             Chip::Audio(a) => format!("[Audio #{} {}]", a.n, a.clock()),
+            Chip::Paste(p) => {
+                if p.lines > 1 {
+                    format!("[Pasted text #{} · {} lines]", p.n, p.lines)
+                } else {
+                    format!("[Pasted text #{} · {} chars]", p.n, p.text.chars().count())
+                }
+            }
         }
     }
 }
@@ -288,6 +305,7 @@ pub struct Composer {
     pub chips: Vec<Chip>,
     images: usize,
     audio: usize,
+    pastes: usize,
 }
 
 impl Composer {
@@ -338,6 +356,17 @@ impl Composer {
             .collect()
     }
 
+    pub fn add_paste(&mut self, text: String) -> usize {
+        self.pastes += 1;
+        let lines = text.lines().count().max(1);
+        self.chips.push(Chip::Paste(PasteChip {
+            n: self.pastes,
+            lines,
+            text,
+        }));
+        self.chips.len() - 1
+    }
+
     pub fn take(&mut self) -> String {
         std::mem::take(&mut self.draft).text
     }
@@ -347,8 +376,21 @@ impl Composer {
         self.draft.insert(raw);
     }
 
-    /// Markers replaced by labels: what the model and Vim see.
+    /// What the model sees on submit: image/audio markers become their labels, and folded
+    /// paste chips expand back into their full text.
     pub fn expand(&self, raw: &str) -> String {
+        raw.graphemes(true)
+            .map(|g| match chip_index(g).and_then(|i| self.chips.get(i)) {
+                Some(Chip::Paste(p)) => p.text.clone(),
+                Some(chip) => chip.label(),
+                None => g.to_owned(),
+            })
+            .collect()
+    }
+
+    /// What Vim sees (Ctrl+G): every chip, including folded pastes, stays a compact label so
+    /// `collapse()` can round-trip it back into a marker.
+    pub fn expand_for_editor(&self, raw: &str) -> String {
         raw.graphemes(true)
             .map(|g| match chip_index(g).and_then(|i| self.chips.get(i)) {
                 Some(chip) => chip.label(),
@@ -541,5 +583,19 @@ mod tests {
         d.cursor = d.word_right();
         assert_eq!(d.cursor, d.text.len(), "the chip counts as one word");
         assert_eq!(d.word_left(), 2);
+    }
+
+    #[test]
+    fn paste_chips_fold_in_editor_and_expand_for_model() {
+        let mut c = Composer::default();
+        let big = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8";
+        let i = c.add_paste(big.into());
+        c.draft.insert("Review:\n");
+        c.draft.insert_chip(i);
+        assert_eq!(c.chips[i].label(), "[Pasted text #1 · 8 lines]");
+        let for_vim = c.expand_for_editor(&c.draft.text);
+        assert_eq!(for_vim, "Review:\n[Pasted text #1 · 8 lines]");
+        assert_eq!(c.collapse(&for_vim), c.draft.text);
+        assert_eq!(c.expand(&c.draft.text), format!("Review:\n{big}"));
     }
 }

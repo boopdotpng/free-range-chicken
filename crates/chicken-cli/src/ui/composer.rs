@@ -1,7 +1,7 @@
 //! The input box: a rule, the word-wrapped draft with a hanging indent, and a rule. Editing
 //! happens here; anything with effects outside the draft becomes an `Action`. The bottom rule
 //! is left for the footer to label.
-use super::theme::{CHIP, CHIP_SELECTED, DIM, FAILED, MUTED, RULE};
+use super::theme::{chip, chip_selected, dim, failed, muted, rule};
 use super::{Action, Canvas, Component, Cx, Outcome};
 use chicken_view::draft::{Chip, Composer, chip_index, sanitize};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20,6 +20,10 @@ pub struct ComposerView {
     width: usize,
     /// A voice note being recorded; set by the app before each frame. Shown on the top rule.
     pub recording: Option<RecordingView>,
+    /// Submitted raw drafts in this session, oldest first, for Up/Down history recall.
+    history: Vec<String>,
+    history_idx: Option<usize>,
+    history_saved: String,
 }
 
 /// What the top rule shows while recording.
@@ -35,17 +39,17 @@ impl RecordingView {
     fn spans(&self) -> Vec<Span<'static>> {
         let clock = chicken_view::draft::clock(self.elapsed_ms);
         let mut spans = vec![
-            Span::styled("─ ", RULE),
-            Span::styled("● REC ", Style::new().fg(FAILED)),
+            Span::styled("─ ", rule()),
+            Span::styled("● REC ", Style::new().fg(failed())),
             Span::raw(format!("{clock} ")),
-            Span::styled(self.meter.clone(), Style::new().fg(CHIP)),
+            Span::styled(self.meter.clone(), Style::new().fg(chip())),
         ];
         let hint = if self.capped {
             " · max length reached · Enter to attach · Esc cancel "
         } else {
             " · Enter or Ctrl+R to attach · Esc cancel "
         };
-        spans.push(Span::styled(hint, DIM));
+        spans.push(Span::styled(hint, dim()));
         spans
     }
 }
@@ -53,6 +57,57 @@ impl RecordingView {
 impl ComposerView {
     fn content_width(width: u16) -> usize {
         (width as usize).saturating_sub(3).max(1)
+    }
+
+    /// Remember a submitted prompt for Up/Down recall (deduping consecutive repeats).
+    pub fn record_history(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(raw.to_owned());
+        }
+        self.history_idx = None;
+        self.history_saved.clear();
+    }
+
+    fn history_prev(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        let next = match self.history_idx {
+            None => {
+                if !self.model.draft.text.is_empty() {
+                    return false;
+                }
+                self.history_saved = self.model.draft.text.clone();
+                self.history.len() - 1
+            }
+            Some(0) => return true,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(next);
+        let entry = self.history[next].clone();
+        self.model.set(&entry);
+        true
+    }
+
+    fn history_next(&mut self) -> bool {
+        let Some(i) = self.history_idx else {
+            return false;
+        };
+        if i + 1 < self.history.len() {
+            let next = i + 1;
+            self.history_idx = Some(next);
+            let entry = self.history[next].clone();
+            self.model.set(&entry);
+        } else {
+            self.history_idx = None;
+            let saved = std::mem::take(&mut self.history_saved);
+            self.model.set(&saved);
+        }
+        true
     }
 
     /// Move the cursor one wrapped row up or down. False at the first or last row.
@@ -92,16 +147,14 @@ impl Component for ComposerView {
             .rows(Self::content_width(width), &self.model.chips)
             .len();
         let max = (cx.screen_height as usize / 3).max(1);
-        // Top rule, draft rows, bottom rule, plus 1 breathing row below so the bottom rule clears
-        // rounded macOS terminal corners cleanly.
-        rows.min(max) as u16 + 3
+        // Top rule, draft rows, bottom rule. Status/jobs/effort live on the 1 row beneath.
+        rows.min(max) as u16 + 2
     }
 
     fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
         if area.height < 3 {
             return;
         }
-        let bottom_pad = u16::from(area.height >= 4);
         let width = area.width as usize;
         let content = Self::content_width(area.width);
         self.width = content;
@@ -109,13 +162,13 @@ impl Component for ComposerView {
         let draft = &mut self.model.draft;
         let total = draft.rows(content, chips).len();
         let (crow, ccol) = draft.cursor_pos(chips);
-        let n = (area.height as usize - 2 - bottom_pad as usize).min(total).max(1);
+        let n = (area.height as usize - 2).min(total).max(1);
         let start = crow.saturating_sub(n - 1).min(total - n);
-        let rule = Span::styled("─".repeat(width), RULE);
+        let rule = Span::styled("─".repeat(width), rule());
         rule.clone()
             .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
         rule.render(
-            Rect::new(area.x, area.y + area.height - 1 - bottom_pad, area.width, 1),
+            Rect::new(area.x, area.y + area.height - 1, area.width, 1),
             canvas.buf,
         );
         if let Some(rec) = &self.recording {
@@ -125,7 +178,7 @@ impl Component for ComposerView {
             );
         } else if let Some(title) = &self.title {
             let label = format!("─ {title} ");
-            Span::styled(label, MUTED).render(
+            Span::styled(label, muted()).render(
                 Rect::new(area.x, area.y, area.width.saturating_sub(2), 1),
                 canvas.buf,
             );
@@ -133,19 +186,19 @@ impl Component for ComposerView {
         let near = draft.chip_near_cursor();
         for r in 0..n {
             let i = start + r;
-            let mut spans = vec![Span::styled(if i == 0 { "❯ " } else { "  " }, MUTED)];
+            let mut spans = vec![Span::styled(if i == 0 { "❯ " } else { "  " }, muted())];
             let mut run = String::new();
             for g in draft.row_text(i).graphemes(true) {
                 match chip_index(g).and_then(|c| chips.get(c).map(|chip| (c, chip))) {
-                    Some((c, chip)) => {
+                    Some((c, ch)) => {
                         spans.push(Span::raw(std::mem::take(&mut run)));
-                        let style = Style::new().fg(CHIP);
+                        let style = Style::new().fg(chip());
                         let style = if near == Some(c) {
-                            style.bg(CHIP_SELECTED)
+                            style.bg(chip_selected())
                         } else {
                             style
                         };
-                        spans.push(Span::styled(chip.label(), style));
+                        spans.push(Span::styled(ch.label(), style));
                     }
                     None => run.push_str(g),
                 }
@@ -160,9 +213,31 @@ impl Component for ComposerView {
         canvas.cursor = Some((area.x + x, area.y + 1 + (crow - start) as u16));
     }
 
-    fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
+    fn key(&mut self, key: &KeyEvent, cx: &Cx) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up => {
+                if !self.vertical(false) {
+                    if !cx.session.queue.items.is_empty() {
+                        return Outcome::Act(Action::RestoreSteers);
+                    }
+                    if self.history_prev() {
+                        return Outcome::Handled;
+                    }
+                    return Outcome::Act(Action::RestoreSteers);
+                }
+                return Outcome::Handled;
+            }
+            KeyCode::Down if !ctrl && !alt && !key.modifiers.contains(KeyModifiers::SUPER) => {
+                if !self.vertical(true) {
+                    self.history_next();
+                }
+                return Outcome::Handled;
+            }
+            _ => {}
+        }
+        let mut edited = false;
         let draft = &mut self.model.draft;
         match key.code {
             KeyCode::Char('o') if ctrl => {
@@ -188,15 +263,10 @@ impl Component for ComposerView {
             KeyCode::Down if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => {
                 return Outcome::Ignored;
             }
-            KeyCode::Up => {
-                if !self.vertical(false) {
-                    return Outcome::Act(Action::RestoreSteers);
-                }
+            KeyCode::Char('u') if ctrl => {
+                *draft = Default::default();
+                edited = true;
             }
-            KeyCode::Down => {
-                self.vertical(true);
-            }
-            KeyCode::Char('u') if ctrl => *draft = Default::default(),
             KeyCode::Char('a') if ctrl => draft.cursor = 0,
             KeyCode::Char('e') if ctrl => draft.cursor = draft.text.len(),
             KeyCode::Home => draft.cursor = 0,
@@ -208,25 +278,54 @@ impl Component for ComposerView {
             KeyCode::Right if alt || ctrl => draft.cursor = draft.word_right(),
             KeyCode::Char('b') if alt => draft.cursor = draft.word_left(),
             KeyCode::Char('f') if alt => draft.cursor = draft.word_right(),
-            KeyCode::Backspace if alt || ctrl => draft.delete_word_back(),
-            KeyCode::Char('w' | 'h') if ctrl => draft.delete_word_back(),
-            KeyCode::Delete if alt => draft.delete_word_forward(),
-            KeyCode::Char('d') if alt => draft.delete_word_forward(),
+            KeyCode::Backspace if alt || ctrl => {
+                draft.delete_word_back();
+                edited = true;
+            }
+            KeyCode::Char('w' | 'h') if ctrl => {
+                draft.delete_word_back();
+                edited = true;
+            }
+            KeyCode::Delete if alt => {
+                draft.delete_word_forward();
+                edited = true;
+            }
+            KeyCode::Char('d') if alt => {
+                draft.delete_word_forward();
+                edited = true;
+            }
             KeyCode::Left => draft.cursor = draft.left(),
             KeyCode::Right => draft.cursor = draft.right(),
-            KeyCode::Backspace => draft.backspace(),
-            KeyCode::Delete => draft.delete(),
-            KeyCode::Char('j') if ctrl => draft.insert("\n"),
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => draft.insert("\n"),
+            KeyCode::Backspace => {
+                draft.backspace();
+                edited = true;
+            }
+            KeyCode::Delete => {
+                draft.delete();
+                edited = true;
+            }
+            KeyCode::Char('j') if ctrl => {
+                draft.insert("\n");
+                edited = true;
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                draft.insert("\n");
+                edited = true;
+            }
             KeyCode::Enter if !draft.text.trim().is_empty() => {
                 let raw = self.model.take();
+                self.record_history(&raw);
                 return Outcome::Act(Action::Submit { raw, later: alt });
             }
             KeyCode::Enter => {}
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
-                draft.insert(&sanitize(&c.to_string()))
+                draft.insert(&sanitize(&c.to_string()));
+                edited = true;
             }
             _ => return Outcome::Ignored,
+        }
+        if edited {
+            self.history_idx = None;
         }
         Outcome::Handled
     }

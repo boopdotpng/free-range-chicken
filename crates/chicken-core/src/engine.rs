@@ -579,6 +579,16 @@ impl Engine {
         &self.history
     }
 
+    /// True once at least one user or assistant message has been recorded in this thread.
+    pub fn has_messages(&self) -> bool {
+        self.history.iter().any(|i| {
+            matches!(
+                i,
+                HistoryItem::User { .. } | HistoryItem::AssistantMessage { .. }
+            )
+        })
+    }
+
     pub async fn session_id(&self) -> String {
         self.session.lock().await.session_id.clone()
     }

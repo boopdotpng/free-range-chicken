@@ -1,5 +1,5 @@
 //! `chicken resume` and in-TUI `/resume`: search this directory's threads by opening prompt.
-use super::theme::{ACCENT, DIM, INK, MUTED, PAPER, RULE, STRAW};
+use super::theme::{accent, dim, ink, muted, paper, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::session::ThreadSummary;
@@ -66,20 +66,20 @@ impl<'a> ThreadPicker<'a> {
             .selected
             .saturating_sub(height / 2)
             .min(matches.len().saturating_sub(height));
-        Span::styled("Resume a thread", ACCENT).bold().render(row(0), buf);
-        Line::from(vec![Span::styled("Search  ", MUTED), Span::raw(self.query.clone())])
+        Span::styled("Resume a thread", accent()).bold().render(row(0), buf);
+        Line::from(vec![Span::styled("Search  ", muted()), Span::raw(self.query.clone())])
             .render(row(1), buf);
         if matches.is_empty() {
-            Span::styled("No matching threads", MUTED).render(row(3), buf);
+            Span::styled("No matching threads", muted()).render(row(3), buf);
         }
         for (i, thread) in matches.iter().skip(start).take(height).enumerate() {
             let active = start + i == self.selected;
             Line::from(vec![
-                Span::styled(if active { "❯ " } else { "  " }, ACCENT),
-                Span::styled(format!("{:<10}", age(thread)), MUTED),
+                Span::styled(if active { "❯ " } else { "  " }, accent()),
+                Span::styled(format!("{:<10}", age(thread)), muted()),
                 Span::styled(
                     clean(&thread.title),
-                    if active { ACCENT } else { Color::Reset },
+                    if active { accent() } else { Color::Reset },
                 ),
             ])
             .render(row(i as u16 + 3), buf);
@@ -210,25 +210,25 @@ impl Component for ResumeOverlay {
         let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
         let width = panel.width.saturating_sub(4) as usize;
 
-        Span::styled("─".repeat(panel.width as usize), RULE)
+        Span::styled("─".repeat(panel.width as usize), rule())
             .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
         Line::from(vec![
-            Span::styled("─ ", RULE),
-            Span::styled("Resume ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("─ ", rule()),
+            Span::styled("Resume ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
         ])
         .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
 
         // Search line.
         Line::from(vec![
-            Span::styled("Search  ", DIM),
-            Span::styled(self.query.clone(), INK),
+            Span::styled("Search  ", dim()),
+            Span::styled(self.query.clone(), ink()),
         ])
         .render(row(1), canvas.buf);
         let cx_pos = (panel.x + 2 + 8 + self.query.width() as u16).min(panel.right().saturating_sub(2));
         canvas.cursor = Some((cx_pos, panel.y + 1));
 
         if matches.is_empty() {
-            Span::styled("  No matching threads", MUTED).render(row(3), canvas.buf);
+            Span::styled("  No matching threads", muted()).render(row(3), canvas.buf);
         } else {
             let start = self
                 .selected
@@ -242,30 +242,30 @@ impl Component for ResumeOverlay {
                 if active {
                     canvas
                         .buf
-                        .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(PAPER));
+                        .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(paper()));
                 }
                 let spans = vec![
-                    Span::styled(if active { "❯ " } else { "  " }, ACCENT),
-                    Span::styled(if is_cur { "● " } else { "  " }, STRAW),
-                    Span::styled(format!("{:<8} ", age(thread)), DIM),
+                    Span::styled(if active { "❯ " } else { "  " }, accent()),
+                    Span::styled(if is_cur { "● " } else { "  " }, straw()),
+                    Span::styled(format!("{:<8} ", age(thread)), dim()),
                     Span::styled(
                         clean(&thread.title),
                         if active {
-                            Style::new().fg(INK).add_modifier(Modifier::BOLD)
+                            Style::new().fg(ink()).add_modifier(Modifier::BOLD)
                         } else {
-                            Style::new().fg(MUTED)
+                            Style::new().fg(muted())
                         },
                     ),
                 ];
                 let mut line = Line::from(truncate(spans, width));
                 if active {
-                    line = line.style(Style::new().bg(PAPER));
+                    line = line.style(Style::new().bg(paper()));
                 }
                 line.render(Rect::new(panel.x + 2, sy, width as u16, 1), canvas.buf);
             }
         }
 
-        Line::styled("type to filter · ↑↓ select · ↵ resume · esc cancel", DIM)
+        Line::styled("type to filter · ↑↓ select · ↵ resume · esc cancel", dim())
             .render(row(panel.height.saturating_sub(1)), canvas.buf);
     }
 

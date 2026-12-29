@@ -1,6 +1,6 @@
 //! Subagents: the Ctrl+T list of every subagent at any depth, and the header of one
 //! subagent's view (a pushed pane that reuses the transcript and composer).
-use super::theme::{ACCENT, CHIP, DIM, FAILED, INK, MUTED, PAPER, RULE};
+use super::theme::{accent, chip, dim, failed, ink, muted, paper, rule};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_view::format::{duration, one_line};
@@ -17,9 +17,9 @@ use std::time::Instant;
 pub fn facts(agent: &AgentView, now: Instant) -> Vec<Span<'static>> {
     let status = agent.status();
     let color = match status {
-        AgentStatus::Running => ACCENT,
-        AgentStatus::Failed(_) => FAILED,
-        _ => MUTED,
+        AgentStatus::Running => accent(),
+        AgentStatus::Failed(_) => failed(),
+        _ => muted(),
     };
     let label = match &status {
         AgentStatus::Failed(e) => format!("failed: {}", one_line(e, 60)),
@@ -35,7 +35,7 @@ pub fn facts(agent: &AgentView, now: Instant) -> Vec<Span<'static>> {
     if let Some(t) = agent.elapsed(now) {
         rest.push_str(&format!(" · {}", duration(t.as_secs() * 1000)));
     }
-    vec![Span::styled(label, color), Span::styled(rest, MUTED)]
+    vec![Span::styled(label, color), Span::styled(rest, muted())]
 }
 
 /// Ctrl+T: every subagent with its status. Enter opens one, `s` stops its turn, `x` closes it
@@ -74,19 +74,19 @@ impl Component for AgentList {
         let width = panel.width.saturating_sub(4) as usize;
 
         // Top separator rule with inline title.
-        Span::styled("─".repeat(panel.width as usize), RULE)
+        Span::styled("─".repeat(panel.width as usize), rule())
             .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
         Line::from(vec![
-            Span::styled("─ ", RULE),
+            Span::styled("─ ", rule()),
             Span::styled(
                 "The flock ",
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::new().fg(accent()).add_modifier(Modifier::BOLD),
             ),
         ])
         .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
 
         if all.is_empty() {
-            Span::styled("  No chicks yet", MUTED).render(row(2), canvas.buf);
+            Span::styled("  No chicks yet", muted()).render(row(2), canvas.buf);
         }
         let start = self
             .selected
@@ -104,31 +104,31 @@ impl Component for AgentList {
             if active {
                 canvas
                     .buf
-                    .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(PAPER));
+                    .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(paper()));
             }
             let name = format!("{}{}", "  ".repeat(*depth), agent.chick_title());
             let mut spans = vec![
-                Span::styled(if active { "❯ " } else { "  " }, ACCENT),
+                Span::styled(if active { "❯ " } else { "  " }, accent()),
                 Span::styled(
                     format!("{name:<name_w$}  "),
                     if active {
-                        Style::new().fg(INK).add_modifier(Modifier::BOLD)
+                        Style::new().fg(ink()).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(CHIP)
+                        Style::new().fg(chip())
                     },
                 ),
             ];
             spans.extend(facts(agent, cx.now));
             let mut line = Line::from(truncate(spans, width));
             if active {
-                line = line.style(Style::new().bg(PAPER));
+                line = line.style(Style::new().bg(paper()));
             }
             line.render(Rect::new(panel.x + 2, sy, width as u16, 1), canvas.buf);
         }
         let hint = match (&self.confirm, self.selected(cx)) {
             (Some(_), Some(agent)) => Line::from(vec![
-                Span::styled(format!("Close {} for good? ", agent.chick_title()), ACCENT),
-                Span::styled("x to confirm · esc to cancel", MUTED),
+                Span::styled(format!("Close {} for good? ", agent.chick_title()), accent()),
+                Span::styled("x to confirm · esc to cancel", muted()),
             ]),
             (_, Some(agent)) => {
                 let mut keys = vec!["↵ open"];
@@ -141,9 +141,9 @@ impl Component for AgentList {
                     _ => keys.push("x close"),
                 }
                 keys.push("esc back");
-                Line::styled(keys.join(" · "), DIM)
+                Line::styled(keys.join(" · "), dim())
             }
-            (_, None) => Line::styled("esc back", DIM),
+            (_, None) => Line::styled("esc back", dim()),
         };
         hint.render(row(panel.height.saturating_sub(1)), canvas.buf);
     }
@@ -210,19 +210,19 @@ impl Component for AgentHeader {
         }
         let width = area.width as usize - 2;
         let mut spans = vec![
-            Span::styled("◆ ", CHIP),
-            Span::styled(agent.chick_title(), CHIP).bold(),
-            Span::styled(" · ", MUTED),
+            Span::styled("◆ ", chip()),
+            Span::styled(agent.chick_title(), chip()).bold(),
+            Span::styled(" · ", muted()),
         ];
         spans.extend(facts(agent, cx.now));
         spans.push(Span::styled(
             format!("  {}", one_line(&agent.task, 200)),
-            DIM,
+            dim(),
         ));
         Line::from(truncate(spans, width))
             .render(Rect::new(area.x + 1, area.y, area.width - 2, 1), canvas.buf);
         if area.height > 1 {
-            Span::styled("─".repeat(area.width as usize), RULE)
+            Span::styled("─".repeat(area.width as usize), rule())
                 .render(Rect::new(area.x, area.y + 1, area.width, 1), canvas.buf);
         }
     }

@@ -2,7 +2,7 @@
 //! table rows and fenced blocks, so re-rendering committed text never shows half-parsed
 //! Markdown; a table grows by whole rows while it streams.
 use super::highlight;
-use super::theme::{CODE, DIM, LINK, MUTED, ROW_RULE, RULE};
+use super::theme::{code, dim, link, muted, row_rule, rule};
 use super::wrap::{self, wrap};
 use crate::images::{self, Gallery, Slot};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -133,20 +133,20 @@ impl<'a> Md<'a> {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(t) => self.text(&t, self.style()),
-            Event::Code(t) => self.text(&t, self.style().fg(CODE)),
+            Event::Code(t) => self.text(&t, self.style().fg(code())),
             Event::SoftBreak => self.text(" ", self.style()),
             Event::HardBreak => self.text("\n", self.style()),
             Event::Rule => {
                 self.flush();
                 self.gap();
                 let w = self.width.saturating_sub(self.quote * 2);
-                self.out.push(Line::styled("─".repeat(w), RULE));
+                self.out.push(Line::styled("─".repeat(w), rule()));
             }
             Event::TaskListMarker(done) => {
-                self.text(if done { "☑ " } else { "☐ " }, self.style().fg(MUTED))
+                self.text(if done { "☑ " } else { "☐ " }, self.style().fg(muted()))
             }
             Event::Html(t) | Event::InlineHtml(t) => self.text(&t, self.style()),
-            Event::InlineMath(t) | Event::DisplayMath(t) => self.text(&t, self.style().fg(CODE)),
+            Event::InlineMath(t) | Event::DisplayMath(t) => self.text(&t, self.style().fg(code())),
             Event::FootnoteReference(t) => self.text(&format!("[{t}]"), self.style()),
         }
     }
@@ -172,7 +172,7 @@ impl<'a> Md<'a> {
                     self.gap();
                 }
                 self.quote += 1;
-                self.push_style(|s| s.fg(MUTED).add_modifier(Modifier::ITALIC));
+                self.push_style(|s| s.fg(muted()).add_modifier(Modifier::ITALIC));
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
@@ -206,7 +206,7 @@ impl<'a> Md<'a> {
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } => {
                 self.link = Some((dest_url.to_string(), self.spans.len()));
-                self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                self.push_style(|s| s.fg(link()).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => {
                 self.image = Some((dest_url.to_string(), String::new()));
@@ -263,7 +263,7 @@ impl<'a> Md<'a> {
                         .collect();
                     let bare = url.trim_start_matches("mailto:");
                     if !url.is_empty() && shown != url && shown != bare {
-                        self.text(&format!(" ({url})"), Style::new().fg(DIM));
+                        self.text(&format!(" ({url})"), Style::new().fg(dim()));
                     }
                 }
             }
@@ -294,7 +294,7 @@ impl<'a> Md<'a> {
     fn prefixes(&mut self) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let mut base = Vec::new();
         for _ in 0..self.quote {
-            base.push(Span::styled("│ ", RULE));
+            base.push(Span::styled("│ ", rule()));
         }
         let nest = self.lists.len().saturating_sub(1);
         if nest > 0 {
@@ -306,7 +306,7 @@ impl<'a> Md<'a> {
             let marker = self.marker.take();
             let w = marker.as_ref().map_or(2, |m| m.width());
             match marker {
-                Some(m) => first.push(Span::styled(m, MUTED)),
+                Some(m) => first.push(Span::styled(m, muted())),
                 None => first.push(Span::raw(" ".repeat(w))),
             }
             rest.push(Span::raw(" ".repeat(w)));
@@ -341,8 +341,8 @@ impl<'a> Md<'a> {
             let block_start = self.out.len();
             let caption = Line::from(wrap::truncate(
                 vec![
-                    Span::styled(label.clone(), Style::new().fg(MUTED)),
-                    Span::styled(" · click to expand", Style::new().fg(DIM)),
+                    Span::styled(label.clone(), Style::new().fg(muted())),
+                    Span::styled(" · click to expand", Style::new().fg(dim())),
                 ],
                 self.width,
             ));
@@ -380,7 +380,7 @@ impl<'a> Md<'a> {
         } else {
             format!("[image: {alt} ({dest_url})]")
         };
-        self.text(&fallback, self.style().fg(MUTED));
+        self.text(&fallback, self.style().fg(muted()));
     }
 
     /// Emit the pending inline spans as wrapped rows.
@@ -403,7 +403,20 @@ impl<'a> Md<'a> {
             return;
         };
         let (first, rest) = self.prefixes();
-        let avail = self.width.saturating_sub(wrap::width(&rest)).max(4);
+        let rail = Span::styled("▏ ", rule());
+        let avail = self
+            .width
+            .saturating_sub(wrap::width(&rest) + 2)
+            .max(4);
+        let lang_tag = lang.trim();
+        let mut emitted_any = false;
+        if !lang_tag.is_empty() {
+            let mut hdr = first.clone();
+            hdr.push(Span::styled("▏ ", rule()));
+            hdr.push(Span::styled(lang_tag.to_owned(), Style::new().fg(dim())));
+            self.out.push(Line::from(hdr));
+            emitted_any = true;
+        }
         let lines: Vec<Vec<Span<'static>>> = match highlight::highlight(&lang, &code) {
             Some(lines) => lines
                 .into_iter()
@@ -411,17 +424,19 @@ impl<'a> Md<'a> {
                 .collect(),
             None => code
                 .lines()
-                .map(|l| vec![Span::styled(l.to_owned(), Style::new().fg(CODE))])
+                .map(|l| vec![Span::styled(l.to_owned(), Style::new().fg(super::theme::code()))])
                 .collect(),
         };
-        for (i, line) in lines.into_iter().enumerate() {
+        for line in lines {
             // Code keeps its indentation and is cut into rows rather than word-wrapped.
-            for (j, row) in chop(line, avail).into_iter().enumerate() {
-                let mut out = if i == 0 && j == 0 {
+            for row in chop(line, avail) {
+                let mut out = if !emitted_any {
+                    emitted_any = true;
                     first.clone()
                 } else {
                     rest.clone()
                 };
+                out.push(rail.clone());
                 out.extend(row);
                 self.out.push(Line::from(out));
             }
@@ -497,16 +512,16 @@ impl<'a> Md<'a> {
         let height = |cells: &Vec<Vec<Vec<Span<'static>>>>| cells.iter().map(Vec::len).max().unwrap_or(1);
         // When any body row wraps, thin rules between body rows show where each one ends.
         let ruled = laid.iter().skip(t.head_rows).any(|cells| height(cells) > 1);
-        let mut lines: Vec<Vec<Span<'static>>> = vec![vec![border("┌", "┬", "┐", RULE)]];
+        let mut lines: Vec<Vec<Span<'static>>> = vec![vec![border("┌", "┬", "┐", rule())]];
         for (r, cells) in laid.iter().enumerate() {
             if r > 0 && r == t.head_rows {
-                lines.push(vec![border("├", "┼", "┤", RULE)]);
+                lines.push(vec![border("├", "┼", "┤", rule())]);
             } else if ruled && r > t.head_rows {
-                lines.push(vec![border("├", "┼", "┤", ROW_RULE)]);
+                lines.push(vec![border("├", "┼", "┤", row_rule())]);
             }
             let height = height(cells);
             for k in 0..height {
-                let mut line = vec![Span::styled("│", RULE)];
+                let mut line = vec![Span::styled("│", rule())];
                 for (c, cell) in cells.iter().enumerate() {
                     let content = cell.get(k).cloned().unwrap_or_default();
                     let pad = widths[c].saturating_sub(wrap::width(&content));
@@ -518,12 +533,12 @@ impl<'a> Md<'a> {
                     line.push(Span::raw(" ".repeat(l + 1)));
                     line.extend(content);
                     line.push(Span::raw(" ".repeat(r + 1)));
-                    line.push(Span::styled("│", RULE));
+                    line.push(Span::styled("│", rule()));
                 }
                 lines.push(line);
             }
         }
-        lines.push(vec![border("└", "┴", "┘", RULE)]);
+        lines.push(vec![border("└", "┴", "┘", rule())]);
         for (i, line) in lines.into_iter().enumerate() {
             let mut spans = if i == 0 { first.clone() } else { rest.clone() };
             spans.extend(line);
@@ -573,7 +588,7 @@ mod tests {
         let lines = render("**Overall: strong.** Use `cargo test` and *care*.", 80);
         assert_eq!(plain(&lines), ["Overall: strong. Use cargo test and care."]);
         assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(lines[0].spans[2].style.fg, Some(CODE));
+        assert_eq!(lines[0].spans[2].style.fg, Some(code()));
     }
 
     #[test]
@@ -611,8 +626,9 @@ mod tests {
             [
                 "Run:",
                 "",
-                "cargo run -p chicken-cli -- --demo",
-                "  indented",
+                "▏ sh",
+                "▏ cargo run -p chicken-cli -- --demo",
+                "▏   indented",
                 "",
                 "ok"
             ]
@@ -668,8 +684,8 @@ mod tests {
             .filter(|l| l.spans.iter().any(|s| s.content.starts_with('├')))
             .map(|l| l.spans.iter().find(|s| s.content.starts_with('├')).unwrap().style.fg)
             .collect();
-        assert_eq!(rules[0], Some(RULE));
-        assert!(rules[1..].iter().all(|c| *c == Some(ROW_RULE)));
+        assert_eq!(rules[0], Some(rule()));
+        assert!(rules[1..].iter().all(|c| *c == Some(row_rule())));
     }
 
     #[test]

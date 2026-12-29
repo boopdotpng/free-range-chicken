@@ -430,12 +430,8 @@ impl ToolBroker {
 
         match &res {
             Ok(rr) => {
-                if let Some(img) = &rr.image {
-                    let _ = self.events_tx.send(AgentEvent::ImageDisplayed {
-                        image: img.clone(),
-                        caption: format!("read: {display}"),
-                    });
-                }
+                // Model `read` on an image stays inside the stretch (Option A): only explicit
+                // `show()` and MCP tool images push standalone inline blocks to the transcript.
                 self.stats.reads.fetch_add(1, Ordering::SeqCst);
                 let settled = if rr.was_duplicate {
                     format!("Reread {display}")
@@ -916,7 +912,7 @@ impl ToolBroker {
         );
 
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let shell = crate::profile::resolve_shell();
         let mut cmd = Command::new(&shell);
         cmd.arg("-c")
             .arg(command)
@@ -928,6 +924,13 @@ impl ToolBroker {
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", "true")
             .env("CHICKEN", "1")
+            // Strip shell-startup/behavior overrides that can hijack non-interactive bash.
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .env_remove("CDPATH")
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
             // Null stdin so tools that auto-detect piped stdin (like `rg <pat>` without a path)
             // search the workspace instead of blocking forever waiting for EOF.
             .stdin(Stdio::null())
@@ -957,32 +960,68 @@ impl ToolBroker {
 
         let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let live_log: Arc<std::sync::Mutex<Option<fs::File>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let fg_tail = Arc::new(std::sync::Mutex::new(LiveTail::new(
+            aid.clone(),
+            current_call_id(),
+            self.events_tx.clone(),
+        )));
 
         let out_clone = stdout_buf.clone();
+        let out_log = live_log.clone();
+        let out_tail = fg_tail.clone();
         let out_task = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             while let Ok(n) = stdout.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
-                out_clone.lock().await.extend_from_slice(&chunk[..n]);
+                let slice = &chunk[..n];
+                out_clone.lock().await.extend_from_slice(slice);
+                if let Ok(mut f) = out_log.lock()
+                    && let Some(file) = f.as_mut()
+                {
+                    use std::io::Write as _;
+                    let _ = file.write_all(slice);
+                    let _ = file.flush();
+                }
+                if let Ok(mut t) = out_tail.lock() {
+                    t.push(slice);
+                }
             }
         });
 
         let err_clone = stderr_buf.clone();
+        let err_log = live_log.clone();
+        let err_tail = fg_tail.clone();
         let err_task = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             while let Ok(n) = stderr.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
-                err_clone.lock().await.extend_from_slice(&chunk[..n]);
+                let slice = &chunk[..n];
+                err_clone.lock().await.extend_from_slice(slice);
+                if let Ok(mut f) = err_log.lock()
+                    && let Some(file) = f.as_mut()
+                {
+                    use std::io::Write as _;
+                    let _ = file.write_all(slice);
+                    let _ = file.flush();
+                }
+                if let Ok(mut t) = err_tail.lock() {
+                    t.push(slice);
+                }
             }
         });
 
         let wait_res = tokio::select! {
             r = tokio::time::timeout(grace, child.wait()) => r,
             _ = self.cancelled_since(gen0) => {
+                if let Ok(mut t) = fg_tail.lock() {
+                    t.stop();
+                }
                 kill_process_group(pgid);
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 let _ = tokio::time::timeout(Duration::from_millis(300), out_task).await;
@@ -1005,6 +1044,10 @@ impl ToolBroker {
                 );
             }
         };
+
+        if let Ok(mut t) = fg_tail.lock() {
+            t.stop();
+        }
 
         match wait_res {
             Ok(Ok(status)) => {
@@ -1065,6 +1108,31 @@ impl ToolBroker {
                     .await
                     .logs_dir
                     .join(format!("{job_id}.log"));
+                // Seed the live log file immediately with whatever has already streamed so
+                // clicking the background job in the TUI shows live output right away.
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(f, "$ {command}");
+                    {
+                        let ob = stdout_buf.lock().await;
+                        if !ob.is_empty() {
+                            let _ = f.write_all(&ob);
+                        }
+                    }
+                    {
+                        let eb = stderr_buf.lock().await;
+                        if !eb.is_empty() {
+                            let _ = f.write_all(&eb);
+                        }
+                    }
+                    let _ = f.flush();
+                    *live_log.lock().unwrap() = Some(f);
+                }
                 let done_slot = Arc::new(Mutex::new(None));
                 let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel();
 
@@ -1094,6 +1162,7 @@ impl ToolBroker {
                 let err_b = stderr_buf.clone();
                 let ev_tx = self.events_tx.clone();
                 let job_for_task = job.clone();
+                let live_log_for_task = live_log.clone();
 
                 tokio::spawn(async move {
                     let exit_code = tokio::select! {
@@ -1106,6 +1175,8 @@ impl ToolBroker {
                     };
                     let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
                     let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
+                    // Close the live streaming handle before writing the final structured log.
+                    *live_log_for_task.lock().unwrap() = None;
                     let dur = started.elapsed().as_millis() as u64;
                     let o = String::from_utf8_lossy(&out_b.lock().await).to_string();
                     let e = String::from_utf8_lossy(&err_b.lock().await).to_string();
@@ -1576,4 +1647,122 @@ pub fn truncate_preview(s: &str, max_bytes: usize) -> String {
         let cut = floor_char_boundary(s, max_bytes);
         format!("{}…", &s[..cut])
     }
+}
+
+/// Throttled rolling 3-line stdout/stderr tail for a running foreground shell command.
+struct LiveTail {
+    activity_id: String,
+    call_id: Option<String>,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
+    buf: Vec<u8>,
+    last_emit: Option<Instant>,
+    last_lines: Vec<String>,
+    stopped: bool,
+}
+
+impl LiveTail {
+    fn new(
+        activity_id: String,
+        call_id: Option<String>,
+        events_tx: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Self {
+        Self {
+            activity_id,
+            call_id,
+            events_tx,
+            buf: Vec::new(),
+            last_emit: None,
+            last_lines: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.stopped || bytes.is_empty() {
+            return;
+        }
+        self.buf.extend_from_slice(bytes);
+        const MAX_BUF: usize = 8 * 1024;
+        if self.buf.len() > MAX_BUF {
+            let drain = self.buf.len() - MAX_BUF;
+            self.buf.drain(..drain);
+        }
+        let now = Instant::now();
+        if self
+            .last_emit
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(90))
+        {
+            return;
+        }
+        let lines = extract_tail_lines(&self.buf, 3);
+        if !lines.is_empty() && lines != self.last_lines {
+            self.last_emit = Some(now);
+            self.last_lines = lines.clone();
+            let _ = self.events_tx.send(AgentEvent::ToolOutputTail {
+                activity_id: self.activity_id.clone(),
+                call_id: self.call_id.clone(),
+                lines,
+            });
+        }
+    }
+}
+
+/// Extract the last `max_lines` non-empty, ANSI-stripped lines from raw process output,
+/// respecting carriage-return progress overwrites (`foo\rbar` -> `bar`).
+fn extract_tail_lines(raw: &[u8], max_lines: usize) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n').rev() {
+        let visible = raw_line.rsplit('\r').find(|seg| !seg.trim().is_empty()).unwrap_or(raw_line);
+        let cleaned = strip_ansi_and_ctrl(visible);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            out.push(truncate_one_line(trimmed, 140));
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn strip_ansi_and_ctrl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
 }

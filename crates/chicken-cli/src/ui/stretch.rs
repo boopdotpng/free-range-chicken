@@ -1,21 +1,21 @@
 //! A stretch of tool calls.
 //!
 //! Live, it renders a compact **vertical condensed storyline**: a header with inline grain pips
-//! (carrying a gentle traveling golden highlight) and a single block clock, up to four
-//! chronological beats (consecutive reads/searches or repeated failures fold into one row,
+//! and a single block clock, up to four chronological beats (consecutive reads/searches
+//! or repeated failures fold into one row,
 //! older beats roll up into `┆ N earlier`), and a single live bottom row (`└`) peeking at the
-//! active step. Short completed stretches collapse to a single summary line; longer ones retain
-//! their quiet grain-pip trail, and clicking the header or pressing Ctrl+O unfolds every step.
+//! active step. Completed stretches collapse to a single summary line;
+//! clicking the header or pressing Ctrl+O unfolds every step.
 use super::theme::{
-    ACCENT, CHIP, DIM, FAILED, GREEN, INK, MUTED, RULE, SETTLED, STRAW, blend, pulse_chick,
+    accent, chip, dim, failed, green, ink, muted, rule, settled, straw, blend, pulse_chick,
 };
-use super::wrap;
+use super::{Cx, live, wrap};
 use chicken_view::activity::{StepKind, classify_command};
 use chicken_view::format::{took, took_suffix};
 use chicken_view::stretch::{Beat, Step};
 use chicken_view::tuning::{self, FAILED_GLYPH, STORYLINE_BEATS};
-use chicken_view::{AgentStatus, Outcome, Phase, Session, Stretch, Turn};
-use ratatui::style::{Modifier, Style};
+use chicken_view::{AgentStatus, Outcome, Session, Stretch, Turn};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -30,12 +30,14 @@ fn anim_epoch(now: Instant) -> Instant {
 
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
-    /// The header dot breathes (a live stretch that isn't in trouble).
-    pub breathing: bool,
+    /// Keep the failure signal steady in place of the animated header.
+    pub trouble: bool,
     /// (row, activity ID) of each `└ Pip · …` line, to open that chick's view.
     pub agents: Vec<(usize, String)>,
     /// (row, job ID) of each `~ <cmd> · …` line, to peek at its log tail.
     pub jobs: Vec<(usize, String)>,
+    /// (row, label, path) of `read` image beats/steps (Option A: click to expand).
+    pub image_rows: Vec<(usize, String, std::path::PathBuf)>,
 }
 
 pub fn layout(
@@ -49,27 +51,17 @@ pub fn layout(
 ) -> Laid {
     let live = st.live();
     let trouble = live && st.trouble();
-    let elapsed = took_suffix(st.elapsed(now).as_millis() as u64);
     let mut lines = Vec::new();
-    let dot = if trouble { FAILED } else { MUTED };
     if live {
-        let n = st.steps.len();
-        let s = if n == 1 { "" } else { "s" };
-        let mut header = vec![
-            Span::styled("● ", dot),
-            Span::styled("Working", Style::new().fg(INK).add_modifier(Modifier::BOLD)),
-        ];
-        if !st.steps.is_empty() {
-            header.push(Span::raw("  "));
-            header.extend(inline_pips(st, now, reduced_motion));
-        }
-        header.push(Span::styled(format!("  {n} step{s}{elapsed}"), MUTED));
-        lines.extend(indented(header, width));
+        // Reserve exactly one row. The transcript paints the clock, sun and pips at draw
+        // time so an animation tick never needs to measure the storyline again.
+        lines.push(Line::default());
     } else {
+        let elapsed = took_suffix(st.elapsed(now).as_millis() as u64);
         let name = |id: &str| session.agents.get(id).map(chicken_view::AgentView::chick_title);
         let header = format!("{}{elapsed}", st.summary_named(&name));
         lines.extend(indented(
-            vec![Span::styled("● ", dot), Span::styled(header, SETTLED)],
+            vec![Span::styled("● ", muted()), Span::styled(header, settled())],
             width,
         ));
         // Settled stretches collapse to their plain-English summary; click or Ctrl+O unfolds
@@ -78,9 +70,13 @@ pub fn layout(
             lines.push(strip(st, width));
         }
     }
+    let mut image_rows = Vec::new();
     if expanded {
         lines.push(legend(width));
-        lines.extend(steps(st, width, now));
+        let (step_lines, step_imgs) = steps(st, width, now);
+        let base = lines.len();
+        image_rows.extend(step_imgs.into_iter().map(|(r, l, p)| (base + r, l, p)));
+        lines.extend(step_lines);
         // Avoid duplicating the live step already listed in `steps()`; only show `now_line` when
         // between steps (e.g. thinking/waiting).
         if live
@@ -88,7 +84,7 @@ pub fn layout(
             && st.current().is_none()
             && let Some(turn) = &session.turn
         {
-            lines.push(now_line(st, turn, trouble, width, now));
+            lines.extend(now_lines(st, turn, trouble, width));
         }
     } else if live {
         let story = st.storyline(STORYLINE_BEATS);
@@ -99,12 +95,20 @@ pub fn layout(
         let last_idx = story.beats.len().saturating_sub(1);
         for (bi, beat) in story.beats.iter().enumerate() {
             let is_tail = !has_now && bi == last_idx;
+            let row_idx = lines.len();
+            if let Some(path) = &beat.image_path {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                image_rows.push((row_idx, label, path.clone()));
+            }
             lines.extend(beat_lines(beat, session, is_tail, width));
         }
         if has_now
             && let Some(turn) = &session.turn
         {
-            lines.push(now_line(st, turn, trouble, width, now));
+            lines.extend(now_lines(st, turn, trouble, width));
         }
     }
     let kids = children(st, session, width, now, reduced_motion);
@@ -114,9 +118,10 @@ pub fn layout(
     lines.extend(kids.lines);
     Laid {
         lines,
-        breathing: live && !trouble,
+        trouble,
         agents,
         jobs,
+        image_rows,
     }
 }
 
@@ -136,65 +141,58 @@ fn indented(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
 /// Semantic glyph & base color for a completed step pip.
 fn step_pip(step: &Step) -> (char, ratatui::style::Color) {
     if step.failed() {
-        (FAILED_GLYPH, FAILED)
+        (FAILED_GLYPH, failed())
     } else if step.live() {
-        ('●', ACCENT)
+        ('●', accent())
     } else {
         let kind = step.kind();
         let color = match kind {
-            StepKind::Read | StepKind::Search => DIM,
-            StepKind::Edit => STRAW,
-            StepKind::Agent | StepKind::Message => CHIP,
-            StepKind::Run if is_check_command(step) => GREEN,
-            StepKind::Run | StepKind::Mcp | StepKind::Wait | StepKind::Other => MUTED,
+            StepKind::Read | StepKind::Search => dim(),
+            StepKind::Edit => straw(),
+            StepKind::Agent | StepKind::Message => chip(),
+            StepKind::Run if is_check_command(step) => green(),
+            StepKind::Run | StepKind::Mcp | StepKind::Wait | StepKind::Other => muted(),
         };
         (tuning::glyph(kind), color)
     }
 }
 
-/// Inline grain pips on the live `Working` header: preserves each completed step's semantic
-/// color while sweeping a gentle traveling golden highlight across the most recent pips,
-/// followed by a calm pause.
-fn inline_pips(st: &Stretch, now: Instant, reduced_motion: bool) -> Vec<Span<'static>> {
-    let total = st.steps.len();
-    let skip = total.saturating_sub(INLINE_PIPS);
-    let mut spans = Vec::new();
-    if skip > 0 {
-        spans.push(Span::styled("…", DIM));
-    }
-    let slice = &st.steps[skip..];
-    let len = slice.len();
-    // Sweep across the last up-to-6 pips over 720ms, then pause 1180ms (1900ms total cycle).
-    let wave_pos: Option<f64> = if reduced_motion || st.trouble() || len == 0 {
-        None
+/// Always one row: on small terminals drop old pips before sacrificing the clock or count.
+pub fn header(st: &Stretch, trouble: bool, width: usize, cx: &Cx) -> Line<'static> {
+    let epoch = cx.session.turn.as_ref().map_or(st.started, |t| t.started);
+    let mut spans = if trouble {
+        vec![Span::styled("● ", failed()), Span::styled("Working…", ink()).bold()]
     } else {
-        let ms = now.saturating_duration_since(anim_epoch(now)).as_millis() % 1900;
-        if ms < 720 {
-            let window = len.min(6) as f64;
-            let start = len as f64 - window;
-            Some(start + (ms as f64 / 720.0) * window)
-        } else {
-            None
-        }
+        live::heading("Working…", cx.now.saturating_duration_since(epoch), cx.reduced_motion)
     };
-    for (i, step) in slice.iter().enumerate() {
-        let (c, base) = step_pip(step);
-        let color = if !step.failed()
-            && let Some(pos) = wave_pos
-        {
-            let dist = (i as f64 - pos).abs();
-            if dist < 1.6 {
-                let k = 0.5 * (1.0 + (dist / 1.6 * std::f64::consts::PI).cos());
-                blend(base, ACCENT, k * 0.65)
-            } else {
-                base
-            }
-        } else {
-            base
-        };
-        spans.push(Span::styled(c.to_string(), Style::new().fg(color)));
+    let n = st.steps.len();
+    let elapsed = took_suffix(st.elapsed(cx.now).as_millis() as u64);
+    let count = format!("  {n} step{}", if n == 1 { "" } else { "s" });
+    let remaining = width.saturating_sub(wrap::width(&spans) + elapsed.chars().count());
+    if count.len() <= remaining {
+        spans.push(Span::styled(count, muted()));
     }
-    spans
+    spans.push(Span::styled(elapsed, dim()));
+    let slots = width.saturating_sub(wrap::width(&spans) + 2).min(INLINE_PIPS);
+    if slots > 0 && n > 0 {
+        spans.push(Span::raw("  "));
+        if n > slots && slots > 1 {
+            spans.push(Span::styled("…", dim()));
+        }
+        let shown = if n > slots { (slots - 1).max(1) } else { n };
+        for step in &st.steps[n - shown..] {
+            let (pip, mut color) = step_pip(step);
+            // A small reward for real progress, not a second looping animation.
+            if !cx.reduced_motion && !trouble && !step.failed()
+                && let Some(end) = step.ended
+            {
+                let age = cx.now.saturating_duration_since(end).as_secs_f64();
+                color = blend(color, accent(), 1.0 - age / 0.65);
+            }
+            spans.push(Span::styled(pip.to_string(), color));
+        }
+    }
+    Line::from(spans)
 }
 
 /// Settled / expanded grain-pip EKG strip for longer stretches.
@@ -203,7 +201,7 @@ fn strip(st: &Stretch, width: usize) -> Line<'static> {
     let skip = st.steps.len().saturating_sub(avail);
     let mut spans = vec![Span::raw("  ")];
     if skip > 0 {
-        spans.push(Span::styled("…", DIM));
+        spans.push(Span::styled("…", dim()));
     }
     let skip = if skip > 0 { skip + 1 } else { 0 };
     for step in st.steps.iter().skip(skip) {
@@ -226,34 +224,34 @@ fn is_check_command(step: &Step) -> bool {
 /// `  ┆ earlier · 12 reads, 11 commands (2 failed), 1 edit`
 fn earlier_line(summary: &str, width: usize) -> Line<'static> {
     let spans = vec![
-        Span::styled("  ┆ ", RULE),
-        Span::styled(format!("earlier · {summary}"), DIM),
+        Span::styled("  ┆ ", rule()),
+        Span::styled(format!("earlier · {summary}"), dim()),
     ];
     Line::from(wrap::truncate(spans, width))
 }
 
 /// One chronological beat row (plus an optional dim italic error hint underneath if failed).
 fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Vec<Line<'static>> {
-    let failed = beat.ok == Some(false);
+    let is_failed = beat.ok == Some(false);
     let rail = if is_tail { "  └ " } else { "  │ " };
-    let rail_color = if failed { FAILED } else { RULE };
+    let rail_color = if is_failed { failed() } else { rule() };
     let mut spans = vec![
         Span::styled(rail, rail_color),
-        Span::styled(format!("{:<7} ", beat.verb), DIM),
+        Span::styled(format!("{:<7} ", beat.verb), dim()),
     ];
 
     let max_targets = 3usize;
-    let target_color = if beat.kind == StepKind::Edit || failed {
-        INK
+    let target_color = if beat.kind == StepKind::Edit || is_failed {
+        ink()
     } else if beat.kind == StepKind::Agent || beat.kind == StepKind::Message {
-        CHIP
+        chip()
     } else {
-        MUTED
+        muted()
     };
     if let Some(aid) = &beat.agent
         && let Some(agent) = session.agents.get(aid)
     {
-        spans.push(Span::styled(agent.chick_title(), CHIP));
+        spans.push(Span::styled(agent.chick_title(), chip()));
     } else if beat.targets.is_empty() {
         let label = match beat.kind {
             StepKind::Search => {
@@ -277,6 +275,8 @@ fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Ve
             .map(|t| {
                 if beat.kind == StepKind::Agent || beat.kind == StepKind::Message {
                     tuning::chick_name(t)
+                } else if beat.kind == StepKind::Read && t == "." {
+                    "./".to_owned()
                 } else {
                     t.clone()
                 }
@@ -286,23 +286,23 @@ fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Ve
         if beat.targets.len() > max_targets {
             spans.push(Span::styled(
                 format!(" +{}", beat.targets.len() - max_targets),
-                DIM,
+                dim(),
             ));
         }
     }
 
     if let Some((add, del)) = beat.diffstat {
-        spans.push(Span::styled(format!("  +{add}"), GREEN));
+        spans.push(Span::styled(format!("  +{add}"), green()));
         if del > 0 {
-            spans.push(Span::styled(format!(" −{del}"), FAILED));
+            spans.push(Span::styled(format!(" −{del}"), failed()));
         }
     }
 
     match beat.ok {
         Some(true) if beat.kind == StepKind::Run || beat.verb == "js" => {
-            spans.push(Span::styled("  ✓", GREEN));
+            spans.push(Span::styled("  ✓", green()));
             if let Some(t) = beat.took_ms.and_then(took) {
-                spans.push(Span::styled(format!(" {t}"), DIM));
+                spans.push(Span::styled(format!(" {t}"), dim()));
             }
         }
         Some(false) => {
@@ -313,24 +313,27 @@ fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Ve
             if beat.failed_count > 1 {
                 tail.push_str(&format!(" ×{}", beat.failed_count));
             }
-            spans.push(Span::styled(tail, FAILED));
+            spans.push(Span::styled(tail, failed()));
             if let Some(t) = beat.took_ms.and_then(took) {
-                spans.push(Span::styled(format!(" · {t}"), DIM));
+                spans.push(Span::styled(format!(" · {t}"), dim()));
             }
         }
         _ => {}
     }
 
     if beat.background {
-        spans.push(Span::styled(format!(" {}", tuning::BACKGROUND_NOTE), DIM));
+        spans.push(Span::styled(format!(" {}", tuning::BACKGROUND_NOTE), dim()));
+    }
+    if beat.image_path.is_some() {
+        spans.push(Span::styled("  · view", dim()));
     }
 
     let mut out = vec![Line::from(wrap::truncate(spans, width))];
     if let Some(hint) = &beat.error_hint {
-        let style = Style::new().fg(DIM).add_modifier(Modifier::ITALIC);
+        let style = Style::new().fg(dim()).add_modifier(Modifier::ITALIC);
         out.push(Line::from(wrap::truncate(
             vec![
-                Span::styled("  │ ", RULE),
+                Span::styled("  │ ", rule()),
                 Span::raw("        "),
                 Span::styled(hint.clone(), style),
             ],
@@ -340,17 +343,18 @@ fn beat_lines(beat: &Beat, session: &Session, is_tail: bool, width: usize) -> Ve
     out
 }
 
-/// The bottom live row (`└`) of an open stretch: shows the exact active step, peeking at
-/// streaming targets while the model writes arguments. The header carries the block's one clock.
-fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant) -> Line<'static> {
-    let mut spans = vec![Span::styled("  └ ", ACCENT)];
+/// The bottom live row (`└`) of an open stretch, plus up to 3 dim rolling stdout/stderr lines
+/// while a foreground shell command is running. The header carries the block's one clock.
+fn now_lines(st: &Stretch, turn: &Turn, trouble: bool, width: usize) -> Vec<Line<'static>> {
+    let mut spans = vec![Span::styled("  └ ", accent())];
+    let mut tail_lines: Vec<Line<'static>> = Vec::new();
     let live_step = st.current();
 
     if let Some(step) = live_step {
         match step.outcome {
             Outcome::Running => {
                 let verb = tuning::doing(step.kind());
-                spans.push(Span::styled(format!("{verb:<7} "), ACCENT));
+                spans.push(Span::styled(format!("{verb:<7} "), accent()));
                 let target = step
                     .targets
                     .last()
@@ -363,7 +367,7 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                     } else {
                         target
                     };
-                    spans.push(Span::styled(target, INK));
+                    spans.push(Span::styled(target, ink()));
                 }
                 let running_others = st
                     .steps
@@ -372,7 +376,17 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                     .count()
                     .saturating_sub(1);
                 if running_others > 0 {
-                    spans.push(Span::styled(format!(" +{running_others}"), DIM));
+                    spans.push(Span::styled(format!(" +{running_others}"), dim()));
+                }
+                // Show a calm 2–3 line rolling preview of live shell output while executing.
+                for line in step.live_tail.iter().take(3) {
+                    tail_lines.push(Line::from(wrap::truncate(
+                        vec![
+                            Span::styled("      ", dim()),
+                            Span::styled(line.clone(), dim()),
+                        ],
+                        width,
+                    )));
                 }
             }
             Outcome::Writing => {
@@ -388,44 +402,43 @@ fn now_line(st: &Stretch, turn: &Turn, trouble: bool, width: usize, now: Instant
                     StepKind::Mcp => "mcp",
                     StepKind::Wait | StepKind::Other => "call",
                 };
-                spans.push(Span::styled(format!("{verb:<7} "), ACCENT));
+                spans.push(Span::styled(format!("{verb:<7} "), accent()));
                 if let Some(target) = &step.preview_target {
                     let shown = if step.kind() == StepKind::Message {
                         tuning::chick_name(target)
                     } else {
                         target.clone()
                     };
-                    spans.push(Span::styled(shown, INK));
+                    spans.push(Span::styled(shown, ink()));
                 } else if step.kind() == StepKind::Run && step.tool != "code" {
-                    spans.push(Span::styled("command", MUTED));
+                    spans.push(Span::styled("command…", muted()));
+                } else {
+                    spans.push(Span::styled("…", muted()));
+                }
+                // For edits & heredocs, watch real `+N` / `−M` line counts climb live instead
+                // of showing noisy raw byte counts.
+                if let Some((add, del)) = step.live_diffstat {
+                    if add > 0 {
+                        spans.push(Span::styled(format!("  +{add}"), green()));
+                    }
+                    if del > 0 {
+                        let sep = if add > 0 { " " } else { "  " };
+                        spans.push(Span::styled(format!("{sep}−{del}"), failed()));
+                    }
                 }
             }
-            _ => {
-                spans.extend(phase_spans(turn, now));
-            }
+            _ => unreachable!("current step must be live"),
         }
     } else {
-        spans.extend(phase_spans(turn, now));
+        spans.push(Span::styled(live::phase(turn).to_lowercase(), muted()));
     }
 
     if trouble {
-        spans.push(Span::styled("   ↵ steer · esc stop", DIM));
+        spans.push(Span::styled("   ↵ steer · esc stop", dim()));
     }
-    Line::from(wrap::truncate(spans, width))
-}
-
-/// `writing · 6s`, shared with the inline transcript phase line.
-pub fn phase_spans(turn: &Turn, now: Instant) -> Vec<Span<'static>> {
-    let label = match turn.shown {
-        Phase::Waiting => "waiting",
-        Phase::Thinking => "thinking",
-        Phase::Writing => "writing",
-        Phase::Calling(kind) => tuning::writing(kind),
-        Phase::Running(kind) => tuning::doing(kind),
-        Phase::Compacting => "compacting",
-    };
-    let held = took_suffix(now.saturating_duration_since(turn.shown_since).as_millis() as u64);
-    vec![Span::styled(label.to_owned(), MUTED), Span::styled(held, DIM)]
+    let mut out = vec![Line::from(wrap::truncate(spans, width))];
+    out.extend(tail_lines);
+    out
 }
 
 /// Ctrl+O / unfolded stretch: what the grain pips mean.
@@ -436,32 +449,37 @@ fn legend(width: usize) -> Line<'static> {
             spans.push(Span::raw("  "));
         }
         let color = match *g {
-            '·' => DIM,
-            '•' => STRAW,
-            '◆' => CHIP,
-            c if c == FAILED_GLYPH => FAILED,
-            _ => MUTED,
+            '·' => dim(),
+            '•' => straw(),
+            '◆' => chip(),
+            c if c == FAILED_GLYPH => failed(),
+            _ => muted(),
         };
         spans.push(Span::styled(format!("{g} "), color));
-        spans.push(Span::styled(*what, DIM));
+        spans.push(Span::styled(*what, dim()));
     }
     Line::from(wrap::truncate(spans, width))
 }
 
 /// Ctrl+O / unfolded stretch: every step chronologically with its outcome, diffstat, and time.
-fn steps(st: &Stretch, width: usize, now: Instant) -> Vec<Line<'static>> {
+fn steps(
+    st: &Stretch,
+    width: usize,
+    now: Instant,
+) -> (Vec<Line<'static>>, Vec<(usize, String, std::path::PathBuf)>) {
     let mut out = Vec::new();
+    let mut image_rows = Vec::new();
     for step in &st.steps {
         let kind = step.kind();
         let (glyph, color) = if step.failed() {
-            (FAILED_GLYPH, FAILED)
+            (FAILED_GLYPH, failed())
         } else {
             let c = match kind {
-                StepKind::Read | StepKind::Search => DIM,
-                StepKind::Edit => STRAW,
-                StepKind::Agent | StepKind::Message => CHIP,
-                StepKind::Run if is_check_command(step) => GREEN,
-                _ => MUTED,
+                StepKind::Read | StepKind::Search => dim(),
+                StepKind::Edit => straw(),
+                StepKind::Agent | StepKind::Message => chip(),
+                StepKind::Run if is_check_command(step) => green(),
+                _ => muted(),
             };
             (tuning::glyph(kind), c)
         };
@@ -486,13 +504,13 @@ fn steps(st: &Stretch, width: usize, now: Instant) -> Vec<Line<'static>> {
         let status = match &step.outcome {
             Outcome::Ok => "✓".to_owned(),
             Outcome::Failed(r) => format!("{FAILED_GLYPH} {r}"),
-            Outcome::Writing => "writing".to_owned(),
+            Outcome::Writing => "drafting".to_owned(),
             Outcome::Running => "running".to_owned(),
         };
         let status_color = match &step.outcome {
-            Outcome::Ok => GREEN,
-            Outcome::Failed(_) => FAILED,
-            _ => ACCENT,
+            Outcome::Ok => green(),
+            Outcome::Failed(_) => failed(),
+            _ => accent(),
         };
         let ms = match step.job_ended {
             Some((_, ms)) => ms,
@@ -500,12 +518,12 @@ fn steps(st: &Stretch, width: usize, now: Instant) -> Vec<Line<'static>> {
         };
         let mut row = vec![
             Span::styled(format!("  {glyph} "), color),
-            Span::styled(target, if step.failed() { FAILED } else { MUTED }),
+            Span::styled(target, if step.failed() { failed() } else { muted() }),
         ];
         if let Some((add, del)) = step.diffstat {
-            row.push(Span::styled(format!("  +{add}"), GREEN));
+            row.push(Span::styled(format!("  +{add}"), green()));
             if del > 0 {
-                row.push(Span::styled(format!(" −{del}"), FAILED));
+                row.push(Span::styled(format!(" −{del}"), failed()));
             }
         }
         row.push(Span::styled(format!("  {status}"), status_color));
@@ -513,22 +531,30 @@ fn steps(st: &Stretch, width: usize, now: Instant) -> Vec<Line<'static>> {
         if !step.live() {
             let suffix = took_suffix(ms);
             if !suffix.is_empty() {
-                row.push(Span::styled(suffix, DIM));
+                row.push(Span::styled(suffix, dim()));
             }
         }
         if step.job.is_some() {
-            row.push(Span::styled(format!(" {}", tuning::BACKGROUND_NOTE), DIM));
+            row.push(Span::styled(format!(" {}", tuning::BACKGROUND_NOTE), dim()));
+        }
+        if let Some(path) = &step.image_path {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            image_rows.push((out.len(), label, path.clone()));
+            row.push(Span::styled("  · view", dim()));
         }
         out.push(Line::from(wrap::truncate(row, width)));
         for d in &step.details {
-            let style = Style::new().fg(DIM).add_modifier(Modifier::ITALIC);
+            let style = Style::new().fg(dim()).add_modifier(Modifier::ITALIC);
             out.push(Line::from(wrap::truncate(
                 vec![Span::styled(format!("      {d}"), style)],
                 width,
             )));
         }
     }
-    out
+    (out, image_rows)
 }
 
 struct Children {
@@ -568,18 +594,18 @@ fn children(
             rest.push_str(&took_suffix(ms));
         }
         let (name_color, rest_color) = if matches!(status, AgentStatus::Failed(_)) {
-            (FAILED, FAILED)
+            (failed(), failed())
         } else {
-            (CHIP, MUTED)
+            (chip(), muted())
         };
         rows.push((out.len(), id.clone()));
         // Running background chicks inherit a breathing heartbeat even after the parent settles.
         let lead = if matches!(status, AgentStatus::Running) {
             Span::styled("  ◆ ", chick_dot)
         } else if st.live() {
-            Span::styled("  ◆ ", CHIP)
+            Span::styled("  ◆ ", chip())
         } else {
-            Span::styled("  └ ", RULE)
+            Span::styled("  └ ", rule())
         };
         out.push(Line::from(wrap::truncate(
             vec![
@@ -605,7 +631,7 @@ fn children(
         job_rows.push((out.len(), job.id.clone()));
         out.push(Line::from(vec![Span::styled(
             format!("  {} {name}{}", tuning::JOB_GLYPH, took_suffix(ms)),
-            DIM,
+            dim(),
         )]));
     }
     Children {

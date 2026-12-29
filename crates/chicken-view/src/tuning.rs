@@ -13,11 +13,10 @@ pub const SUMMARY_SEPARATOR: &str = " · ";
 pub const SUMMARY_TARGETS: usize = 4;
 
 pub const FAILED_GLYPH: char = '✗';
-/// Subtle grain-pip pulse used on the status line when no stretch is open: uniform single-width
-/// dots that breathe calmly without flashing letters.
-pub const SPINNER: [char; 6] = ['·', '•', '●', '●', '•', '·'];
+/// A one-cell sun grows rays, lingering at the extremes of the cycle.
+pub const SPINNER: [char; 10] = ['✦', '✶', '✷', '✸', '✹', '✹', '✸', '✷', '✶', '✦'];
 /// How long each spinner frame shows.
-pub const SPINNER_FRAME: Duration = Duration::from_millis(160);
+pub const SPINNER_FRAME: Duration = Duration::from_millis(140);
 
 /// The spinner frame `elapsed` into an animation.
 pub fn spinner(elapsed: Duration) -> char {
