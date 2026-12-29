@@ -1,0 +1,1294 @@
+//! The fullscreen app: one owner for all UI state, fed by terminal input, engine events and
+//! image decodes, drawing only when something changed.
+//!
+//! Layout, top to bottom: the focused pane's transcript, then its bottom stack (status line,
+//! jobs line, composer with the footer label on its bottom rule). An overlay, if open, is drawn
+//! over the transcript area (or the whole screen) and takes input first.
+//!
+//! Esc: close the overlay; else interrupt the focused thread's turn; else pop the pane stack.
+//! Ctrl+C interrupts and arms quit (a second press within 2 s quits); Ctrl+D quits.
+//! Ctrl+T (or `/agents`) lists subagents; one opens as a pushed pane over the main thread
+//! (also by clicking its `└ agent-1` line), whose composer messages that agent (`app/agents.rs`).
+//!
+//! An engine turn borrows the engine mutably, so the loop drives it here with input and events
+//! in the same `select!`; Vim (Ctrl+G) suspends the terminal while the turn keeps running.
+mod agents;
+
+use crate::images::{self, Gallery, Loaded};
+use voice::Voice;
+use crate::mascot;
+use crate::term::{self, Term};
+use crate::ui::commands::CommandMenu;
+use crate::ui::composer::ComposerView;
+use crate::ui::expanded::ExpandedImage;
+use crate::ui::footer::Footer;
+use crate::ui::jobs::{JobLog, JobsLine};
+use crate::ui::models::ModelList;
+use crate::ui::preview::ImagePreview;
+use crate::ui::queue::QueueLines;
+use crate::ui::stats::StatsPanel;
+use crate::ui::status::StatusLine;
+use crate::ui::transcript::TranscriptView;
+use crate::ui::{Action, Canvas, Component, Cx, Outcome, Overlay};
+use anyhow::Result;
+use chicken_core::engine::{Engine, EngineHandle, TurnReport, Wakeup};
+use chicken_core::models::ModelInfo;
+use chicken_core::types::{AgentEvent, AudioAttachment, ImageAttachment, ReasoningEffort};
+use chicken_view::commands;
+use chicken_view::models as view_models;
+use chicken_view::tuning::WHEEL_ROWS;
+use chicken_view::controls::QueueKind;
+use chicken_view::draft::{Chip, sanitize};
+use chicken_view::format::clean;
+use chicken_view::{ImageRef, Session, Tone};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
+use futures_util::StreamExt;
+use ratatui::layout::Rect;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+mod voice;
+
+/// Frame interval while something animates (spinners, the breathing dot).
+const TICK: Duration = Duration::from_millis(50);
+const PAGE: i32 = 10;
+const QUIT_WINDOW: Duration = Duration::from_secs(2);
+
+/// One screen: a session with its transcript and bottom stack. The main thread is the root;
+/// a pushed pane (e.g. a subagent's live view) shows until Esc pops it.
+pub struct Pane {
+    pub session: Session,
+    pub transcript: TranscriptView,
+    pub composer: ComposerView,
+    menu: CommandMenu,
+    status: StatusLine,
+    jobs: JobsLine,
+    footer: Footer,
+    preview: ImagePreview,
+    /// The subagent this pane follows (activity ID); its session lives in the root's.
+    pub agent: Option<String>,
+}
+
+impl Pane {
+    pub fn new(banner: Option<String>) -> Self {
+        Self {
+            session: Session::new(),
+            transcript: TranscriptView::new(banner),
+            composer: ComposerView::default(),
+            menu: CommandMenu::default(),
+            status: StatusLine,
+            jobs: JobsLine,
+            footer: Footer::default(),
+            preview: ImagePreview::default(),
+            agent: None,
+        }
+    }
+}
+
+/// What the loop must do after an input event; most input is handled in place.
+enum Next {
+    Stay,
+    /// An idle composer submitted this raw draft.
+    Send(String),
+    EditDraft,
+    /// Context full: let the model write its own handoff.
+    Handoff,
+    /// Context full: go on past the ceiling.
+    PastCeiling,
+    /// Leave this thread for a closed subagent's (session ID).
+    OpenThread(String),
+    /// Confirmed exit (kill any remaining background tasks before leaving).
+    Quit,
+}
+
+/// How the next turn starts.
+enum Start {
+    User(String, Vec<ImageAttachment>, Vec<AudioAttachment>),
+    Wake(Wakeup),
+    Handoff,
+}
+
+pub struct App {
+    term: Term,
+    /// Panes, root first; the last is focused.
+    stack: Vec<Pane>,
+    overlay: Option<Box<dyn Overlay>>,
+    gallery: Gallery,
+    handle: EngineHandle,
+    cwd: PathBuf,
+    attachments: PathBuf,
+    details: bool,
+    quit_until: Option<Instant>,
+    /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
+    quit_confirm: bool,
+    reduced_motion: bool,
+    /// Drafts sent with Alt+Enter (or with images) during a turn, run after it.
+    followups: VecDeque<String>,
+    intro: Instant,
+    dirty: bool,
+    /// Voice-note recording and playback (`app/voice.rs`).
+    voice: Voice,
+    /// The models `/model` offers: the cached catalog, replaced by the live one once fetched.
+    catalog: Vec<ModelInfo>,
+    /// Where the background catalog fetch leaves its result.
+    fresh_catalog: Arc<Mutex<Option<Vec<ModelInfo>>>>,
+    home: PathBuf,
+    /// Remember model and effort picks in `settings.json` (not in the offline demo).
+    persist: bool,
+    /// Mouse reporting is on (off with `CHICKEN_NO_MOUSE`).
+    mouse: bool,
+    /// The screen row of the status line last frame (clicked to return to the bottom).
+    status_row: Option<u16>,
+    /// The screen row of the jobs line last frame (clicked to peek at the log tail).
+    jobs_row: Option<u16>,
+}
+
+/// What `chat` needs beyond the engine: the model catalog and where settings live.
+pub struct ChatOptions {
+    pub catalog: Vec<ModelInfo>,
+    pub home: PathBuf,
+    pub http: reqwest::Client,
+    /// Offline: no catalog fetch, nothing remembered.
+    pub demo: bool,
+    pub verbose: bool,
+}
+
+impl App {
+    fn pane(&mut self) -> &mut Pane {
+        self.stack.last_mut().expect("the root pane is never popped")
+    }
+
+    fn root(&mut self) -> &mut Session {
+        &mut self.stack[0].session
+    }
+
+    /// Show a pane over the current one; it gets keys and the screen until popped.
+    pub fn push(&mut self, pane: Pane) {
+        self.stack.push(pane);
+        self.dirty = true;
+    }
+
+    fn note(&mut self, text: impl AsRef<str>, tone: Tone) {
+        self.root().note(text, tone);
+        self.dirty = true;
+    }
+
+    /// Count of active background tasks (running background commands + running chicks).
+    fn background_task_count(&self) -> usize {
+        let jobs = self.stack[0].session.jobs.len();
+        let chicks = self.stack[0]
+            .session
+            .all_agents()
+            .iter()
+            .filter(|(_, a)| a.session.is_running())
+            .count();
+        jobs + chicks
+    }
+
+    /// Ask to exit: immediate when no background tasks are running, else confirm y/n first.
+    fn request_quit(&mut self) -> Next {
+        if self.background_task_count() > 0 {
+            self.quit_until = None;
+            self.quit_confirm = true;
+            self.dirty = true;
+            Next::Stay
+        } else {
+            Next::Quit
+        }
+    }
+
+    /// Cleanly terminate running background commands and chicks when the user confirms exit.
+    async fn shutdown_background(&self) {
+        self.handle.kill_background_jobs().await;
+        for id in self.handle.agents() {
+            if self.handle.agent_running(&id) {
+                self.handle.close_agent(&id);
+            }
+        }
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.dirty = false;
+        let now = Instant::now();
+        let settings = self.handle.settings();
+        let model = self.handle.model();
+        let quit_armed = self.quit_until.is_some_and(|t| now < t);
+        let bg_count = self.background_task_count();
+        if self.quit_confirm && bg_count == 0 {
+            self.quit_confirm = false;
+        }
+        let quit_confirm = self.quit_confirm.then_some(bg_count);
+        let recording = self.voice.view();
+        // Disjoint borrows: components draw mutably while `Cx` reads the session.
+        let Self {
+            term,
+            stack,
+            overlay,
+            gallery,
+            details,
+            reduced_motion,
+            mouse,
+            ..
+        } = self;
+        let graphics = term.graphics();
+        let (pane, root_session) = agents::focus(stack);
+        let near = pane.composer.model.draft.chip_near_cursor();
+        pane.preview.path = near.and_then(|i| match pane.composer.model.chips.get(i)? {
+            Chip::Image(img) => Some(img.src.clone()),
+            _ => None,
+        });
+        pane.preview.audio = near.and_then(|i| match pane.composer.model.chips.get(i)? {
+            Chip::Audio(a) => Some(a.clone()),
+            _ => None,
+        });
+        pane.composer.recording = recording;
+        pane.menu.draft.clone_from(&pane.composer.model.draft.text);
+        let Pane {
+            session,
+            transcript,
+            composer,
+            menu,
+            status,
+            jobs,
+            footer,
+            preview,
+            agent,
+        } = pane;
+        let (session, root, agent) = agents::shown(session, agent.as_deref(), root_session);
+        let mouse = *mouse;
+        let mut status_row = None;
+        let mut jobs_row = None;
+        term.draw(gallery, |area, canvas: &mut Canvas| {
+            let cx = Cx {
+                now,
+                session,
+                settings,
+                model: &model,
+                gallery,
+                graphics,
+                details: *details,
+                quit_armed,
+                quit_confirm,
+                reduced_motion: *reduced_motion,
+                screen_height: area.height,
+                scrolled: transcript.scroll > 0,
+                mouse,
+                root,
+                agent,
+            };
+            let mut queue = QueueLines;
+            let mut bottom: [&mut dyn Component; 5] = [status, jobs, &mut queue, menu, composer];
+            let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
+            let used = heights.iter().sum::<u16>().min(area.height);
+            let main = Rect::new(area.x, area.y, area.width, area.height - used);
+            let mut header = crate::ui::agents::AgentHeader;
+            let head = header.height(area.width, &cx).min(main.height);
+            header.render(Rect::new(main.x, main.y, main.width, head), canvas, &cx);
+            let below = Rect::new(main.x, main.y + head, main.width, main.height - head);
+            transcript.render(below, canvas, &cx);
+            let mut y = main.bottom();
+            // The status line's text row, for "click to return" and the right-aligned effort badge.
+            status_row = (heights[0] > 0).then(|| y + heights[0] - 1);
+            jobs_row = (heights[1] > 0).then(|| y + heights[0]);
+            for (c, h) in bottom.iter_mut().zip(&heights) {
+                let h = (*h).min(area.bottom() - y);
+                c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
+                y += h;
+            }
+            if let Some(sr) = status_row {
+                footer.render(Rect::new(area.x, sr, area.width, 1), canvas, &cx);
+            }
+            preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
+            if let Some(o) = overlay {
+                let rect = if o.fullscreen() { area } else { main };
+                // Overlays cover the transcript, so clear inline placements underneath them.
+                canvas.placements.clear();
+                canvas.cursor = None;
+                o.render(rect, canvas, &cx);
+            }
+        })?;
+        self.status_row = status_row;
+        self.jobs_row = jobs_row;
+        Ok(())
+    }
+
+    /// When the loop must wake without input: the next animation frame, a held prose chunk or
+    /// phase label, the intro mascot, the quit prompt expiring, a job's clock.
+    fn deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let root = &self.stack[0];
+        let pane = self.stack.last().expect("root pane");
+        let animating =
+            root.session.is_running() || pane.session.is_running() || self.agents_running();
+        [
+            animating.then(|| now + TICK),
+            pane.session.deadline(),
+            root.session.deadline(),
+            self.quit_until,
+            mascot::CUES.get(root.transcript.pose).map(|c| self.intro + *c),
+            (!pane.session.jobs.is_empty()).then(|| now + Duration::from_secs(1)),
+            self.voice.deadline(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn timer(&mut self) {
+        let now = Instant::now();
+        for pane in &mut self.stack {
+            pane.session.tick(now);
+        }
+        if self.quit_until.is_some_and(|t| now >= t) {
+            self.quit_until = None;
+        }
+        let root = &mut self.stack[0];
+        while mascot::CUES
+            .get(root.transcript.pose)
+            .is_some_and(|c| now >= self.intro + *c)
+        {
+            root.transcript.pose += 1;
+        }
+        self.voice_tick(now);
+        self.dirty = true;
+    }
+
+    fn event(&mut self, ev: AgentEvent) {
+        // The thread continues in a new session file: new attachments go beside it.
+        if let AgentEvent::HandoffTriggered { new_session_id, .. }
+        | AgentEvent::Compacted { new_session_id, .. } = &ev
+        {
+            self.attachments = session_attachments(new_session_id);
+        }
+        // The engine reports only model switches; the first request names the model itself.
+        if let AgentEvent::ModelRequestStarted { .. } = &ev {
+            let slug = self.handle.model().slug;
+            self.root().confirm_model(&slug);
+        }
+        self.root().apply(&ev);
+        self.dirty = true;
+    }
+
+    fn loaded(&mut self, msg: Loaded) {
+        match msg {
+            Loaded::Thumb(path, result) => self.gallery.finish(path, result),
+            Loaded::Clipboard(Ok(path)) => {
+                if path.starts_with(&self.attachments) || path.starts_with(std::env::temp_dir()) {
+                    let composer = &mut self.pane().composer.model;
+                    let i = composer.add_image(path.clone(), path.clone(), "image/png");
+                    composer.draft.insert_chip(i);
+                    self.gallery.request(&path, None);
+                    self.warn_modality("image");
+                } else {
+                    self.attach_file(path);
+                }
+            }
+            Loaded::Clipboard(Err(e)) => self.note(format!("↳ {e}"), Tone::Muted),
+        }
+        self.dirty = true;
+    }
+
+    /// A pasted or dropped image file becomes a chip; the copy and the decode run elsewhere.
+    fn attach_file(&mut self, src: PathBuf) {
+        let Some(mime) = images::mime_for(&src) else {
+            return;
+        };
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let dir = self.attachments.clone();
+        let composer = &mut self.pane().composer.model;
+        let saved = images::attachment_path(&dir, composer.next_image_number(), &ext);
+        let i = composer.add_image(src.clone(), saved.clone(), mime);
+        composer.draft.insert_chip(i);
+        let from = src.clone();
+        tokio::task::spawn_blocking(move || std::fs::copy(from, saved));
+        self.gallery.request(&src, None);
+        self.warn_modality("image");
+    }
+
+    /// An image or voice note was attached: say so now if the model can't take it.
+    pub(super) fn warn_modality(&mut self, modality: &str) {
+        let model = self.handle.model();
+        if !model.accepts(modality) {
+            let what = if modality == "image" { "images" } else { "audio" };
+            self.note(
+                format!(
+                    "↳ {} doesn't take {what} · /model to switch, or remove it",
+                    model.display_name
+                ),
+                Tone::Accent,
+            );
+        }
+    }
+
+    /// The catalog, with the background fetch's result folded in once it has arrived.
+    fn catalog(&mut self) -> &[ModelInfo] {
+        if let Some(fresh) = self.fresh_catalog.lock().unwrap().take() {
+            // The model in use may have gained levels or a bigger window: keep it current.
+            let current = self.handle.model();
+            if let Some(m) = fresh.iter().find(|m| m.slug == current.slug && **m != current) {
+                self.handle.set_model(m.clone());
+            }
+            self.catalog = fresh;
+        }
+        &self.catalog
+    }
+
+    fn remember(&self) {
+        if self.persist {
+            crate::settings::save(
+                &self.home,
+                &crate::settings::Saved {
+                    model: Some(self.handle.model().slug),
+                    effort: Some(self.handle.settings().effort),
+                },
+            );
+        }
+    }
+
+    /// `/model` always opens the model & effort picker (no name argument needed).
+    fn model_command(&mut self) {
+        let current = self.handle.model();
+        let effort = self.handle.settings().effort;
+        let picker = view_models::Picker::new(self.catalog(), &current);
+        self.overlay = Some(Box::new(ModelList { picker, effort }));
+    }
+
+    /// `/copy [N]`: the last (or Nth last) reply of the focused thread, as Markdown.
+    fn copy_command(&mut self, arg: &str) {
+        let n: usize = match arg {
+            "" => 1,
+            a => match a.trim_start_matches('#').parse() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    self.note(format!("Unknown “{arg}” · /copy or /copy N"), Tone::Muted);
+                    return;
+                }
+            },
+        };
+        let text = {
+            let (pane, root) = agents::focus(&mut self.stack);
+            let (session, _, _) = agents::shown(&pane.session, pane.agent.as_deref(), root);
+            session
+                .items
+                .iter()
+                .rev()
+                .filter_map(|i| match &i.block {
+                    chicken_view::Block::Assistant(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .nth(n - 1)
+        };
+        let Some(text) = text else {
+            self.note("Nothing to copy yet", Tone::Muted);
+            return;
+        };
+        let lines = text.trim_end().lines().count();
+        match term::copy_to_clipboard(&text) {
+            Ok(()) => self.note(
+                format!("↳ Copied {lines} line{}", if lines == 1 { "" } else { "s" }),
+                Tone::Muted,
+            ),
+            Err(e) => self.note(format!("! Copy: {e:#}"), Tone::Error),
+        }
+    }
+
+    /// A known slash command, at any time. `/handoff` needs the engine itself, so mid-turn it
+    /// says so instead of reaching the model.
+    fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
+        let running = self.root().is_running();
+        match name {
+            "/fast" => self.fast_command(args),
+            "/model" => self.model_command(),
+            "/stats" => self.overlay = Some(Box::new(StatsPanel)),
+            "/copy" => self.copy_command(args),
+            "/voice" => self.toggle_recording(),
+            "/agents" => return self.agent_action(Action::OpenAgents),
+            "/quit" | "/exit" => return self.request_quit(),
+            "/kill" if running => {
+                // The engine is busy with the turn; the jobs table isn't.
+                let handle = self.handle.clone();
+                tokio::spawn(async move { handle.kill_background_jobs().await });
+                self.note("Stopping background commands", Tone::Accent);
+            }
+            "/handoff" if running => self.note(
+                format!("↳ {name} runs between turns · Esc stops this one"),
+                Tone::Muted,
+            ),
+            _ => return Next::Send(raw),
+        }
+        Next::Stay
+    }
+
+    /// The image for `/image N` or Ctrl+O on a chip; without a number, the latest shown.
+    fn expand_image(&mut self, n: Option<usize>) -> bool {
+        let label = n.map(|n| format!("[Image #{n}]"));
+        let pane = self.stack.last().expect("root pane");
+        let chip = pane.composer.model.chips.iter().rev().find_map(|c| match c {
+            Chip::Image(img) if label.as_ref().is_none_or(|l| *l == c.label()) => {
+                Some((c.label(), img.src.clone()))
+            }
+            _ => None,
+        });
+        let shown = pane
+            .session
+            .image(label.as_deref())
+            .map(|i| (i.label.clone(), i.path.clone()));
+        let found = if n.is_some() { chip.or(shown) } else { shown.or(chip) };
+        let Some((label, path)) = found else {
+            return false;
+        };
+        self.gallery.request(&path, None);
+        self.overlay = Some(Box::new(ExpandedImage { label, path }));
+        true
+    }
+
+    fn restore_steers(&mut self) {
+        let taken = self.handle.take_queued_steers();
+        self.root().queue.remove_steers(&taken);
+        let mut pending: Vec<String> = taken.iter().map(|s| sanitize(s)).collect();
+        if pending.is_empty() {
+            return;
+        }
+        let composer = &mut self.pane().composer.model;
+        if !composer.draft.text.is_empty() {
+            pending.push(composer.take());
+        }
+        composer.set(&pending.join("\n\n"));
+        self.note("↳ Unsent notes returned to draft", Tone::Accent);
+    }
+
+    /// Enter during a turn: steer it, or queue the draft as the next turn.
+    fn submit_running(&mut self, raw: String, later: bool) {
+        let composer = &self.pane().composer.model;
+        let text = composer.expand(&raw);
+        let has_images = !composer.images_in(&raw).is_empty();
+        let has_audio = !composer.audio_in(&raw).is_empty();
+        if later {
+            self.root().queue.push(QueueKind::NextTurn, text);
+            self.followups.push_back(raw);
+        } else if has_images {
+            // Steers are text-only; keep the images by sending this as the next turn.
+            self.note(
+                format!("↳ Images can't join a running turn · next turn: {text}"),
+                Tone::Accent,
+            );
+            self.root().queue.push(QueueKind::NextTurn, text);
+            self.followups.push_back(raw);
+        } else if has_audio {
+            // Same rule for voice notes: held for the next turn.
+            self.note(
+                format!("↳ Audio can't join a running turn · next turn: {text}"),
+                Tone::Accent,
+            );
+            self.root().queue.push(QueueKind::NextTurn, text);
+            self.followups.push_back(raw);
+        } else if self.handle.steer(&text) {
+            self.root().queue.push(QueueKind::Steer, text);
+        } else {
+            self.pane().composer.model.set(&raw);
+            self.note("↳ Turn closed. Note kept in draft.", Tone::Accent);
+        }
+    }
+
+    /// Takes effect with the next model request (pending in the footer until then). Effort is
+    /// not part of the prompt-cache fingerprint, so changing it mid-thread keeps the cache.
+    fn set_effort(&mut self, effort: ReasoningEffort) {
+        self.handle.update_settings(|s| s.effort = effort);
+        self.remember();
+        self.dirty = true;
+    }
+
+    /// Shift+Tab / bare `/effort`: the next of the current model's own levels.
+    fn cycle_effort(&mut self) {
+        let next = view_models::next_effort(self.handle.settings().effort, &self.handle.model());
+        self.set_effort(next);
+    }
+
+    /// `/fast` toggles fast mode (the `priority` service tier, billed higher); `/fast on|off`
+    /// sets it. Like effort, it takes effect with the next request.
+    fn fast_command(&mut self, arg: &str) {
+        let fast = match arg.to_ascii_lowercase().as_str() {
+            "" => !self.handle.settings().fast,
+            "on" => true,
+            "off" => false,
+            _ => {
+                self.note(format!("Unknown “{arg}” · /fast, /fast on or /fast off"), Tone::Muted);
+                return;
+            }
+        };
+        self.handle.update_settings(|s| s.fast = fast);
+        let model = self.handle.model();
+        if fast && !model.fast {
+            self.note(
+                format!("↳ {} has no fast tier; requests go out at normal speed", model.display_name),
+                Tone::Muted,
+            );
+        } else {
+            self.note(
+                if fast { "↳ Fast mode on" } else { "↳ Fast mode off" },
+                Tone::Muted,
+            );
+        }
+    }
+
+    /// The one place actions take effect.
+    fn act(&mut self, action: Action) -> Next {
+        self.dirty = true;
+        match action {
+            Action::Submit { raw, .. } if commands::parse(&raw).is_some() => {
+                let (cmd, args) = commands::parse(&raw).expect("checked");
+                let args = args.to_owned();
+                return self.run_command(cmd.name, &args, raw);
+            }
+            Action::Submit { raw, .. } if self.pane().agent.is_some() => {
+                self.pane().transcript.scroll = 0;
+                let id = self.pane().agent.clone().unwrap_or_default();
+                return self.submit_to_agent(&id, &raw);
+            }
+            Action::Submit { raw, later } => {
+                self.pane().transcript.scroll = 0;
+                if self.root().is_running() {
+                    self.submit_running(raw, later);
+                } else {
+                    return Next::Send(raw);
+                }
+            }
+            Action::RestoreSteers if self.pane().agent.is_some() => {}
+            Action::RestoreSteers => self.restore_steers(),
+            Action::EditDraft => return Next::EditDraft,
+            Action::PasteImage => {
+                let dir = self.attachments.clone();
+                let n = self.pane().composer.model.next_image_number();
+                self.gallery
+                    .read_clipboard(images::attachment_path(&dir, n, "png"));
+            }
+            Action::ToggleDetails => self.details = !self.details,
+            Action::ExpandImage(n) => {
+                if !self.expand_image(n) {
+                    self.note("No such image", Tone::Muted);
+                }
+            }
+            Action::ToggleRecording => self.toggle_recording(),
+            Action::PlayAudio(path) => self.play_audio(&path),
+            Action::CompleteCommand { text, run } => {
+                let composer = &mut self.pane().composer.model;
+                composer.set(&text);
+                if run {
+                    let raw = composer.take();
+                    return self.act(Action::Submit { raw, later: false });
+                }
+            }
+            Action::PickModel(m, effort) => {
+                self.overlay = None;
+                let model_changed = m.slug != self.handle.model().slug;
+                let clamped = m.clamp_effort(effort);
+                let effort_changed = clamped != self.handle.settings().effort;
+                if model_changed {
+                    let display = m.display_name.clone();
+                    self.handle.set_model(m);
+                    self.handle.update_settings(|s| s.effort = clamped);
+                    self.note(
+                        format!("↳ Model changed to {display} · {}", clamped.as_wire()),
+                        Tone::Muted,
+                    );
+                    self.remember();
+                } else if effort_changed {
+                    self.set_effort(clamped);
+                    self.note(format!("↳ Effort set to {}", clamped.as_wire()), Tone::Muted);
+                }
+            }
+            Action::Back => {
+                if self.overlay.take().is_none() && self.stack.len() > 1 {
+                    self.stack.pop();
+                }
+            }
+            Action::OpenJob(id) => {
+                let jobs = &self.stack[0].session.jobs;
+                if !jobs.is_empty() {
+                    self.overlay = Some(Box::new(JobLog::for_id(jobs, id.as_deref())));
+                }
+            }
+            Action::KillJobs => {
+                self.overlay = None;
+                let handle = self.handle.clone();
+                tokio::spawn(async move { handle.kill_background_jobs().await });
+                self.note("Stopping background commands", Tone::Accent);
+            }
+            a @ (Action::OpenAgents
+            | Action::OpenAgent(_)
+            | Action::StopAgent(_)
+            | Action::CloseAgent(_)
+            | Action::OpenThread(_)) => return self.agent_action(a),
+        }
+        Next::Stay
+    }
+
+    fn input(&mut self, event: Event) -> Next {
+        let key = match event {
+            Event::Key(k) if k.kind != KeyEventKind::Release => k,
+            Event::Paste(s) => {
+                self.quit_until = None;
+                self.paste(&s);
+                return Next::Stay;
+            }
+            Event::Mouse(m) => {
+                let rows = match m.kind {
+                    MouseEventKind::ScrollUp => WHEEL_ROWS,
+                    MouseEventKind::ScrollDown => -WHEEL_ROWS,
+                    // A click on a `└ agent-1 · …` line opens that agent's view.
+                    MouseEventKind::Down(MouseButton::Left) if self.overlay.is_none() => {
+                        // `↑ Scrolled · click to return`.
+                        if self.status_row == Some(m.row) && self.pane().transcript.scroll > 0 {
+                            self.pane().transcript.scroll = 0;
+                            self.dirty = true;
+                            return Next::Stay;
+                        }
+                        // Clicking the bottom jobs line peeks at the running job's log tail.
+                        if self.jobs_row == Some(m.row) && !self.stack[0].session.jobs.is_empty() {
+                            return self.act(Action::OpenJob(None));
+                        }
+                        if let Some(id) = self.pane().transcript.agent_at(m.row) {
+                            let id = id.to_owned();
+                            return self.agent_action(Action::OpenAgent(id));
+                        }
+                        if let Some(id) = self.pane().transcript.job_at(m.row) {
+                            let id = id.to_owned();
+                            return self.act(Action::OpenJob(Some(id)));
+                        }
+                        if self.pane().transcript.toggle_stretch_at(m.row) {
+                            self.dirty = true;
+                            return Next::Stay;
+                        }
+                        return Next::Stay;
+                    }
+                    _ => return Next::Stay,
+                };
+                self.pane().transcript.scroll_by(rows);
+                self.dirty = true;
+                return Next::Stay;
+            }
+            Event::Resize(..) => {
+                self.dirty = true;
+                return Next::Stay;
+            }
+            _ => return Next::Stay,
+        };
+        self.dirty = true;
+        // Pending exit confirmation when background jobs/chicks are running: y kills & exits,
+        // n / Esc aborts the exit.
+        if self.quit_confirm {
+            match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.quit_confirm = false;
+                    return Next::Quit;
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.quit_confirm = false;
+                    return Next::Stay;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit_confirm = false;
+                    return Next::Stay;
+                }
+                _ => return Next::Stay,
+            }
+        }
+        let armed = self.quit_until.take().is_some_and(|t| Instant::now() < t);
+        if let Some(next) = self.context_choice(&key) {
+            return next;
+        }
+        if let Some(next) = self.closed_agent_enter(&key) {
+            return next;
+        }
+        if self.recording_key(&key) {
+            return Next::Stay;
+        }
+        // Typing into the composer follows the transcript again.
+        let typing = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace)
+            && !key.modifiers.contains(KeyModifiers::CONTROL);
+        if typing && self.overlay.is_none() {
+            self.pane().transcript.scroll = 0;
+        }
+        match self.route(&key) {
+            Outcome::Act(action) => self.act(action),
+            Outcome::Handled => Next::Stay,
+            Outcome::Ignored => self.global_key(&key, armed),
+        }
+    }
+
+    /// `h` / `c` on an empty draft answer a context-full notice.
+    fn context_choice(&mut self, key: &KeyEvent) -> Option<Next> {
+        let root = &self.stack[0];
+        if !root.session.context_full
+            || root.session.is_running()
+            || !root.composer.model.draft.text.is_empty()
+            || self.overlay.is_some()
+            || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('h') => Some(Next::Handoff),
+            KeyCode::Char('c') => Some(Next::PastCeiling),
+            _ => None,
+        }
+    }
+
+    /// Overlay first, then the focused composer.
+    fn route(&mut self, key: &KeyEvent) -> Outcome {
+        let now = Instant::now();
+        let settings = self.handle.settings();
+        let model = self.handle.model();
+        let height = crossterm::terminal::size().map_or(24, |s| s.1);
+        let Self {
+            term,
+            stack,
+            overlay,
+            gallery,
+            details,
+            reduced_motion,
+            mouse,
+            ..
+        } = self;
+        let (pane, root_session) = agents::focus(stack);
+        let (session, root, agent) =
+            agents::shown(&pane.session, pane.agent.as_deref(), root_session);
+        let cx = Cx {
+            now,
+            session,
+            settings,
+            model: &model,
+            gallery,
+            graphics: term.graphics(),
+            details: *details,
+            quit_armed: false,
+            quit_confirm: None,
+            reduced_motion: *reduced_motion,
+            screen_height: height,
+            scrolled: pane.transcript.scroll > 0,
+            mouse: *mouse,
+            root,
+            agent,
+        };
+        match overlay {
+            Some(o) => o.key(key, &cx),
+            None => {
+                pane.menu.draft.clone_from(&pane.composer.model.draft.text);
+                match pane.menu.key(key, &cx) {
+                    Outcome::Ignored => pane.composer.key(key, &cx),
+                    taken => taken,
+                }
+            }
+        }
+    }
+
+    /// Keys no component took.
+    fn global_key(&mut self, key: &KeyEvent, armed: bool) -> Next {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let running = self.root().is_running();
+        match key.code {
+            // An agent view: Esc goes back to the thread it came from.
+            KeyCode::Esc if self.stack.len() > 1 => return self.act(Action::Back),
+            KeyCode::Char('t') if ctrl => return self.act(Action::OpenAgents),
+            KeyCode::Esc if running => self.handle.cancel(),
+            KeyCode::Esc if self.overlay.is_none() && self.pane().transcript.scroll > 0 => {
+                self.pane().transcript.scroll = 0;
+            }
+            KeyCode::Esc => return self.act(Action::Back),
+            KeyCode::Down
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+            {
+                self.pane().transcript.scroll = 0;
+            }
+            KeyCode::Char('d') if ctrl => return self.request_quit(),
+            KeyCode::Char('c') if ctrl => {
+                if armed {
+                    return self.request_quit();
+                }
+                if running {
+                    self.handle.cancel();
+                }
+                self.quit_until = Some(Instant::now() + QUIT_WINDOW);
+            }
+            KeyCode::BackTab => self.cycle_effort(),
+            KeyCode::PageUp => self.pane().transcript.scroll_by(PAGE),
+            KeyCode::PageDown => self.pane().transcript.scroll_by(-PAGE),
+            _ => {}
+        }
+        Next::Stay
+    }
+
+    fn paste(&mut self, s: &str) {
+        self.dirty = true;
+        if s.trim().is_empty() {
+            // Some terminals paste nothing when the clipboard holds only an image.
+            self.act(Action::PasteImage);
+        } else if let Some(paths) = images::pasted_image_paths(s, &self.cwd) {
+            for path in paths {
+                self.attach_file(path);
+            }
+        } else {
+            self.pane().composer.model.draft.insert(&sanitize(s));
+        }
+    }
+
+    /// The focused draft as plain text for Vim (chips as `[Image #N]`).
+    fn draft_text(&mut self) -> String {
+        let c = &self.pane().composer.model;
+        c.expand(&c.draft.text)
+    }
+
+    fn edited(&mut self, result: std::io::Result<Option<String>>) {
+        self.dirty = true;
+        match result {
+            Ok(Some(text)) => {
+                let composer = &mut self.pane().composer.model;
+                let raw = composer.collapse(&text);
+                composer.set(&raw);
+            }
+            Ok(None) => {}
+            Err(e) => self.note(format!("! Vim: {e} · original draft kept"), Tone::Error),
+        }
+    }
+
+    /// After a turn: settle the timeline and hand back what didn't reach the model.
+    fn finish_turn(&mut self, result: &Result<TurnReport>) {
+        self.root()
+            .end_turn(result.as_ref().err().map(|e| format!("{e:#}")));
+        self.restore_steers();
+        self.root().queue.clear_steers();
+        let clean_end = result.as_ref().is_ok_and(|r| !r.cancelled && !r.context_full);
+        if !clean_end && !self.followups.is_empty() {
+            let followups = self.followups.drain(..).collect::<Vec<_>>().join("\n\n");
+            self.root().queue.clear_next_turn();
+            let draft = &mut self.pane().composer.model.draft;
+            draft.cursor = draft.text.len();
+            if !draft.text.is_empty() {
+                draft.insert("\n\n");
+            }
+            draft.insert(&followups);
+            self.note("↳ Follow-ups returned to draft", Tone::Accent);
+        }
+        self.dirty = true;
+    }
+
+    /// Run a slash command (`None`), or turn the draft into a user turn.
+    async fn command(&mut self, engine: &mut Engine, raw: &str) -> Option<Start> {
+        let prompt = self.pane().composer.model.expand(raw);
+        let cmd = prompt.trim();
+        self.dirty = true;
+        match cmd {
+            "/kill" => {
+                let n = self.handle.kill_background_jobs().await;
+                self.note(format!("Stopped {n} background commands"), Tone::Accent);
+                return None;
+            }
+            _ if cmd == "/handoff" || cmd.starts_with("/handoff ") => {
+                let note = cmd["/handoff".len()..].trim().to_owned();
+                if let Err(e) = engine.handoff(&note).await {
+                    self.note(format!("! Handoff: {e:#}"), Tone::Error);
+                }
+                self.root().context_full = false;
+                return None;
+            }
+            _ => {}
+        }
+        // Hold the message rather than have the request fail on a model that can't take it.
+        let model = self.handle.model();
+        let composer = &self.pane().composer.model;
+        let lacks = [
+            ("image", "images", !composer.images_in(raw).is_empty()),
+            ("audio", "audio", !composer.audio_in(raw).is_empty()),
+        ]
+        .into_iter()
+        .find(|(m, _, has)| *has && !model.accepts(m));
+        if let Some((_, what, _)) = lacks {
+            self.pane().composer.model.set(raw);
+            self.note(
+                format!(
+                    "↳ {} doesn't take {what} · /model to switch, or remove it · draft kept",
+                    model.display_name
+                ),
+                Tone::Accent,
+            );
+            return None;
+        }
+        let mut attachments = Vec::new();
+        let mut shown = Vec::new();
+        for chip in self.pane().composer.model.images_in(raw) {
+            match images::encode_attachment(&chip) {
+                Ok(att) => {
+                    attachments.push(att);
+                    shown.push(ImageRef {
+                        label: format!("[Image #{}]", chip.n),
+                        path: chip.src.clone(),
+                        link: chip.saved.clone(),
+                        data_base64: None,
+                    });
+                }
+                Err(e) => self.note(format!("! [Image #{}] dropped: {e:#}", chip.n), Tone::Error),
+            }
+        }
+        let mut audio = Vec::new();
+        for chip in self.pane().composer.model.audio_in(raw) {
+            match voice::encode_audio(&chip) {
+                Ok(att) => audio.push(att),
+                Err(e) => self.note(format!("! [Audio #{}] dropped: {e:#}", chip.n), Tone::Error),
+            }
+        }
+        self.pane().transcript.scroll = 0;
+        self.root().push_user(&prompt, shown);
+        Some(Start::User(prompt, attachments, audio))
+    }
+}
+
+fn session_attachments(session_id: &str) -> PathBuf {
+    chicken_core::auth::chicken_home()
+        .join("sessions")
+        .join(session_id)
+        .join("attachments")
+}
+
+fn cwd_label(cwd: &Path) -> String {
+    let label = std::env::var_os("HOME")
+        .and_then(|home| cwd.strip_prefix(home).ok())
+        .map_or_else(|| cwd.to_owned(), |p| Path::new("~").join(p));
+    clean(&label.to_string_lossy()).replace('\n', " ")
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What ended the idle wait.
+enum Idle {
+    Send(String),
+    Wake(Wakeup),
+    Handoff,
+    PastCeiling,
+    OpenThread(String),
+    Quit,
+}
+
+/// The interactive chat. Returns when the user quits, or with a closed subagent's thread ID
+/// when the user chose to continue that thread instead.
+pub async fn chat(
+    engine: &mut Engine,
+    handle: EngineHandle,
+    mut events: mpsc::UnboundedReceiver<AgentEvent>,
+    opts: ChatOptions,
+) -> Result<Option<String>> {
+    let fresh_catalog = Arc::new(Mutex::new(None));
+    if !opts.demo {
+        // Refresh the catalog quietly; `/model` picks it up when it lands.
+        let (slot, http, home) = (fresh_catalog.clone(), opts.http.clone(), opts.home.clone());
+        tokio::spawn(async move {
+            if let Ok(models) = chicken_core::models::fetch_catalog(&http, &home).await {
+                *slot.lock().unwrap() = Some(models);
+            }
+        });
+    }
+    let mouse = std::env::var_os("CHICKEN_NO_MOUSE").is_none();
+    let (term, _restore) = Term::enter(mouse)?;
+    let (loaded_tx, mut loaded) = mpsc::unbounded_channel();
+    let cwd = std::env::current_dir()?;
+    let mut root = Pane::new(Some(cwd_label(&cwd)));
+    root.transcript.pose = 0;
+    let restored = root.session.restore(engine.history());
+    root.composer.model.skip_images(restored);
+    root.composer
+        .model
+        .skip_audio(voice::restored_audio(engine.history()));
+    let mut app = App {
+        term,
+        stack: vec![root],
+        overlay: None,
+        gallery: Gallery::new(loaded_tx),
+        handle,
+        attachments: session_attachments(&engine.session_id().await),
+        cwd,
+        details: opts.verbose,
+        quit_until: None,
+        quit_confirm: false,
+        reduced_motion: std::env::var_os("CHICKEN_REDUCED_MOTION").is_some(),
+        followups: VecDeque::new(),
+        intro: Instant::now(),
+        dirty: true,
+        voice: Voice::default(),
+        catalog: opts.catalog,
+        fresh_catalog,
+        home: opts.home,
+        persist: !opts.demo,
+        mouse,
+        status_row: None,
+        jobs_row: None,
+    };
+    crate::ui::highlight::preload();
+    let mut keys = EventStream::new();
+    loop {
+        let idle = match app.followups.pop_front() {
+            Some(raw) => {
+                app.root().queue.next_turn_sent();
+                Idle::Send(raw)
+            }
+            None => loop {
+                app.draw()?;
+                let deadline = app.deadline();
+                tokio::select! {
+                    biased;
+                    input = keys.next() => {
+                        let Some(Ok(input)) = input else { break Idle::Quit };
+                        match app.input(input) {
+                            Next::Stay => {}
+                            Next::Send(raw) => break Idle::Send(raw),
+                            Next::Quit => break Idle::Quit,
+                            Next::OpenThread(id) => break Idle::OpenThread(id),
+                            Next::Handoff => break Idle::Handoff,
+                            Next::PastCeiling => break Idle::PastCeiling,
+                            Next::EditDraft => {
+                                let text = app.draft_text();
+                                let result = app.term.suspend(term::vim(&text)).await?;
+                                app.edited(result);
+                            }
+                        }
+                    }
+                    // A background command exited or a subagent wrote: wake the model.
+                    wake = engine.next_wakeup() => break Idle::Wake(wake),
+                    Some(msg) = loaded.recv() => app.loaded(msg),
+                    Some(ev) = events.recv() => app.event(ev),
+                    _ = sleep_until(deadline) => app.timer(),
+                }
+            },
+        };
+        app.stack[0].transcript.pose = mascot::CUES.len();
+        let start = match idle {
+            Idle::Quit => {
+                app.shutdown_background().await;
+                return Ok(None);
+            }
+            Idle::OpenThread(id) => return Ok(Some(id)),
+            Idle::Send(raw) if matches!(raw.trim(), "/quit" | "/exit") => {
+                app.shutdown_background().await;
+                return Ok(None);
+            }
+            Idle::Send(raw) => match app.command(engine, &raw).await {
+                Some(start) => start,
+                None => continue,
+            },
+            Idle::Wake(wake) => {
+                app.root().apply_wakeup(&wake);
+                Start::Wake(wake)
+            }
+            Idle::Handoff => Start::Handoff,
+            // The last request never went out; ask the model to carry on from its history.
+            Idle::PastCeiling => {
+                engine.allow_past_ceiling();
+                app.note("↳ Continuing past the ceiling at 2× cost", Tone::Muted);
+                Start::User("Continue.".into(), Vec::new(), Vec::new())
+            }
+        };
+        app.root().begin_turn(Instant::now());
+        app.dirty = true;
+        let result = match start {
+            Start::User(prompt, images, audio) => {
+                let run = engine.run_turn_media(&prompt, images, audio);
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+            }
+            Start::Wake(wake) => {
+                let run = engine.run_wakeup_turn(&wake);
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+            }
+            Start::Handoff => {
+                let run = engine.ask_for_handoff();
+                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded).await?
+            }
+        };
+        let Some(result) = result else { return Ok(None) };
+        app.finish_turn(&result);
+    }
+}
+
+type Run<'a> = Pin<Box<dyn Future<Output = Result<TurnReport>> + 'a>>;
+
+/// Drive one turn with live input: steers, Esc, scrolling and Vim keep working. `None`: the
+/// user quit mid-turn.
+async fn drive(
+    app: &mut App,
+    mut run: Run<'_>,
+    keys: &mut EventStream,
+    events: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    loaded: &mut mpsc::UnboundedReceiver<Loaded>,
+) -> Result<Option<Result<TurnReport>>> {
+    let result = loop {
+        app.draw()?;
+        let deadline = app.deadline();
+        tokio::select! {
+            biased;
+            result = &mut run => break result,
+            input = keys.next() => {
+                let next = match input {
+                    Some(Ok(input)) => app.input(input),
+                    _ => Next::Quit,
+                };
+                match next {
+                    Next::Quit => {
+                        app.handle.cancel();
+                        app.shutdown_background().await;
+                        let _ = run.await;
+                        return Ok(None);
+                    }
+                    Next::EditDraft => {
+                        let text = app.draft_text();
+                        // Vim owns the TTY, but the model and its tools keep going.
+                        let (edited, done) = {
+                            let edit = app.term.suspend(term::vim(&text));
+                            tokio::pin!(edit);
+                            tokio::select! {
+                                edited = &mut edit => (edited?, None),
+                                result = &mut run => (edit.await?, Some(result)),
+                            }
+                        };
+                        app.edited(edited);
+                        if let Some(result) = done {
+                            break result;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(msg) = loaded.recv() => app.loaded(msg),
+            Some(ev) = events.recv() => {
+                app.event(ev);
+                for _ in 0..63 {
+                    let Ok(ev) = events.try_recv() else { break };
+                    app.event(ev);
+                }
+            }
+            _ = sleep_until(deadline) => app.timer(),
+        }
+    };
+    while let Ok(ev) = events.try_recv() {
+        app.event(ev);
+    }
+    Ok(Some(result))
+}

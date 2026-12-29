@@ -1,0 +1,601 @@
+//! What kind of step a tool call is, and the short targets shown for it. Targets are file or
+//! script names, never commands, patches or output.
+pub use crate::format::{file_name, one_line};
+use chicken_core::types::ActivityCategory;
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StepKind {
+    Read,
+    Search,
+    Run,
+    Edit,
+    Agent,
+    /// `message` between a model and its subagents.
+    Message,
+    Mcp,
+    /// Waiting on or checking background jobs.
+    Wait,
+    Other,
+}
+
+impl StepKind {
+    /// From the model's tool name, before any activity says more.
+    pub fn from_tool(name: &str) -> Self {
+        match name {
+            "read" | "view" | "view_image" => Self::Read,
+            "grep" | "glob" | "search" => Self::Search,
+            "bash" | "shell" | "exec" | "code" | "js" => Self::Run,
+            "edit" | "apply_patch" | "patch" | "write" => Self::Edit,
+            "agent" | "subagent" => Self::Agent,
+            "message" => Self::Message,
+            "mcp" => Self::Mcp,
+            "jobs" => Self::Wait,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn from_activity(category: ActivityCategory, label: &str) -> Self {
+        use ActivityCategory as C;
+        match category {
+            C::Read => Self::Read,
+            C::Search => Self::Search,
+            C::Edit | C::Write => Self::Edit,
+            C::Bash | C::Code => Self::Run,
+            C::Agent if label == "Message" => Self::Message,
+            C::Agent => Self::Agent,
+            C::Mcp => Self::Mcp,
+            C::Jobs => Self::Wait,
+            C::Handoff => Self::Other,
+        }
+    }
+}
+
+/// Programs that search files/text.
+const SEARCHERS: [&str; 6] = ["rg", "grep", "ag", "fd", "find", "git grep"];
+/// Programs that read files or list directories.
+const READERS: [&str; 8] = ["cat", "head", "tail", "sed", "wc", "nl", "ls", "tree"];
+/// Shell preamble commands skipped when looking for the substantive command in a compound line.
+const BOILERPLATE: [&str; 12] = [
+    "cd", "pwd", "export", "set", "unset", "local", "echo", "printf", "sleep", "mktemp", "mkdir",
+    "true",
+];
+/// Runners whose first file argument names what runs: `python x.py` shows `x.py`.
+const RUNNERS: [&str; 12] = [
+    "python", "python3", "node", "bash", "sh", "zsh", "uv", "ruby", "deno", "bun", "tsx", "perl",
+];
+/// Tools whose subcommand says what ran: `cargo test`, `git status`.
+const SUBCOMMANDS: [&str; 11] = [
+    "cargo", "git", "npm", "pnpm", "yarn", "go", "make", "docker", "uv", "gh", "tmux",
+];
+
+/// Split a shell command into top-level segments separated by `;`, `&&`, `||`, or newlines,
+/// respecting quotes and `$(...)` nesting.
+fn split_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b';' | b'\n' if depth == 0 => {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + 1;
+            }
+            b'&' | b'|' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b => {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = command[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Tokenize a shell segment into words, keeping quoted strings and `$(...)` intact so
+/// `d=$(mktemp -d ...)` stays a single assignment token rather than splitting into `-d`.
+fn shell_words(seg: &str) -> Vec<&str> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 2;
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b if b.is_ascii_whitespace() && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        out.push(&seg[start..i]);
+    }
+    out
+}
+
+fn is_env_assign(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strip shell loop/conditional keyword prefixes (`do`, `then`, `else`, `done`, `fi`,
+/// `for x in ...` preamble) from a segment's word list.
+fn strip_shell_keywords(mut words: Vec<&str>) -> Vec<&str> {
+    loop {
+        while words.first().is_some_and(|w| is_env_assign(w)) {
+            words.remove(0);
+        }
+        match words.first().copied() {
+            Some("do" | "then" | "else" | "!" | "time" | "env") => {
+                words.remove(0);
+            }
+            Some("for" | "while" | "until" | "if" | "elif") => {
+                // Skip header up to `do`/`then` if it sits in the same segment; otherwise empty.
+                if let Some(pos) = words.iter().position(|w| matches!(*w, "do" | "then")) {
+                    words.drain(..=pos);
+                } else {
+                    words.clear();
+                }
+            }
+            _ => break,
+        }
+    }
+    words
+}
+
+/// Classify a single shell segment. Returns `(kind, target, is_boilerplate)`.
+fn classify_segment(seg: &str) -> Option<(StepKind, String, bool)> {
+    // Only consider the first command before a single pipe `|` (e.g. `rg foo | head -20`).
+    let primary = seg.split(" | ").next().unwrap_or(seg);
+    let words = strip_shell_keywords(shell_words(primary));
+    let &raw_prog = words.first()?;
+    if matches!(raw_prog, "done" | "fi" | "esac" | "{" | "}" | ")") || raw_prog.starts_with('#') {
+        return None;
+    }
+    // Skip shell function definitions like `t(){ ...`.
+    if raw_prog.contains("()") {
+        return None;
+    }
+    let program = file_name(raw_prog.trim_matches(['\'', '"']));
+    let two = words
+        .get(1)
+        .map(|w| format!("{program} {}", w.trim_matches(['\'', '"'])))
+        .unwrap_or_default();
+    let file_arg = || {
+        words[1..]
+            .iter()
+            .find(|w| {
+                let t = w.trim_matches(['\'', '"']);
+                !t.is_empty()
+                    && !t.starts_with('-')
+                    && !t.starts_with('>')
+                    && !t.starts_with('<')
+                    && (t.contains('.') || t.contains('/'))
+            })
+            .map(|w| file_name(w.trim_matches(['\'', '"'])))
+    };
+    let is_boiler = BOILERPLATE.contains(&program.as_str());
+    if SEARCHERS.contains(&program.as_str()) || SEARCHERS.contains(&two.as_str()) {
+        return Some((StepKind::Search, String::new(), false));
+    }
+    if READERS.contains(&program.as_str()) {
+        let target = if matches!(program.as_str(), "ls" | "tree") {
+            file_arg().unwrap_or_else(|| ".".into())
+        } else {
+            file_arg().unwrap_or_default()
+        };
+        return Some((StepKind::Read, target, false));
+    }
+    if RUNNERS.contains(&program.as_str())
+        && let Some(f) = file_arg()
+    {
+        return Some((StepKind::Run, f, false));
+    }
+    if SUBCOMMANDS.contains(&program.as_str())
+        && let Some(sub) = words
+            .iter()
+            .skip(1)
+            .map(|w| w.trim_matches(['\'', '"']))
+            .find(|w| !w.starts_with('-') && !w.is_empty())
+    {
+        return Some((StepKind::Run, format!("{program} {sub}"), false));
+    }
+    Some((StepKind::Run, program, is_boiler))
+}
+
+/// A shell command's kind and its display name, without echoing the command itself.
+/// For compound Astra commands (`cd repo; export FOO=1; cargo test`), skips preamble
+/// boilerplate (`cd`, `export`, `VAR=...`, `sleep`, `mktemp`, `echo`) to surface the
+/// substantive command.
+pub fn classify_command(command: &str) -> (StepKind, String) {
+    let mut best: Option<(StepKind, String)> = None;
+    let mut fallback: Option<(StepKind, String)> = None;
+    for seg in split_segments(command) {
+        let Some((kind, target, boiler)) = classify_segment(seg) else {
+            continue;
+        };
+        if boiler {
+            fallback.get_or_insert((kind, target));
+            continue;
+        }
+        // Prefer an actual Run over Read/Search if a compound command does both
+        // (e.g. `ls; cargo test`), otherwise keep the first substantive command.
+        match &best {
+            None => best = Some((kind, target)),
+            Some((StepKind::Read | StepKind::Search, _)) if kind == StepKind::Run => {
+                best = Some((kind, target));
+            }
+            _ => {}
+        }
+    }
+    best.or(fallback).unwrap_or((StepKind::Run, String::new()))
+}
+
+/// Display form of an activity target for a step of this kind.
+pub fn short_target(kind: StepKind, target: &str) -> String {
+    match kind {
+        StepKind::Read | StepKind::Edit => file_name(target),
+        StepKind::Agent => one_line(target, 72),
+        StepKind::Mcp | StepKind::Message => one_line(target, 40),
+        _ => String::new(),
+    }
+}
+
+/// Extract a complete JSON string value for `key` from partially streamed JSON arguments.
+/// Returns `None` while the closing quote hasn't arrived yet, avoiding half-typed flicker.
+fn json_str_field(partial: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = partial.find(&needle)?;
+    let rest = &partial[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                match bytes[i + 1] {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    other => out.push(other as char),
+                }
+                i += 2;
+            }
+            b'"' => return Some(out),
+            _ => {
+                let ch = rest[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Peek at a human-readable target while a tool call's arguments are still streaming in.
+/// Returns `None` until enough of the argument is complete to avoid noisy partial strings.
+pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
+    match tool {
+        "read" | "view" | "view_image" => {
+            let p = json_str_field(partial, "path")?;
+            let name = file_name(&p);
+            (!name.is_empty()).then_some(name)
+        }
+        "edit" | "apply_patch" | "patch" | "write" => {
+            // Freeform patch: look for a complete `*** Update/Add/Delete File: <path>\n` line.
+            for line in partial.lines() {
+                if let Some(rest) = line.strip_prefix("*** ")
+                    && let Some((_, path)) = rest.split_once(" File: ")
+                {
+                    // Require a newline after this line so the filename is complete.
+                    if partial.contains(&format!("{line}\n")) {
+                        let name = file_name(path);
+                        if !name.is_empty() {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+            json_str_field(partial, "path")
+                .map(|p| file_name(&p))
+                .filter(|s| !s.is_empty())
+        }
+        "bash" | "shell" | "exec" => {
+            let cmd = json_str_field(partial, "command")?;
+            let (_, target) = classify_command(&cmd);
+            (!target.is_empty()).then_some(target)
+        }
+        "message" => json_str_field(partial, "to").filter(|s| !s.is_empty()),
+        "mcp" => {
+            let s = json_str_field(partial, "server")?;
+            match json_str_field(partial, "tool") {
+                Some(t) => Some(format!("{s} {t}")),
+                None => Some(s),
+            }
+        }
+        "code" | "js" => {
+            let hint = code_preview(partial);
+            (!hint.is_empty()).then_some(hint)
+        }
+        _ => None,
+    }
+}
+
+/// Short readable hint for a QuickJS `code` block when it has no nested file targets.
+pub fn code_preview(code: &str) -> String {
+    // Prefer a clean first meaningful line (skipping blank lines and pure comments).
+    for line in code.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        // Strip leading `await ` or `log(` wrapper clutter gently while staying honest.
+        return one_line(t, 36);
+    }
+    String::new()
+}
+
+/// Sum `(+A -R)` diffstats from edit detail lines (`updated src/a.rs (+12 -4)`).
+pub fn edit_diffstat(detail: &str) -> Option<(usize, usize)> {
+    let mut add = 0usize;
+    let mut del = 0usize;
+    let mut any = false;
+    for line in detail.lines() {
+        let Some((_, rest)) = line.rsplit_once(" (+") else {
+            continue;
+        };
+        let Some(inner) = rest.strip_suffix(')') else {
+            continue;
+        };
+        let Some((a, d)) = inner.split_once(" -") else {
+            continue;
+        };
+        if let (Ok(a), Ok(d)) = (a.parse::<usize>(), d.parse::<usize>()) {
+            add += a;
+            del += d;
+            any = true;
+        }
+    }
+    any.then_some((add, del))
+}
+
+/// First substantive error line from a failed step's detail (skipping `[stderr]` headers).
+pub fn error_hint_line(detail: &str) -> Option<String> {
+    for line in detail.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "[stderr]" || t.starts_with("exit ") {
+            continue;
+        }
+        return Some(one_line(t, 80));
+    }
+    None
+}
+
+/// Files named in an edit's detail lines (`update src/a.rs (+3 -1)`).
+pub fn edited_files(detail: &str) -> Vec<String> {
+    detail
+        .lines()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once(' ')?;
+            let path = rest.rsplit_once(" (+").map_or(rest, |(p, _)| p);
+            Some(file_name(path))
+        })
+        .collect()
+}
+
+/// A short failure reason from a settled label and detail, without echoing commands.
+pub fn failure_reason(kind: StepKind, settled: &str, detail: &str) -> String {
+    if kind == StepKind::Run || kind == StepKind::Search {
+        if let Some((_, code)) = settled.rsplit_once(" exited ") {
+            return format!("exit {}", code.trim());
+        }
+        if settled.starts_with("Interrupted") {
+            return "interrupted".into();
+        }
+    }
+    let line = one_line(detail, 100);
+    if line.is_empty() {
+        "failed".into()
+    } else {
+        line
+    }
+}
+
+/// Kind and targets recovered from a recorded call, so resumed stretches read like live ones.
+pub fn from_call(name: &str, arguments: &str) -> (StepKind, Vec<String>) {
+    let kind = StepKind::from_tool(name);
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let field = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+    match (kind, name) {
+        (StepKind::Run, "bash" | "shell" | "exec") => {
+            let (kind, target) = classify_command(&field("command").unwrap_or_default());
+            (kind, Some(target).filter(|t| !t.is_empty()).into_iter().collect())
+        }
+        (StepKind::Read, _) => (kind, field("path").map(|p| file_name(&p)).into_iter().collect()),
+        (StepKind::Agent, _) => (
+            kind,
+            field("prompt").map(|p| one_line(&p, 72)).into_iter().collect(),
+        ),
+        (StepKind::Message, _) => (kind, field("to").into_iter().collect()),
+        (StepKind::Mcp, _) => (
+            kind,
+            match (field("server"), field("tool")) {
+                (Some(s), Some(t)) => vec![format!("{s} {t}")],
+                (Some(s), None) => vec![s],
+                _ => vec![],
+            },
+        ),
+        // Freeform patches name their files on `*** Update File:`-style lines.
+        (StepKind::Edit, _) => (
+            kind,
+            arguments
+                .lines()
+                .filter_map(|l| {
+                    let rest = l.strip_prefix("*** ")?;
+                    let (_, path) = rest.split_once(" File: ")?;
+                    Some(file_name(path))
+                })
+                .collect(),
+        ),
+        _ => (kind, vec![]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_classify_without_echoing() {
+        let c = |s| classify_command(s);
+        assert_eq!(c("rg -n foo src/"), (StepKind::Search, String::new()));
+        assert_eq!(c("git grep x"), (StepKind::Search, String::new()));
+        assert_eq!(c("sed -n 1,80p src/engine.rs"), (StepKind::Read, "engine.rs".into()));
+        assert_eq!(c("FOO=1 python3 bench/bench.py --n 3"), (StepKind::Run, "bench.py".into()));
+        assert_eq!(c("cargo test -p chicken-view"), (StepKind::Run, "cargo test".into()));
+        assert_eq!(c("./scripts/run.sh"), (StepKind::Run, "run.sh".into()));
+        assert_eq!(c("pytest -x"), (StepKind::Run, "pytest".into()));
+        // Compound Astra commands skip boilerplate preamble.
+        assert_eq!(
+            c("d=$(mktemp -d /tmp/c.XXX); echo $d; cargo test --workspace"),
+            (StepKind::Run, "cargo test".into())
+        );
+        assert_eq!(
+            c("cd /tmp/codex-rs; rg -n 'instructions'"),
+            (StepKind::Search, String::new())
+        );
+        assert_eq!(
+            c("sleep 3 && cargo --version"),
+            (StepKind::Run, "cargo".into())
+        );
+        assert_eq!(
+            c("export CHICKEN_HOME=/tmp/h; target/debug/chicken --demo"),
+            (StepKind::Run, "chicken".into())
+        );
+        assert_eq!(
+            c("for ref in a b; do curl -sSL https://x; done"),
+            (StepKind::Run, "curl".into())
+        );
+        assert_eq!(c("ls"), (StepKind::Read, ".".into()));
+    }
+
+    #[test]
+    fn peeks_streaming_targets_only_when_complete() {
+        assert_eq!(peek_input_target("read", r#"{"path":"src/pat"#), None);
+        assert_eq!(
+            peek_input_target("read", r#"{"path":"src/patch.rs"}"#),
+            Some("patch.rs".into())
+        );
+        assert_eq!(
+            peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/patch.rs\n@@"),
+            Some("patch.rs".into())
+        );
+        assert_eq!(
+            peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/pat"),
+            None
+        );
+        assert_eq!(
+            peek_input_target("bash", r#"{"command":"cd repo && cargo test -p x"}"#),
+            Some("cargo test".into())
+        );
+    }
+
+    #[test]
+    fn parses_edit_diffstats() {
+        assert_eq!(
+            edit_diffstat("updated src/a.rs (+12 -4)\nadded src/b.rs (+3 -0)"),
+            Some((15, 4))
+        );
+        assert_eq!(edit_diffstat("no stats here"), None);
+    }
+
+    #[test]
+    fn resumed_calls_keep_their_targets() {
+        assert_eq!(from_call("read", r#"{"path":"src/main.rs"}"#), (StepKind::Read, vec!["main.rs".into()]));
+        assert_eq!(
+            from_call("edit", "*** Begin Patch\n*** Update File: a/b.rs\n@@\n*** Add File: c.rs\n"),
+            (StepKind::Edit, vec!["b.rs".into(), "c.rs".into()])
+        );
+        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Search, vec![]));
+        assert_eq!(from_call("mcp", r#"{"server":"gh","tool":"search"}"#).1, ["gh search"]);
+        assert_eq!(from_call("read", "not json"), (StepKind::Read, vec![]));
+    }
+
+    #[test]
+    fn failure_reasons_hide_commands() {
+        assert_eq!(failure_reason(StepKind::Run, "`cargo test` exited 101", "boom"), "exit 101");
+        assert_eq!(failure_reason(StepKind::Read, "Read failed: x", "No such file\nmore"), "No such file");
+        assert_eq!(failure_reason(StepKind::Edit, "Patch failed", ""), "failed");
+    }
+}

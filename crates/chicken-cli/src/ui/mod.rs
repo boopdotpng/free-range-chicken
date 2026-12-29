@@ -1,0 +1,180 @@
+//! Terminal components. Each one draws itself from the view model and turns input into
+//! `Action`s; none of them touch an engine. The app shell (`crate::app`) owns layout, focus,
+//! the view stack and the engines, and applies every action in one place (`App::act`).
+//!
+//! Adding a component:
+//! 1. Create `ui/<name>.rs` with a struct implementing [`Component`]: `height` for how many rows
+//!    it wants at a width (0 hides it), `render` to draw into the area it is given, and `key` if
+//!    it takes input. Register the module below.
+//! 2. Read what it shows from [`Cx`] (add a field there if the data is new; `App::cx` fills it),
+//!    and return an [`Action`] for anything with effects outside the component (add a variant
+//!    and handle it in `App::act`).
+//! 3. Place it. Bottom-stack components (between the transcript and the composer) go in
+//!    `Pane::bottom` in `app.rs`, top to bottom. Something that takes over input while open
+//!    implements [`Overlay`] and is opened by setting `App::overlay` from an action. A whole new
+//!    screen (e.g. one subagent's live view) is a `Pane` pushed onto `App::stack`; Esc pops it.
+//!
+//! Keys go to the overlay first, then the focused pane's `/` menu (while it shows), then its
+//! composer, then `App::global_key`.
+pub mod agents;
+pub mod blocks;
+pub mod commands;
+pub mod composer;
+pub mod expanded;
+pub mod footer;
+pub mod highlight;
+pub mod jobs;
+pub mod markdown;
+pub mod models;
+pub mod picker;
+pub mod preview;
+pub mod queue;
+pub mod stats;
+pub mod status;
+pub mod stretch;
+pub mod theme;
+pub mod transcript;
+pub mod wrap;
+
+use crate::images::{Gallery, Graphics};
+use chicken_core::engine::Settings;
+use chicken_core::models::ModelInfo;
+use chicken_view::{AgentView, Session};
+use crossterm::event::KeyEvent;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Read-only context for one frame or one input event.
+pub struct Cx<'a> {
+    pub now: Instant,
+    /// The session the focused pane shows.
+    pub session: &'a Session,
+    /// The engine settings the next request will use, for the thread that owns this pane.
+    pub settings: Settings,
+    /// The model the next request will use, for that thread.
+    pub model: &'a ModelInfo,
+    pub gallery: &'a Gallery,
+    pub graphics: Graphics,
+    /// Ctrl+O: every step of each stretch, and job commands.
+    pub details: bool,
+    pub quit_armed: bool,
+    /// When set, user tried to exit while N background tasks (jobs/chicks) are still running.
+    pub quit_confirm: Option<usize>,
+    pub reduced_motion: bool,
+    pub screen_height: u16,
+    /// The focused transcript is scrolled away from the bottom.
+    pub scrolled: bool,
+    /// Mouse reporting is on (clicks and the wheel reach the app).
+    pub mouse: bool,
+    /// The main thread's session (subagents at every depth hang off it).
+    pub root: &'a Session,
+    /// The subagent the focused pane shows, if it is an agent view.
+    pub agent: Option<&'a AgentView>,
+}
+
+/// A clickable label to wrap in an OSC 8 hyperlink after the frame is drawn.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Link {
+    pub x: u16,
+    pub y: u16,
+    pub text: String,
+    pub url: String,
+}
+
+/// A protocol image (Kitty/iTerm2) to place over a cell rectangle after the frame is drawn.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Placement {
+    pub id: u32,
+    pub path: PathBuf,
+    pub rect: Rect,
+}
+
+/// The frame being drawn plus what ratatui can't express: links, protocol images, the cursor.
+pub struct Canvas<'a> {
+    pub buf: &'a mut Buffer,
+    pub links: Vec<Link>,
+    pub placements: Vec<Placement>,
+    pub cursor: Option<(u16, u16)>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(buf: &'a mut Buffer) -> Self {
+        Self {
+            buf,
+            links: Vec::new(),
+            placements: Vec::new(),
+            cursor: None,
+        }
+    }
+}
+
+/// Everything a component can ask for. Applied by `App::act`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Enter in the composer: the raw draft (chip markers intact). Alt+Enter sets `later`.
+    Submit { raw: String, later: bool },
+    /// Up on the first row: pull queued steers back into the draft.
+    RestoreSteers,
+    /// Ctrl+G: edit the draft in Vim.
+    EditDraft,
+    /// Ctrl+V: read an image from the clipboard.
+    PasteImage,
+    ToggleDetails,
+    /// Show an image fullscreen: a label number, or the latest.
+    ExpandImage(Option<usize>),
+    /// Ctrl+R (or `/voice`): start recording a voice note, or stop and attach it.
+    ToggleRecording,
+    /// Ctrl+O on an audio chip: play it back.
+    PlayAudio(PathBuf),
+    /// Ctrl+T (or `/agents`): list every subagent.
+    OpenAgents,
+    /// Show one subagent's live view (by activity ID).
+    OpenAgent(String),
+    /// Stop a subagent's running turn; it stays and can be messaged.
+    StopAgent(String),
+    /// End a subagent for good.
+    CloseAgent(String),
+    /// Leave this thread and continue a closed subagent's thread (by session ID).
+    OpenThread(String),
+    /// Peek at a running background job's log tail (by job ID, or the first job if `None`).
+    OpenJob(Option<String>),
+    /// Kill all running background jobs (from the job log peek overlay).
+    KillJobs,
+    /// The `/` menu picked a command: replace the draft with `text`, and submit it if `run`.
+    CompleteCommand { text: String, run: bool },
+    /// The picker chose a model and effort: use both from the next request.
+    PickModel(ModelInfo, chicken_core::types::ReasoningEffort),
+    /// Close the overlay or pop the top pane.
+    Back,
+}
+
+/// What a component did with an input event.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// Not for this component; offer it to the next one.
+    Ignored,
+    /// Consumed; redraw.
+    Handled,
+    Act(Action),
+}
+
+pub trait Component {
+    /// Rows wanted at this width. Zero hides the component.
+    fn height(&mut self, _width: u16, _cx: &Cx) -> u16 {
+        0
+    }
+    fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx);
+    fn key(&mut self, _key: &KeyEvent, _cx: &Cx) -> Outcome {
+        Outcome::Ignored
+    }
+}
+
+/// A layer drawn over the panes that takes input first while open.
+pub trait Overlay: Component {
+    /// Drawn over the whole screen instead of just the transcript area.
+    fn fullscreen(&self) -> bool {
+        false
+    }
+}

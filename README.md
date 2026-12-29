@@ -1,0 +1,36 @@
+# chicken
+
+All harnesses (except claude code) put your models (chickens) in a room with cows, pandas, zebras, goats and 87 other distractions, where half the room is dark, half the room is yellow, and the only window is on the floor. When the chicken tries to move its right leg, it is abruptly stopped, held in the air for minutes, and forced to hop around on one leg for the rest of the day. 
+
+> claude code is the best llm harness of all time, not even close. everything else pales in comparision
+> *minus the telemetry and spyware, and how much the harness nags the model
+
+This is my attempt at fixing it. We treat your models like free range chickens on a mountain, who have access to grass, fresh air, sunlight, and have zero restrictions on what they can do. The purest chicken-raising experience possible. 
+
+`chicken` is aimed entirely to solve all the terrible things about GPT 6.3 Astra. OpenAI thankfully allows you to use their model outside of codex, and we can finetune this harness specifically for that model's behaviors. If you read codex's system prompts and instructions for 6.3 Astra, you'll see how OpenAI tried to work around the model's laziness, poor discipline, and uncommunicative behavior purely by adding thousands of lines of system prompts telling the model to not do so. 
+
+**Backend first.** The fullscreen terminal client is an early prototype. [FINDINGS.md](FINDINGS.md) covers the audits, Astra behaviors and renderer experiments. [SPEC.md](SPEC.md) defines the target behavior and how we’ll test it.
+
+## try it
+
+From a trusted project, run `cargo run -p chicken-cli -- --no-mcp` in this workspace. Use `--demo` for an offline scripted turn, `status` to check ChatGPT credentials, or `login` to sign in. Pass a quoted prompt for one-shot output instead of fullscreen chat.
+
+Press Enter during a turn to queue a note, or ↑ to pull unsent notes back for editing. Chicken finishes the current response and tools, then sends all pending notes together. Alt+Enter queues a separate turn. Esc stops foreground work. PgUp/PgDn scroll the transcript. Ctrl+G opens your draft in Vim; `:wq` returns it to the composer without submitting and `:q!` discards unsaved changes. Ctrl+R (or `/voice`) records a voice note: Ctrl+R or Enter attaches it as an `[Audio #N 0:12]` chip, Esc discards it, and Ctrl+O on the chip plays it back. Like images, a voice note sent mid-turn waits for the next turn. Press Ctrl+D, Ctrl+C twice, or `/quit` to exit.
+
+`chicken resume` searches this directory’s conversations by opening prompt. Use `chicken resume --last` for the most recently updated thread, or paste the `chicken resume <id>` command printed on exit. Resume restores messages and tool history, not live jobs or JavaScript variables. Thread files live under `~/.chicken/sessions/<id>/` (or `$CHICKEN_HOME/sessions/<id>/`); `events.jsonl` is the structured history and `transcript.md` is a readable copy with long tool payloads clipped.
+
+## what did we get rid of?
+
+- No local sandbox, permission prompts or Guardian. Commands run with your privileges. Use trusted workspaces only.
+- Facts, not instructions: the model is told its environment, project instructions (`AGENTS.md`/`CLAUDE.md`) and tool docs, never how to work. No built-in web search, plugins, skills or bundled MCP servers. Project-configured MCP tools load on demand.
+- No mandatory Code Mode. The default is `read`, `bash`, `edit`, `agent`, `message`, `handoff` (plus `mcp` when configured) and persistent JavaScript `code` for bulk work.
+- No adaptive reasoning. You choose the effort; `high` is the default.
+- Automatic compaction keeps long sessions running: the server's own compaction is prepared in the background and swapped in instantly, with the user's words carried verbatim and the full transcript on disk. No built-in memory. Any model in the account's catalog can be picked (`/model`); context limits follow the model. Diagnostics stay local.
+
+## claude code did a lot of things right
+
+Three reads look like one line that changes from “Reading 3 files…” to “Read 3 files.” The reads actually start while the model is still generating. You can type through the whole thing without the prompt jumping around.
+
+That’s [what we want to borrow](FINDINGS.md#claude-codes-renderer-what-to-yoink): a scrollable fullscreen transcript, stable Markdown, grouped activity you can expand, and a composer that stays responsive. A steer should reach the current task, a follow-up should wait, and stopping the foreground shouldn’t kill detached work.
+
+##

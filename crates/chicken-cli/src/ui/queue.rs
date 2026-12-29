@@ -1,0 +1,62 @@
+//! Messages typed during a turn and not yet sent, one dim line each directly above the
+//! composer: steers wait for the next tool boundary, next-turn messages for the turn to end.
+//! Lines go when the engine confirms the steer or the next turn starts. Up takes steers back.
+use super::theme::{DIM, RULE};
+use super::{Canvas, Component, Cx};
+use chicken_view::controls::QueueKind;
+use chicken_view::format::one_line;
+use chicken_view::tuning::{QUEUE_GLYPH, QUEUE_NEXT_TURN, QUEUE_ROWS};
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+
+pub struct QueueLines;
+
+impl Component for QueueLines {
+    fn height(&mut self, _width: u16, cx: &Cx) -> u16 {
+        let n = cx.session.queue.items.len();
+        if n > QUEUE_ROWS { QUEUE_ROWS as u16 + 1 } else { n as u16 }
+    }
+
+    fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
+        // Steers first: they go out at the next tool boundary, next-turn messages after.
+        let mut items: Vec<_> = cx.session.queue.items.iter().collect();
+        items.sort_by_key(|q| q.kind == QueueKind::NextTurn);
+        let width = area.width.saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN);
+        for (r, q) in items.iter().take(QUEUE_ROWS).enumerate() {
+            if r as u16 >= area.height {
+                return;
+            }
+            let marker = match q.kind {
+                QueueKind::Steer => "",
+                QueueKind::NextTurn => QUEUE_NEXT_TURN,
+            };
+            let room = (width as usize).saturating_sub(2 + marker.chars().count()).max(1);
+            let line = Line::from(vec![
+                Span::styled(format!("{QUEUE_GLYPH} "), RULE),
+                Span::styled(marker, RULE),
+                Span::styled(summary(&q.text, room), DIM),
+            ]);
+            line.render(Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, area.y + r as u16, width, 1), canvas.buf);
+        }
+        if items.len() > QUEUE_ROWS && area.height as usize > QUEUE_ROWS {
+            let more = format!("  +{} more", items.len() - QUEUE_ROWS);
+            Line::styled(more, RULE).render(
+                Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, area.y + QUEUE_ROWS as u16, width, 1),
+                canvas.buf,
+            );
+        }
+    }
+}
+
+/// First line, truncated; an ellipsis when lines were left out.
+fn summary(text: &str, room: usize) -> String {
+    if text.trim().lines().filter(|l| !l.trim().is_empty()).count() <= 1 {
+        return one_line(text, room);
+    }
+    let mut s = one_line(text, room.saturating_sub(1).max(1));
+    if !s.ends_with('…') {
+        s.push('…');
+    }
+    s
+}

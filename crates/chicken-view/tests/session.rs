@@ -1,0 +1,549 @@
+//! Reducer tests over event sequences written in the engine's serialized event format.
+use chicken_core::engine::{InboxItem, Wakeup};
+use chicken_core::types::{AgentEvent, ReasoningEffort};
+use chicken_view::activity::StepKind;
+use chicken_view::{AgentStatus, Block, Outcome, Phase, Session, Stretch, Tone};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+fn ev(v: Value) -> AgentEvent {
+    serde_json::from_value(v).expect("valid event")
+}
+
+fn replay(events: &[Value]) -> Session {
+    let mut s = Session::new();
+    s.begin_turn(Instant::now());
+    for e in events {
+        s.apply(&ev(e.clone()));
+    }
+    s
+}
+
+fn call(id: &str, name: &str) -> Value {
+    json!({"type": "tool_call_started", "call_id": id, "name": name})
+}
+
+fn start(aid: &str, call: &str, cat: &str, target: Option<&str>, code: bool) -> Value {
+    json!({"type": "tool_activity_started", "activity_id": aid, "call_id": call,
+        "category": cat, "label": "x", "target": target, "from_code_mode": code})
+}
+
+fn finish(aid: &str, cat: &str, ok: bool, settled: &str, detail: &str) -> Value {
+    json!({"type": "tool_activity_finished", "activity_id": aid, "category": cat,
+        "settled_label": settled, "detail": detail, "duration_ms": 1200, "ok": ok,
+        "from_code_mode": false})
+}
+
+fn text(delta: &str) -> Value {
+    json!({"type": "text_delta", "phase": null, "delta": delta})
+}
+
+fn done(full: &str) -> Value {
+    json!({"type": "text_done", "phase": null, "full": full})
+}
+
+fn sub(aid: &str, inner: Value) -> Value {
+    json!({"type": "subagent", "activity_id": aid, "event": inner})
+}
+
+fn turn_done(cancelled: bool) -> Value {
+    json!({"type": "turn_finished", "elapsed_ms": 900, "summary": "x", "cancelled": cancelled})
+}
+
+fn labels(s: &Session) -> Vec<String> {
+    s.items
+        .iter()
+        .map(|i| match &i.block {
+            Block::Stretch(st) => format!("[{}]", st.summary()),
+            Block::Assistant(t) => format!("A: {t}"),
+            Block::User(t) => format!("U: {t}"),
+            Block::Steer(t) => format!("S: {t}"),
+            Block::Note(t, _) => format!("N: {t}"),
+            Block::Status { text, .. } => format!("J: {text}"),
+            Block::Job { text, .. } => format!("B: {text}"),
+            Block::Message { from, text } => format!("M {from}: {text}"),
+            Block::Image(i) => format!("I: {}", i.label),
+            Block::Divider { text, .. } => format!("D: {text}"),
+        })
+        .collect()
+}
+
+fn stretch(s: &Session, i: usize) -> &Stretch {
+    match &s.items[i].block {
+        Block::Stretch(st) => st,
+        other => panic!("item {i} is {other:?}"),
+    }
+}
+
+#[test]
+fn calls_between_prose_form_one_stretch_matched_by_call_id() {
+    // Calls announced together; activities arrive in a different order.
+    let s = replay(&[
+        text("Looking. "),
+        call("c1", "bash"),
+        call("c2", "read"),
+        start("a2", "c2", "read", Some("/x/src/lib.rs"), false),
+        start("a1", "c1", "bash", Some("cargo test -p x"), false),
+        finish("a2", "read", true, "Read src/lib.rs", ""),
+        finish("a1", "bash", false, "`cargo test -p x` exited 101", "boom"),
+        json!({"type": "usage_updated", "usage": {"input_tokens": 10, "cached_input_tokens": 0,
+            "output_tokens": 5, "reasoning_output_tokens": 0, "total_tokens": 15},
+            "cache_drop_warning": null}),
+        // A back-to-back response without prose joins the same stretch.
+        call("c3", "bash"),
+        start("a3", "c3", "bash", Some("rg -n foo"), false),
+        finish("a3", "bash", true, "Ran", ""),
+        text("Found it. "),
+        call("c4", "edit"),
+    ]);
+    assert_eq!(
+        labels(&s),
+        [
+            "A: Looking. ",
+            "[Ran 1 command (1 failed) · read 1 file · searched 1 pattern]",
+            "A: Found it. ",
+            "[Edited 1 file]"
+        ]
+    );
+    let st = stretch(&s, 1);
+    assert!(!st.live(), "prose closed it");
+    assert_eq!(st.steps[0].targets, ["cargo test"]);
+    assert_eq!(st.steps[0].reason(), Some("exit 101"));
+    assert_eq!(st.steps[1].targets, ["lib.rs"]);
+    assert_eq!(st.steps[2].kind(), StepKind::Search, "rg counts as a search");
+    assert!(stretch(&s, 3).live());
+    assert_eq!(stretch(&s, 3).steps[0].outcome, Outcome::Writing);
+}
+
+#[test]
+fn code_programs_are_one_step_of_their_main_kind() {
+    let s = replay(&[
+        call("p1", "code"),
+        start("n1", "p1", "read", Some("a.rs"), true),
+        start("n2", "p1", "read", Some("b.rs"), true),
+        start("n3", "p1", "search", Some("TODO"), true),
+        finish("n1", "read", true, "Read a.rs", ""),
+        json!({"type": "code_block_executed", "code": "await read('a.rs')",
+            "output_preview": "", "duration_ms": 5, "ok": true}),
+    ]);
+    let st = stretch(&s, 0);
+    assert_eq!(st.steps.len(), 1);
+    assert_eq!(st.steps[0].kind(), StepKind::Read);
+    assert_eq!(st.steps[0].outcome, Outcome::Ok);
+    assert_eq!(
+        st.steps[0].details,
+        ["Read a.rs", "code: await read('a.rs')"]
+    );
+    assert_eq!(st.summary(), "Read 2 files");
+}
+
+#[test]
+fn prose_commits_by_sentence_and_flushes_before_tools() {
+    let mut s = Session::new();
+    let t0 = Instant::now();
+    s.begin_turn(t0);
+    s.apply_at(&ev(text("Checking the wor")), t0);
+    assert!(s.items.is_empty(), "half a sentence is held");
+    s.apply_at(&ev(text("kspace. Then")), t0);
+    assert_eq!(labels(&s), ["A: Checking the workspace. "]);
+    s.apply_at(&ev(text(" more words")), t0);
+    assert!(s.deadline().is_some());
+    assert!(s.tick(t0 + Duration::from_secs(3)));
+    assert_eq!(labels(&s), ["A: Checking the workspace. Then more "]);
+    s.apply_at(&ev(call("c1", "read")), t0);
+    assert_eq!(s.items.len(), 2);
+    assert!(labels(&s)[0].ends_with("more words"));
+    s.apply_at(&ev(done("Whole message.")), t0);
+    assert_eq!(labels(&s)[2], "A: Whole message.");
+    assert!(
+        s.items.iter().all(|i| i.gap),
+        "every block is separated by a blank line"
+    );
+}
+
+#[test]
+fn phases_name_each_moment_and_hold_briefly() {
+    let mut s = Session::new();
+    let t0 = Instant::now();
+    s.begin_turn(t0);
+    let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
+    let t1 = t0 + Duration::from_millis(500);
+    s.apply_at(&ev(json!({"type": "model_request_started", "model_call": 1})), t0);
+    assert_eq!(shown(&s), Phase::Waiting);
+    s.apply_at(&ev(json!({"type": "reasoning_started", "item_id": "r"})), t1);
+    assert_eq!(shown(&s), Phase::Thinking);
+    // A burst shorter than the hold doesn't flash past: the label stays a moment.
+    let t2 = t1 + Duration::from_millis(100);
+    s.apply_at(&ev(json!({"type": "reasoning_done", "item_id": "r"})), t2);
+    s.apply_at(&ev(call("c1", "bash")), t2);
+    assert_eq!(shown(&s), Phase::Thinking);
+    assert!(s.deadline().is_some());
+    assert!(s.tick(t1 + Duration::from_millis(300)));
+    assert_eq!(shown(&s), Phase::Calling(StepKind::Run));
+}
+
+#[test]
+fn steers_settings_and_endings() {
+    let mut s = replay(&[
+        json!({"type": "settings_applied", "effort": "xhigh", "summary_mode": "auto", "fast": false}),
+        call("c1", "read"),
+        json!({"type": "steer_injected", "text": "check tests too"}),
+        turn_done(false),
+    ]);
+    assert_eq!(s.applied.unwrap().effort, ReasoningEffort::Xhigh);
+    assert!(!s.is_running());
+    assert_eq!(
+        labels(&s),
+        ["[Read 1 file]", "S: check tests too"],
+        "no receipt"
+    );
+    s.begin_turn(Instant::now());
+    s.end_turn(Some("network down".into()));
+    assert_eq!(labels(&s).last().unwrap(), "N: Failed: network down");
+}
+
+#[test]
+fn interrupted_turn_marks_open_steps() {
+    let s = replay(&[
+        call("c1", "bash"),
+        start("a1", "c1", "bash", Some("sleep 9"), false),
+        turn_done(true),
+    ]);
+    assert_eq!(
+        labels(&s),
+        ["[Ran 1 command (1 failed)]", "N: Interrupted"]
+    );
+    assert_eq!(stretch(&s, 0).steps[0].reason(), Some("interrupted"));
+    assert!(matches!(s.items[1].block, Block::Note(_, Tone::Muted)));
+}
+
+#[test]
+fn subagents_are_full_nested_sessions() {
+    let s = replay(&[
+        call("c1", "agent"),
+        json!({"type": "tool_activity_started", "activity_id": "ag1", "call_id": "c1",
+            "category": "agent", "label": "Subagent", "target": "Find the flaky test",
+            "from_code_mode": false}),
+        json!({"type": "subagent_spawned", "activity_id": "ag1", "session_id": "child-1",
+            "prompt": "Find the flaky test\nin crates/", "name": "agent-1"}),
+        sub("ag1", json!({"type": "turn_started", "turn_id": 1})),
+        sub("ag1", call("k1", "read")),
+        sub("ag1", start("ka", "k1", "read", Some("/x/tests/a.rs"), false)),
+        sub("ag1", text("Found it. ")),
+        sub("ag1", call("k2", "agent")),
+        sub("ag1", start("ag2", "k2", "agent", Some("Dig deeper"), false)),
+        sub(
+            "ag1",
+            json!({"type": "subagent_spawned", "activity_id": "ag2",
+            "session_id": "child-2", "prompt": "Dig deeper", "name": "agent-2"}),
+        ),
+        sub("ag1", sub("ag2", json!({"type": "turn_started", "turn_id": 1}))),
+        sub("ag1", sub("ag2", call("g1", "bash"))),
+        sub(
+            "ag1",
+            sub(
+                "ag2",
+                json!({"type": "background_job_started", "job_id": "job-1",
+            "command": "sleep 9", "log_path": "/tmp/l"}),
+            ),
+        ),
+    ]);
+    assert_eq!(stretch(&s, 0).agents, ["ag1"]);
+    let agent = &s.agents["ag1"];
+    assert_eq!(agent.session_id.as_deref(), Some("child-1"));
+    assert_eq!(agent.status(), AgentStatus::Running);
+    assert_eq!(agent.title(), "agent-1");
+    assert_eq!(agent.steps(), 2);
+    assert_eq!(agent.doing().as_deref(), Some("delegating"));
+    assert_eq!(
+        labels(&agent.session),
+        [
+            "U: Find the flaky test\nin crates/",
+            "[Read 1 file]",
+            "A: Found it. ",
+            "[Started 1 agent]"
+        ]
+    );
+    let all: Vec<_> = s
+        .all_agents()
+        .iter()
+        .map(|(d, a)| (*d, a.title()))
+        .collect();
+    assert_eq!(all, [(0, "agent-1".into()), (1, "agent-2".into())]);
+    let grandchild = s.find_agent("ag2").unwrap();
+    assert_eq!(grandchild.session_id.as_deref(), Some("child-2"));
+    assert_eq!(grandchild.doing().as_deref(), Some("running"));
+    // Background commands surface at every level up to the main thread.
+    assert_eq!(s.jobs.len(), 1);
+    assert_eq!(agent.session.jobs.len(), 1);
+}
+
+#[test]
+fn agent_status_follows_the_child_and_the_parent_call() {
+    let spawned = |aid: &str, name: &str| {
+        json!({"type": "subagent_spawned", "activity_id": aid, "session_id": "s",
+            "prompt": "p", "name": name})
+    };
+    let mut s = replay(&[
+        call("c1", "agent"),
+        start("ag1", "c1", "agent", Some("a"), false),
+        spawned("ag1", "agent-1"),
+        sub("ag1", json!({"type": "turn_started", "turn_id": 1})),
+        sub("ag1", turn_done(false)),
+        finish("ag1", "agent", true, "Subagent done: a", "result"),
+        call("c2", "agent"),
+        start("ag2", "c2", "agent", Some("b"), false),
+        spawned("ag2", "agent-2"),
+        sub("ag2", json!({"type": "turn_started", "turn_id": 1})),
+        sub("ag2", turn_done(true)),
+        finish(
+            "ag2",
+            "agent",
+            false,
+            "Subagent failed: b",
+            "the user stopped this subagent",
+        ),
+        call("c3", "agent"),
+        start("ag3", "c3", "agent", Some("c"), false),
+        spawned("ag3", "agent-3"),
+        finish("ag3", "agent", false, "Subagent failed: c", "model exploded"),
+        // A background agent: the call returns at once while the child keeps working.
+        call("c4", "agent"),
+        start("ag4", "c4", "agent", Some("d"), false),
+        spawned("ag4", "agent-4"),
+        finish("ag4", "agent", true, "Subagent done: d", "Started agent-4"),
+        sub("ag4", json!({"type": "turn_started", "turn_id": 1})),
+    ]);
+    let status: Vec<_> = s.agents.values().map(|a| a.status()).collect();
+    assert_eq!(
+        status,
+        [
+            AgentStatus::Idle,
+            AgentStatus::Stopped,
+            AgentStatus::Failed("model exploded".into()),
+            AgentStatus::Running
+        ]
+    );
+    s.mark_closed("ag1");
+    assert_eq!(s.agents["ag1"].status(), AgentStatus::Closed);
+}
+
+#[test]
+fn messages_flow_both_ways() {
+    let msg = |id: &str, to: &str, text: &str| {
+        vec![
+            call(id, "message"),
+            json!({"type": "tool_input_delta", "call_id": id,
+                "delta": format!("{{\"to\":\"{to}\",")}),
+            json!({"type": "tool_input_delta", "call_id": id,
+                "delta": format!("\"text\":\"{text}\"}}")}),
+        ]
+    };
+    let with_call = |mut v: Value, call: &str| {
+        v["call_id"] = json!(call);
+        v
+    };
+    let message_start = |aid: &str, call: &str, to: &str| {
+        json!({"type": "tool_activity_started", "activity_id": aid, "call_id": call,
+            "category": "agent", "label": "Message", "target": to, "from_code_mode": false})
+    };
+    let mut events = vec![
+        call("c1", "agent"),
+        start("ag1", "c1", "agent", Some("watch"), false),
+        json!({"type": "subagent_spawned", "activity_id": "ag1", "session_id": "s",
+            "prompt": "watch the build", "name": "agent-1"}),
+        finish("ag1", "agent", true, "Subagent done", "Started agent-1"),
+        text("Asking it. "),
+    ];
+    events.extend(msg("m1", "agent-1", "also run tests"));
+    events.push(message_start("ma", "m1", "agent-1"));
+    events.push(with_call(
+        finish("ma", "agent", true, "Messaged agent-1", "ok"),
+        "m1",
+    ));
+    for e in msg("k1", "parent", "tests pass") {
+        events.push(sub("ag1", e));
+    }
+    events.push(sub("ag1", message_start("kma", "k1", "parent")));
+    events.push(sub(
+        "ag1",
+        with_call(finish("kma", "agent", true, "Messaged parent", "ok"), "k1"),
+    ));
+    let mut s = replay(&events);
+    let l = labels(&s);
+    assert_eq!(l[2], "[Sent 1 message]");
+    assert_eq!(l[3], "M agent-1: tests pass");
+    assert_eq!(stretch(&s, 2).steps[0].targets, ["agent-1"]);
+    let child = &s.agents["ag1"].session;
+    assert_eq!(
+        labels(child),
+        [
+            "U: watch the build",
+            "M parent: also run tests",
+            "[Sent 1 message]"
+        ]
+    );
+    // Inbox mail already shown isn't repeated; reports and failures add rows.
+    s.apply_wakeup(&Wakeup {
+        jobs: vec![],
+        inbox: vec![
+            InboxItem::Message {
+                from: "agent-1".into(),
+                text: "tests pass".into(),
+            },
+            InboxItem::Failed {
+                from: "agent-1".into(),
+                error: "boom".into(),
+            },
+        ],
+    });
+    assert_eq!(labels(&s).len(), 5);
+    assert_eq!(labels(&s)[4], "J: agent-1 failed: boom");
+    assert!(matches!(s.agents["ag1"].status(), AgentStatus::Failed(_)));
+}
+
+#[test]
+fn jobs_errors_and_warnings() {
+    let s = replay(&[
+        call("c1", "bash"),
+        json!({"type": "background_job_started", "job_id": "j1", "command": "sleep 3",
+            "log_path": "/tmp/j1"}),
+        json!({"type": "background_job_completed", "job_id": "j1", "command": "sleep 3",
+            "exit_code": 0, "duration_ms": 3000}),
+        json!({"type": "error", "message": "model request failed"}),
+        json!({"type": "handoff_triggered", "new_session_id": "n", "prev_transcript_path": "/t"}),
+    ]);
+    assert!(s.jobs.is_empty());
+    assert_eq!(stretch(&s, 0).jobs, ["j1"]);
+    // The completion joins the stretch that started it; no row of its own.
+    assert_eq!(
+        labels(&s)[1..],
+        ["N: ! model request failed", "N: Continued in a fresh thread"]
+    );
+    let step = &stretch(&s, 0).steps[0];
+    assert_eq!((step.job.as_deref(), step.job_ended), (Some("j1"), Some((Some(0), 3000))));
+    assert!(matches!(s.items[1].block, Block::Note(_, Tone::Error)));
+}
+
+#[test]
+fn restore_rebuilds_stretches_with_targets() {
+    let history: Vec<chicken_core::types::HistoryItem> = serde_json::from_value(json!([
+        {"kind": "user", "text": "look", "images": [
+            {"path": "/s/a.png", "mime_type": "image/png", "data_base64": "", "label": "Image #1"}]},
+        {"kind": "tool_call", "id": "fc_1", "call_id": "c1", "name": "read", "is_custom": false,
+            "arguments": "{\"path\":\"src/main.rs\"}"},
+        {"kind": "tool_call", "id": "fc_2", "call_id": "c2", "name": "bash", "is_custom": false,
+            "arguments": "{\"command\":\"python3 bench.py\"}"},
+        {"kind": "tool_output", "call_id": "c1", "is_custom": false, "output": "x", "images": []},
+        {"kind": "assistant_message", "text": "Done."}
+    ]))
+    .unwrap();
+    let mut s = Session::new();
+    assert_eq!(s.restore(&history), 1);
+    assert_eq!(
+        labels(&s),
+        ["U: look", "I: [Image #1]", "[Ran 1 command · read 1 file]", "A: Done."]
+    );
+    assert_eq!(stretch(&s, 2).steps[1].targets, ["bench.py"]);
+    assert_eq!(
+        s.image(Some("[Image #1]")).unwrap().path.to_str(),
+        Some("/s/a.png")
+    );
+}
+
+#[test]
+fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
+    let mut s = Session::new();
+    let t0 = Instant::now();
+    s.begin_turn(t0);
+    let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
+    // Background: the model keeps working; only a flag for the composer rule.
+    s.apply_at(&ev(json!({"type": "compaction_started", "background": true})), t0);
+    assert!(s.compacting);
+    assert_eq!(shown(&s), Phase::Waiting);
+    assert!(s.items.is_empty());
+    s.apply_at(
+        &ev(json!({"type": "compacted", "new_session_id": "s2",
+            "prev_transcript_path": "/h/sessions/s1.jsonl", "waited_ms": 0,
+            "tokens_before": 247_000})),
+        t0,
+    );
+    assert!(!s.compacting);
+    // Foreground: the request waits, and the now-line says so.
+    let t1 = t0 + Duration::from_secs(1);
+    s.apply_at(&ev(json!({"type": "compaction_started", "background": false})), t1);
+    assert!(!s.compacting);
+    assert_eq!(shown(&s), Phase::Compacting);
+    s.apply_at(
+        &ev(json!({"type": "compacted", "new_session_id": "s3",
+            "prev_transcript_path": "/h/sessions/s2.jsonl", "waited_ms": 12_000,
+            "tokens_before": 251_000})),
+        t1 + Duration::from_secs(12),
+    );
+    assert_ne!(shown(&s), Phase::Compacting);
+    assert_eq!(
+        labels(&s),
+        [
+            "D: context compacted · 247k → fresh",
+            "D: context compacted · 251k → fresh · waited 12s"
+        ]
+    );
+    match &s.items[1].block {
+        Block::Divider { detail, .. } => assert_eq!(detail, "/h/sessions/s2.jsonl"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn reasoning_summaries_are_never_shown_but_thinking_is() {
+    let t0 = Instant::now();
+    let mut s = Session::new();
+    s.begin_turn(t0);
+    s.apply_at(&ev(json!({"type": "reasoning_started", "item_id": "r1"})), t0);
+    s.apply_at(
+        &ev(json!({"type": "reasoning_summary_delta", "item_id": "r1", "delta": "**Inspecting source**\n\nLooking at the files."})),
+        t0,
+    );
+    let later = t0 + Duration::from_secs(2);
+    s.tick(later);
+    assert_eq!(s.turn.as_ref().unwrap().shown, Phase::Thinking);
+    s.apply_at(
+        &ev(json!({"type": "reasoning_summary_done", "item_id": "r1", "full": "**Inspecting source**\n\nLooking at the files."})),
+        later,
+    );
+    s.apply_at(&ev(text("Done.")), later);
+    s.apply_at(&ev(done("Done.")), later);
+    s.tick(later + Duration::from_secs(2));
+    assert_eq!(labels(&s), vec!["A: Done."]);
+}
+
+#[test]
+fn a_model_switch_leaves_a_divider() {
+    let s = replay(&[
+        json!({"type": "model_applied", "model": "gpt-6.3-astra", "context_window": 272000}),
+        json!({"type": "model_applied", "model": "gpt-6.3-astra", "context_window": 272000}),
+        json!({"type": "model_applied", "model": "gpt-6.2-sol", "context_window": 500000}),
+    ]);
+    // The first request's model and repeats are silent; only the change is marked.
+    assert_eq!(labels(&s), vec!["D: now on GPT-6.2-Sol · 500k"]);
+    assert_eq!(s.model.as_deref(), Some("gpt-6.2-sol"));
+}
+
+#[test]
+fn a_job_that_wakes_the_model_gets_one_compact_row() {
+    use chicken_core::broker::JobNotification;
+    let mut s = Session::new();
+    let job = |command: &str, exit_code, duration_ms| JobNotification {
+        job_id: "j".into(),
+        command: command.into(),
+        exit_code,
+        duration_ms,
+        tail: String::new(),
+        log_path: String::new(),
+    };
+    s.apply_wakeup(&Wakeup {
+        jobs: vec![job("cargo test --all", Some(0), 8700), job("pytest -x tests/", Some(2), 300)],
+        inbox: vec![],
+    });
+    assert_eq!(labels(&s), ["B: cargo test finished · 8s", "B: pytest failed · exit 2"]);
+}

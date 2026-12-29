@@ -1,0 +1,29 @@
+[package]
+name = "chicken-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "chicken"
+path = "src/main.rs"
+
+[dependencies]
+chicken-core = { path = "../chicken-core" }
+chicken-view = { path = "../chicken-view" }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "parsing"] }
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+cpal.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+image.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true

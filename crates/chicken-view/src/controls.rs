@@ -1,0 +1,308 @@
+//! What the user has asked for that hasn't happened yet: queued messages and a pending effort
+//! change. Frontends show both near the composer until the engine confirms them.
+use chicken_core::types::{AgentEvent, ReasoningEffort};
+
+/// When a queued message reaches the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueKind {
+    /// Joins the running turn at its next tool boundary.
+    Steer,
+    /// Sent as its own turn after this one.
+    NextTurn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub kind: QueueKind,
+    pub text: String,
+}
+
+/// Messages typed during a turn, oldest first, until they are sent or taken back.
+#[derive(Clone, Debug, Default)]
+pub struct Queue {
+    pub items: Vec<Queued>,
+}
+
+impl Queue {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn push(&mut self, kind: QueueKind, text: impl Into<String>) {
+        self.items.push(Queued {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    /// `SteerInjected` carries every steer sent at once, joined by blank lines: drop those from
+    /// the front. A steer queued after the engine took the batch stays.
+    pub fn apply(&mut self, ev: &AgentEvent) {
+        if let AgentEvent::SteerInjected { text } = ev {
+            let mut rest = text.as_str();
+            let mut sent = Vec::new();
+            for (i, q) in self.items.iter().enumerate() {
+                if q.kind != QueueKind::Steer {
+                    continue;
+                }
+                let Some(after) = rest.strip_prefix(q.text.as_str()) else {
+                    break;
+                };
+                sent.push(i);
+                rest = after.strip_prefix("\n\n").unwrap_or(after);
+            }
+            for i in sent.into_iter().rev() {
+                self.items.remove(i);
+            }
+        }
+    }
+
+    /// Steers the user took back for editing (each removed once, in order).
+    pub fn remove_steers(&mut self, taken: &[String]) {
+        for t in taken {
+            if let Some(i) = self
+                .items
+                .iter()
+                .position(|q| q.kind == QueueKind::Steer && q.text == *t)
+            {
+                self.items.remove(i);
+            }
+        }
+    }
+
+    /// The turn is over: no steer can still be waiting for it.
+    pub fn clear_steers(&mut self) {
+        self.items.retain(|q| q.kind != QueueKind::Steer);
+    }
+
+    /// The oldest next-turn message started its turn.
+    pub fn next_turn_sent(&mut self) {
+        if let Some(i) = self.items.iter().position(|q| q.kind == QueueKind::NextTurn) {
+            self.items.remove(i);
+        }
+    }
+
+    /// Next-turn messages went back to the draft.
+    pub fn clear_next_turn(&mut self) {
+        self.items.retain(|q| q.kind != QueueKind::NextTurn);
+    }
+}
+
+/// Shift+Tab order for a model that doesn't list its levels (see `models::efforts`).
+pub const EFFORTS: [ReasoningEffort; 5] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Xhigh,
+    ReasoningEffort::Max,
+];
+
+/// A setting as the frontend shows it: what the last request used, and where it is going if
+/// that changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown<T> {
+    Settled(T),
+    /// Changed since the last request; takes effect with the next one.
+    Pending { from: T, to: T },
+}
+
+pub type EffortShown = Shown<ReasoningEffort>;
+
+/// `requested` is what the engine will send next; `applied` what it last reported sending
+/// (`SettingsApplied`), or before any request, `initial`, what the thread started with.
+pub fn shown<T: PartialEq>(requested: T, applied: Option<T>, initial: T) -> Shown<T> {
+    let from = applied.unwrap_or(initial);
+    if from == requested {
+        Shown::Settled(requested)
+    } else {
+        Shown::Pending {
+            from,
+            to: requested,
+        }
+    }
+}
+
+pub fn effort_shown(
+    requested: ReasoningEffort,
+    applied: Option<ReasoningEffort>,
+    initial: ReasoningEffort,
+) -> EffortShown {
+    shown(requested, applied, initial)
+}
+
+/// Fast mode (Codex's `priority` service tier) costs more usage, so it is shown whenever it is
+/// on or about to change.
+pub fn fast_shown(requested: bool, applied: Option<bool>, initial: bool) -> Shown<bool> {
+    shown(requested, applied, initial)
+}
+
+/// How the fast-mode label reads: nothing when off, `fast` when on, and while a change waits
+/// for the next request, where it is going (`fast…` / `fast off…`) rather than `off → fast`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastLabel {
+    /// On and carried by the last request: shown in the accent colour.
+    On,
+    /// Turned on; the next request will carry it.
+    TurningOn,
+    /// Turned off; the last request still used it.
+    TurningOff,
+}
+
+impl FastLabel {
+    pub fn from_shown(shown: Shown<bool>) -> Option<Self> {
+        match shown {
+            Shown::Settled(false) => None,
+            Shown::Settled(true) => Some(Self::On),
+            Shown::Pending { to: true, .. } => Some(Self::TurningOn),
+            Shown::Pending { to: false, .. } => Some(Self::TurningOff),
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::On => "fast",
+            Self::TurningOn => crate::tuning::FAST_PENDING_ON,
+            Self::TurningOff => crate::tuning::FAST_PENDING_OFF,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use chicken_core::types::ReasoningSummaryMode;
+    use ReasoningEffort::*;
+
+    fn applied(effort: ReasoningEffort) -> AgentEvent {
+        applied_with(effort, false)
+    }
+
+    fn applied_with(effort: ReasoningEffort, fast: bool) -> AgentEvent {
+        AgentEvent::SettingsApplied {
+            effort,
+            summary_mode: ReasoningSummaryMode::Auto,
+            fast,
+        }
+    }
+
+    #[test]
+    fn fast_is_pending_both_ways_until_applied() {
+        let mut s = Session::new();
+        let fast = |s: &Session| s.applied.map(|a| a.fast);
+        assert_eq!(fast_shown(false, fast(&s), false), Shown::Settled(false));
+        // /fast before any request.
+        assert_eq!(
+            fast_shown(true, fast(&s), false),
+            Shown::Pending { from: false, to: true }
+        );
+        s.apply(&applied_with(High, true));
+        assert_eq!(fast_shown(true, fast(&s), false), Shown::Settled(true));
+        // /fast again mid-turn: pending off until the next request.
+        assert_eq!(
+            fast_shown(false, fast(&s), false),
+            Shown::Pending { from: true, to: false }
+        );
+        s.apply(&applied_with(High, false));
+        assert_eq!(fast_shown(false, fast(&s), false), Shown::Settled(false));
+    }
+
+    #[test]
+    fn fast_label_says_where_it_is_going() {
+        let label = |requested, applied| FastLabel::from_shown(fast_shown(requested, applied, false));
+        assert_eq!(label(false, None), None);
+        assert_eq!(label(false, Some(false)), None);
+        assert_eq!(label(true, Some(true)), Some(FastLabel::On));
+        assert_eq!(label(true, None), Some(FastLabel::TurningOn));
+        assert_eq!(label(false, Some(true)), Some(FastLabel::TurningOff));
+        assert_eq!(FastLabel::On.text(), "fast");
+        assert_eq!(FastLabel::TurningOn.text(), "fast…");
+        assert_eq!(FastLabel::TurningOff.text(), "fast off…");
+        // Never the old `off → fast` reading.
+        for l in [FastLabel::On, FastLabel::TurningOn, FastLabel::TurningOff] {
+            assert!(!l.text().contains('→') && !l.text().starts_with("off"));
+        }
+    }
+
+    #[test]
+    fn effort_is_pending_until_a_request_carries_it() {
+        let mut s = Session::new();
+        let applied_effort = |s: &Session| s.applied.map(|a| a.effort);
+        assert_eq!(effort_shown(High, applied_effort(&s), High), EffortShown::Settled(High));
+        // Changed before any request.
+        assert_eq!(
+            effort_shown(Xhigh, applied_effort(&s), High),
+            EffortShown::Pending { from: High, to: Xhigh }
+        );
+        s.apply(&applied(Xhigh));
+        assert_eq!(effort_shown(Xhigh, applied_effort(&s), High), EffortShown::Settled(Xhigh));
+        // Changed mid-turn, then cycled back before the next request: nothing pending.
+        assert_eq!(
+            effort_shown(Max, applied_effort(&s), High),
+            EffortShown::Pending { from: Xhigh, to: Max }
+        );
+        assert_eq!(effort_shown(Xhigh, applied_effort(&s), High), EffortShown::Settled(Xhigh));
+        s.apply(&applied(Max));
+        assert_eq!(effort_shown(Max, applied_effort(&s), High), EffortShown::Settled(Max));
+    }
+
+    #[test]
+    fn effort_cycle_wraps() {
+        let mut e = High;
+        let mut seen = vec![];
+        for _ in 0..5 {
+            e = e.cycle_next();
+            seen.push(e);
+        }
+        assert_eq!(seen, vec![Xhigh, Max, Low, Medium, High]);
+        assert_eq!(EFFORTS.len(), 5);
+    }
+
+    fn steer() -> QueueKind {
+        QueueKind::Steer
+    }
+
+    #[test]
+    fn injected_steers_leave_the_queue() {
+        let mut s = Session::new();
+        s.queue.push(steer(), "use rg");
+        s.queue.push(QueueKind::NextTurn, "then write docs");
+        s.queue.push(steer(), "skip tests\n\nfor now");
+        s.apply(&AgentEvent::SteerInjected {
+            text: "use rg\n\nskip tests\n\nfor now".into(),
+        });
+        assert_eq!(
+            s.queue.items,
+            vec![Queued {
+                kind: QueueKind::NextTurn,
+                text: "then write docs".into()
+            }]
+        );
+        s.queue.next_turn_sent();
+        assert!(s.queue.is_empty());
+    }
+
+    #[test]
+    fn a_steer_queued_after_the_batch_stays() {
+        let mut s = Session::new();
+        s.queue.push(steer(), "a");
+        s.queue.push(steer(), "b");
+        s.apply(&AgentEvent::SteerInjected { text: "a".into() });
+        assert_eq!(s.queue.items.len(), 1);
+        assert_eq!(s.queue.items[0].text, "b");
+    }
+
+    #[test]
+    fn taken_back_and_finished_turns_clear_steers() {
+        let mut q = Queue::default();
+        q.push(steer(), "a");
+        q.push(QueueKind::NextTurn, "later");
+        q.push(steer(), "b");
+        q.remove_steers(&["b".into()]);
+        assert_eq!(q.items.len(), 2);
+        q.clear_steers();
+        assert_eq!(q.items.len(), 1);
+        q.clear_next_turn();
+        assert!(q.is_empty());
+    }
+}

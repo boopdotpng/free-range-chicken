@@ -1,0 +1,1237 @@
+//! A thread as a frontend sees it: a timeline reduced from the engine's `AgentEvent`s.
+//!
+//! The reducer owns every presentation decision that doesn't depend on a terminal: when streamed
+//! prose is committed (the chunker), how calls gather into stretches, what the model is doing
+//! right now, jobs and the settings the engine actually sent. Subagents are reduced
+//! recursively into their own `Session`, so any of them can be shown like the main thread.
+use crate::activity::{self, StepKind};
+use crate::chunker::Chunker;
+use crate::format::{clean, duration, one_line};
+use crate::stretch::{Outcome, Step, Stretch};
+use crate::tuning::{self, PHASE_HOLD};
+use chicken_core::engine::{InboxItem, Wakeup};
+use chicken_core::types::{
+    AgentEvent, HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Muted,
+    Accent,
+    Good,
+    Error,
+}
+
+/// An image in the timeline. Decoding is the frontend's business; `data_base64` is kept for
+/// images whose file is gone (e.g. a model-viewed screenshot in a temp dir).
+#[derive(Clone, Debug)]
+pub struct ImageRef {
+    pub label: String,
+    /// What to decode.
+    pub path: PathBuf,
+    /// The saved copy a label links to.
+    pub link: PathBuf,
+    pub data_base64: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    User(String),
+    /// A steer the engine actually delivered mid-turn.
+    Steer(String),
+    /// Committed assistant prose (Markdown). Grows while streaming.
+    Assistant(String),
+    /// The tool calls between two pieces of prose.
+    Stretch(Stretch),
+    Image(ImageRef),
+    /// Something that happened outside a turn: a background command exited, a subagent
+    /// finished or failed.
+    Status { text: String, failed: bool },
+    /// A background command finished and woke the idle model: `~ cargo test finished · 8s`.
+    /// Completions during a turn update the stretch that started them instead.
+    Job { text: String, failed: bool },
+    /// A message between this thread and a subagent (`from` is `parent` or the agent's name).
+    Message { from: String, text: String },
+    Note(String, Tone),
+    /// A dim rule across the timeline marking a change of context, e.g. `context compacted ·
+    /// 247k → fresh`; `detail` (a path) shows with Ctrl+O.
+    Divider { text: String, detail: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub block: Block,
+    /// A blank line before this item.
+    pub gap: bool,
+    /// Bumped on every change, so frontends can cache layout per item.
+    pub rev: u64,
+}
+
+/// What the model is doing right now. Astra reasons in short bursts (usually under a second,
+/// often without a summary) and spends seconds writing each call, so each moment is named as
+/// it happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// A request is out and nothing has streamed back yet.
+    Waiting,
+    Thinking,
+    /// Writing prose.
+    Writing,
+    /// Writing a tool call's arguments.
+    Calling(StepKind),
+    /// A tool is running.
+    Running(StepKind),
+    /// The next request waits for a context compaction.
+    Compacting,
+}
+
+#[derive(Clone, Debug)]
+pub struct Turn {
+    pub started: Instant,
+    phase: Phase,
+    /// The phase on display and since when: changes are held for `PHASE_HOLD` so
+    /// sub-second bursts don't flicker.
+    pub shown: Phase,
+    pub shown_since: Instant,
+    /// Output tokens of finished model calls this turn.
+    pub tokens: u64,
+    /// Streamed bytes of the current model call, as a live estimate.
+    pub streamed_bytes: usize,
+}
+
+impl Turn {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            phase: Phase::Waiting,
+            shown: Phase::Waiting,
+            shown_since: now,
+            tokens: 0,
+            streamed_bytes: 0,
+        }
+    }
+
+    fn enter(&mut self, phase: Phase, now: Instant) {
+        let prev = self.phase;
+        self.phase = phase;
+        // Advance immediately when real work starts (a tool begins running, a new call starts
+        // after another call, or compaction blocks) so the label never contradicts what's already
+        // executing on screen. Still hold brief Thinking/Waiting bursts to prevent flicker.
+        let immediate = matches!(phase, Phase::Running(_) | Phase::Compacting)
+            || (matches!(prev, Phase::Calling(_)) && matches!(phase, Phase::Calling(_)));
+        if immediate && self.shown != phase {
+            self.shown = phase;
+            self.shown_since = now;
+        } else {
+            self.settle_phase(now);
+        }
+    }
+
+    /// Show the actual phase once the shown one has been up long enough.
+    fn settle_phase(&mut self, now: Instant) -> bool {
+        if self.shown != self.phase
+            && now.saturating_duration_since(self.shown_since) >= PHASE_HOLD
+        {
+            self.shown = self.phase;
+            self.shown_since = now;
+            return true;
+        }
+        false
+    }
+
+    pub fn streamed_tokens(&self) -> u64 {
+        self.tokens + self.streamed_bytes as u64 / 4
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: String,
+    pub command: String,
+    pub log_path: String,
+    pub since: Instant,
+}
+
+/// Settings the engine reported sending with a model request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub effort: ReasoningEffort,
+    pub summary_mode: ReasoningSummaryMode,
+    pub fast: bool,
+}
+
+/// Subagents persist after reporting: they idle until a message or their own job wakes them,
+/// and end only when closed (or their parent goes away).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Running,
+    Idle,
+    /// Its last turn was interrupted (by the user, alone or with the parent's turn).
+    Stopped,
+    Closed,
+    Failed(String),
+}
+
+impl AgentStatus {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Running => "working",
+            Self::Idle => "idle",
+            Self::Stopped => "stopped",
+            Self::Closed => "closed",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// One subagent started from this thread.
+#[derive(Clone, Debug)]
+pub struct AgentView {
+    pub activity_id: String,
+    /// How models address it (`agent-1`).
+    pub name: String,
+    /// Its own thread, resumable once it is closed.
+    pub session_id: Option<String>,
+    pub task: String,
+    /// Started from a `code` program rather than a direct call.
+    pub from_code: bool,
+    pub stopped: bool,
+    pub closed: bool,
+    pub failed: Option<String>,
+    pub session: Session,
+    /// When its last event arrived (how long it has been idle).
+    pub last_active: Option<Instant>,
+}
+
+impl AgentView {
+    fn new(activity_id: &str, task: &str) -> Self {
+        Self {
+            activity_id: activity_id.to_owned(),
+            name: String::new(),
+            session_id: None,
+            task: task.to_owned(),
+            from_code: false,
+            stopped: false,
+            closed: false,
+            failed: None,
+            session: Session::default(),
+            last_active: None,
+        }
+    }
+
+    pub fn status(&self) -> AgentStatus {
+        if self.closed {
+            AgentStatus::Closed
+        } else if let Some(e) = &self.failed {
+            AgentStatus::Failed(e.clone())
+        } else if self.session.is_running() {
+            AgentStatus::Running
+        } else if self.stopped {
+            AgentStatus::Stopped
+        } else {
+            AgentStatus::Idle
+        }
+    }
+
+    /// `agent-1`, or the task before the name is known.
+    pub fn title(&self) -> String {
+        if self.name.is_empty() {
+            one_line(&self.task, 60)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Cozy display name (`Pip`, `Miso`, …) for UI chrome, falling back to `title()`.
+    pub fn chick_title(&self) -> String {
+        if self.name.is_empty() {
+            one_line(&self.task, 60)
+        } else {
+            tuning::chick_name(&self.name)
+        }
+    }
+
+    /// Tool calls across all its turns.
+    pub fn steps(&self) -> usize {
+        self.session.stretches().map(|s| s.steps.len()).sum()
+    }
+
+    /// How long it has been at its current turn, or idle since its last one.
+    pub fn elapsed(&self, now: Instant) -> Option<std::time::Duration> {
+        let since = match &self.session.turn {
+            Some(turn) => turn.started,
+            None => self.last_active?,
+        };
+        Some(now.saturating_duration_since(since))
+    }
+
+    /// Its current step as a short line, e.g. `reading cache.rs`.
+    pub fn doing(&self) -> Option<String> {
+        let step = self.session.stretches().last()?.current()?;
+        let verb = tuning::doing(step.kind());
+        Some(match step.targets.last() {
+            Some(t) if !t.is_empty() => format!("{verb} {t}"),
+            _ => verb.to_owned(),
+        })
+    }
+}
+
+/// `cargo test finished · 8s`, `pytest failed · exit 2 · 12s`: a background command named by
+/// what it runs, never just "background command".
+pub fn job_row(command: &str, exit_code: Option<i32>, duration_ms: u64) -> String {
+    let (_, name) = activity::classify_command(command);
+    let name = if name.is_empty() { one_line(command, 40) } else { name };
+    let mut text = match crate::format::exit_status(exit_code) {
+        None => format!("{name} finished"),
+        Some(status) => format!("{name} failed · {status}"),
+    };
+    text.push_str(&crate::format::took_suffix(duration_ms));
+    text
+}
+
+/// Where a call's step lives: (item index, step index).
+type StepAt = (usize, usize);
+
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    pub items: Vec<Item>,
+    pub turn: Option<Turn>,
+    pub usage: Option<TokenUsage>,
+    pub applied: Option<Applied>,
+    /// The model (slug) the last request used, once known: from `ModelApplied`, or for the
+    /// first request, from the frontend (`confirm_model`).
+    pub model: Option<String>,
+    /// The context window of `model`, once a `ModelApplied` reported it.
+    pub context_window: Option<u64>,
+    pub jobs: Vec<Job>,
+    /// Subagents by the activity ID of the call that started them (UUIDv7, so in start order).
+    pub agents: BTreeMap<String, AgentView>,
+    /// The last turn stopped at the context ceiling and the user hasn't chosen what to do.
+    pub context_full: bool,
+    /// A background compaction is in flight (the model keeps working meanwhile).
+    pub compacting: bool,
+    /// Messages typed during the turn and not yet sent (the frontend pushes; events clear).
+    pub queue: crate::controls::Queue,
+    rev: u64,
+    text: Option<usize>,
+    text_chunks: Chunker,
+    /// The stretch new calls join, until prose or the end of the turn.
+    stretch: Option<usize>,
+    calls: HashMap<String, StepAt>,
+    /// Running code programs, oldest first (`CodeBlockExecuted` carries no call ID).
+    code_steps: VecDeque<StepAt>,
+    /// Activity ID -> its step, and whether it ran inside a code program.
+    activities: HashMap<String, (StepAt, bool)>,
+    /// Streamed arguments of `message` calls, to show what was said.
+    message_args: HashMap<String, String>,
+    /// Bounded prefix of streamed arguments per call, to peek at targets while writing.
+    call_args: HashMap<String, String>,
+    /// Messages this thread sent to its parent, for the parent's timeline.
+    to_parent: Vec<String>,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Changes whenever anything in this session (not its subagents) changed.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// The stretch calls are joining right now, if any.
+    pub fn open_stretch(&self) -> Option<usize> {
+        self.stretch
+    }
+
+    pub fn stretches(&self) -> impl DoubleEndedIterator<Item = &Stretch> {
+        self.items.iter().filter_map(|i| match &i.block {
+            Block::Stretch(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    pub fn apply(&mut self, ev: &AgentEvent) {
+        self.apply_at(ev, Instant::now());
+    }
+
+    pub fn apply_at(&mut self, ev: &AgentEvent, now: Instant) {
+        use AgentEvent::*;
+        self.rev += 1;
+        self.track_phase(ev, now);
+        match ev {
+            ModelRequestStarted { .. } | ReasoningStarted { .. } | ReasoningDone { .. } => {}
+            TurnStarted { .. } => {
+                if self.turn.is_none() {
+                    self.begin_turn(now);
+                }
+            }
+            TextDelta { delta, .. } => {
+                self.count(delta.len());
+                if let Some(chunk) = self.text_chunks.push(delta, now) {
+                    self.append_text(&chunk, now);
+                }
+            }
+            TextDone { full, .. } => {
+                let rest = self.text_chunks.flush();
+                if !rest.is_empty() {
+                    self.append_text(&rest, now);
+                }
+                if self.text.take().is_none() && !full.is_empty() {
+                    self.close_stretch(now);
+                    self.push(Block::Assistant(clean(full)), true);
+                }
+            }
+            // Reasoning summaries aren't shown (the now-line says `thinking`); they only feed
+            // the live token estimate.
+            ReasoningSummaryDelta { delta, .. } => self.count(delta.len()),
+            ReasoningSummaryDone { .. } => {}
+            ToolInputDelta { call_id, delta } => {
+                self.count(delta.len());
+                if let Some(args) = self.message_args.get_mut(call_id) {
+                    args.push_str(delta);
+                }
+                let peeked = if let Some(buf) = self.call_args.get_mut(call_id) {
+                    if buf.len() < 1024 {
+                        let room = 1024 - buf.len();
+                        let take = delta
+                            .char_indices()
+                            .take_while(|(i, _)| *i < room)
+                            .last()
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
+                        buf.push_str(&delta[..take]);
+                    }
+                    Some(buf.clone())
+                } else {
+                    None
+                };
+                if let Some(&at) = self.calls.get(call_id) {
+                    let step = self.step(at);
+                    step.written += delta.len();
+                    if step.preview_target.is_none()
+                        && let Some(buf) = peeked
+                    {
+                        step.preview_target = activity::peek_input_target(&step.tool, &buf);
+                    }
+                    self.touch(at.0);
+                }
+            }
+            ToolCallStarted { call_id, name } => {
+                if name == "message" {
+                    self.message_args.insert(call_id.clone(), String::new());
+                }
+                self.call_args.insert(call_id.clone(), String::new());
+                let at = self.add_step(Step::new(Some(call_id.clone()), name, now));
+                self.calls.insert(call_id.clone(), at);
+                if name == "code" {
+                    self.code_steps.push_back(at);
+                }
+            }
+            ToolActivityStarted {
+                activity_id,
+                call_id,
+                category,
+                label,
+                target,
+                from_code_mode,
+            } => {
+                let kind = StepKind::from_activity(*category, label);
+                self.activity_started(activity_id, call_id, kind, target, *from_code_mode, now);
+            }
+            ToolActivityFinished {
+                activity_id,
+                call_id,
+                category,
+                settled_label,
+                detail,
+                ok,
+                ..
+            } => {
+                let Some((at, nested)) = self.activities.remove(activity_id) else {
+                    return;
+                };
+                if let Some(agent) = self.agents.get_mut(activity_id)
+                    && !ok
+                    && !detail.contains("stopped")
+                    && !detail.contains("interrupted")
+                {
+                    agent.failed = Some(one_line(detail, 100));
+                }
+                let kind = StepKind::from_activity(*category, "");
+                let step = self.step(at);
+                let message = step.base == StepKind::Message;
+                let mark = if *ok { "" } else { "! " };
+                step.details
+                    .push(format!("{mark}{}", one_line(settled_label, 120)));
+                if kind == StepKind::Edit && *ok {
+                    step.targets.extend(activity::edited_files(detail));
+                    if let Some((a, d)) = activity::edit_diffstat(detail) {
+                        let (pa, pd) = step.diffstat.unwrap_or((0, 0));
+                        step.diffstat = Some((pa + a, pd + d));
+                    }
+                }
+                if nested {
+                    step.failed_ops += usize::from(!ok);
+                } else {
+                    let outcome = if *ok {
+                        Outcome::Ok
+                    } else {
+                        let reason = activity::failure_reason(step.kind(), settled_label, detail);
+                        step.error_hint = activity::error_hint_line(detail)
+                            .filter(|h| h != &reason);
+                        Outcome::Failed(reason)
+                    };
+                    step.finish(outcome, now);
+                }
+                if let Some(cid) = call_id {
+                    self.call_args.remove(cid);
+                }
+                self.touch(at.0);
+                let said = (message && *ok && !nested)
+                    .then(|| call_id.as_ref().and_then(|c| self.message_args.remove(c)))
+                    .flatten()
+                    .and_then(|args| parse_message(&args));
+                if let Some((to, text)) = said {
+                    self.message_sent(at, to, text);
+                }
+            }
+            CodeBlockExecuted {
+                code,
+                output_preview,
+                ok,
+                ..
+            } => {
+                let Some(at) = self.code_steps.pop_front() else {
+                    return;
+                };
+                let step = self.step(at);
+                step.details.push(format!("code: {}", one_line(code, 120)));
+                let hint = activity::code_preview(code);
+                if !hint.is_empty() {
+                    step.code_hint = Some(hint);
+                }
+                let outcome = if *ok {
+                    Outcome::Ok
+                } else {
+                    step.error_hint = activity::error_hint_line(output_preview);
+                    Outcome::Failed(one_line(output_preview, 100))
+                };
+                step.finish(outcome, now);
+                if let Some(cid) = step.call_id.clone() {
+                    self.call_args.remove(&cid);
+                }
+                self.touch(at.0);
+            }
+            SubagentSpawned {
+                activity_id,
+                session_id,
+                prompt,
+                name,
+            } => {
+                let agent = self
+                    .agents
+                    .entry(activity_id.clone())
+                    .or_insert_with(|| AgentView::new(activity_id, prompt));
+                agent.session_id = Some(session_id.clone());
+                agent.task = prompt.clone();
+                agent.name = name.clone();
+                if agent.session.items.is_empty() {
+                    agent.session.push(Block::User(clean(prompt)), true);
+                }
+            }
+            Subagent { activity_id, event } => self.subagent(activity_id, event, now),
+            ImageDisplayed { image, caption } => {
+                self.flush_prose(now);
+                let path = PathBuf::from(&image.path);
+                self.push(
+                    Block::Image(ImageRef {
+                        label: one_line(caption, 80),
+                        link: path.clone(),
+                        path,
+                        data_base64: Some(image.data_base64.as_str().into()),
+                    }),
+                    false,
+                );
+            }
+            UsageUpdated {
+                usage,
+                cache_drop_warning,
+            } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.tokens += usage.output_tokens;
+                    turn.streamed_bytes = 0;
+                }
+                self.usage = Some(usage.clone());
+                if let Some(warning) = cache_drop_warning {
+                    self.note(format!("↳ {warning}"), Tone::Accent);
+                }
+            }
+            SettingsApplied {
+                effort,
+                summary_mode,
+                fast,
+            } => {
+                self.applied = Some(Applied {
+                    effort: *effort,
+                    summary_mode: *summary_mode,
+                    fast: *fast,
+                });
+            }
+            TurnFinished {
+                elapsed_ms,
+                cancelled,
+                ..
+            } => {
+                // A finished turn needs no receipt: its stretches already show their time.
+                self.settle(*cancelled, now);
+                if *cancelled {
+                    let text = match crate::format::took(*elapsed_ms) {
+                        Some(t) => format!("Interrupted after {t}"),
+                        None => "Interrupted".to_owned(),
+                    };
+                    self.note(text, Tone::Muted);
+                }
+                self.turn = None;
+            }
+            BackgroundJobStarted {
+                job_id,
+                command,
+                log_path,
+            } => {
+                if let Some(i) = self.stretch
+                    && let Block::Stretch(s) = &mut self.items[i].block
+                {
+                    s.jobs.push(job_id.clone());
+                    // The call that backgrounded it is the newest command still running.
+                    if let Some(step) = s
+                        .steps
+                        .iter_mut()
+                        .rev()
+                        .find(|st| st.live() && st.job.is_none() && crate::stretch::is_run(st.kind()))
+                    {
+                        step.job = Some(job_id.clone());
+                    }
+                    self.touch(i);
+                }
+                self.jobs.push(Job {
+                    id: job_id.clone(),
+                    command: command.clone(),
+                    log_path: log_path.clone(),
+                    since: now,
+                });
+            }
+            BackgroundJobCompleted {
+                job_id,
+                exit_code,
+                duration_ms,
+                ..
+            } => {
+                // Part of the stretch that started it: no row of its own. If it wakes an idle
+                // model, `apply_wakeup` adds one compact row.
+                self.jobs.retain(|j| j.id != *job_id);
+                let found = self.items.iter().rposition(
+                    |it| matches!(&it.block, Block::Stretch(s) if s.jobs.contains(job_id)),
+                );
+                if let Some(i) = found {
+                    if let Block::Stretch(s) = &mut self.items[i].block
+                        && let Some(step) =
+                            s.steps.iter_mut().find(|st| st.job.as_deref() == Some(job_id))
+                    {
+                        step.job_ended = Some((*exit_code, *duration_ms));
+                        if let Some(status) = crate::format::exit_status(*exit_code) {
+                            step.outcome = Outcome::Failed(status);
+                        }
+                    }
+                    self.touch(i);
+                }
+            }
+            SteerInjected { text } => {
+                self.queue.apply(ev);
+                self.end_prose(now);
+                self.close_stretch(now);
+                // The parent's `message` reached this subagent mid-turn: the same message the
+                // parent's call already showed here, if it was a direct call.
+                match text.strip_prefix(PARENT_PREFIX) {
+                    Some(said) => {
+                        let said = clean(said);
+                        if !self.has_recent_message("parent", &said) {
+                            let from = "parent".to_owned();
+                            self.push(Block::Message { from, text: said }, true);
+                        }
+                    }
+                    None => {
+                        self.push(Block::Steer(clean(text)), true);
+                    }
+                }
+            }
+            ContextFull {
+                estimated_tokens,
+                ceiling,
+            } => {
+                self.end_prose(now);
+                self.context_full = true;
+                let text = format!(
+                    "context full · {} of {} · h hand off · /handoff <note> · c continue at 2× cost",
+                    crate::format::tokens(*estimated_tokens),
+                    crate::format::tokens(*ceiling)
+                );
+                self.note(text, Tone::Accent);
+            }
+            // Rendered properly by the UI polish pass; until then compaction is silent.
+            CompactionStarted { background } => self.compacting = *background,
+            Compacted {
+                prev_transcript_path,
+                waited_ms,
+                tokens_before,
+                ..
+            } => {
+                self.compacting = false;
+                self.end_prose(now);
+                let mut text = format!(
+                    "context compacted · {} → fresh",
+                    crate::format::tokens(*tokens_before)
+                );
+                if *waited_ms >= 1000 {
+                    text.push_str(&format!(" · waited {}", duration(*waited_ms)));
+                }
+                let detail = clean(prev_transcript_path);
+                self.push(Block::Divider { text, detail }, true);
+            }
+            ModelApplied {
+                model,
+                context_window,
+            } => {
+                // The engine reports the first request's model too; only a change gets a divider.
+                let changed = self.model.as_deref().is_some_and(|m| m != model);
+                self.model = Some(model.clone());
+                self.context_window = Some(*context_window);
+                if changed {
+                    self.end_prose(now);
+                    let text = crate::models::applied_note(model, *context_window);
+                    self.push(Block::Divider { text, detail: String::new() }, true);
+                }
+            }
+            HandoffTriggered { .. } => {
+                self.end_prose(now);
+                self.note("Continued in a fresh thread", Tone::Muted);
+            }
+            Error { message } => {
+                self.end_prose(now);
+                self.note(format!("! {message}"), Tone::Error);
+            }
+        }
+    }
+
+    fn track_phase(&mut self, ev: &AgentEvent, now: Instant) {
+        use AgentEvent::*;
+        let phase = match ev {
+            ModelRequestStarted { .. } | ReasoningDone { .. } => Phase::Waiting,
+            ReasoningStarted { .. } | ReasoningSummaryDelta { .. } => Phase::Thinking,
+            TextDelta { .. } => Phase::Writing,
+            CompactionStarted { background: false } => Phase::Compacting,
+            Compacted { .. } => Phase::Waiting,
+            ToolCallStarted { name, .. } => Phase::Calling(StepKind::from_tool(name)),
+            ToolActivityStarted {
+                category,
+                label,
+                from_code_mode: false,
+                ..
+            } => Phase::Running(StepKind::from_activity(*category, label)),
+            _ => return,
+        };
+        if let Some(turn) = &mut self.turn {
+            turn.enter(phase, now);
+        }
+    }
+
+    fn activity_started(
+        &mut self,
+        activity_id: &str,
+        call_id: &Option<String>,
+        kind: StepKind,
+        target: &Option<String>,
+        from_code_mode: bool,
+        now: Instant,
+    ) {
+        if kind == StepKind::Agent {
+            let task = target.as_deref().unwrap_or("");
+            let agent = self
+                .agents
+                .entry(activity_id.to_owned())
+                .or_insert_with(|| AgentView::new(activity_id, task));
+            agent.from_code = from_code_mode;
+        }
+        let owner = call_id.as_ref().and_then(|c| self.calls.get(c)).copied();
+        let program = owner.or(self.code_steps.front().copied().filter(|_| from_code_mode));
+        let nested = from_code_mode && program.is_some();
+        let at = match program {
+            Some(at) => at,
+            // Work with no model call (e.g. a handoff) is its own step.
+            None => {
+                let mut step = Step::new(None, "", now);
+                step.base = kind;
+                self.add_step(step)
+            }
+        };
+        let (shown_kind, shown) = match (kind, target.as_deref()) {
+            (StepKind::Run, Some(command)) => activity::classify_command(command),
+            (k, Some(t)) => (k, activity::short_target(k, t)),
+            (k, None) => (k, String::new()),
+        };
+        let step = self.step(at);
+        if nested {
+            step.ops.push(shown_kind);
+        } else {
+            // A command that only searches or reads counts as that.
+            if step.base == StepKind::Run && step.tool != "code" {
+                step.base = shown_kind;
+            }
+            step.outcome = Outcome::Running;
+            step.run_started = Some(now);
+        }
+        if !shown.is_empty() && kind != StepKind::Agent {
+            step.targets.push(shown);
+        }
+        if kind == StepKind::Agent {
+            step.agent = Some(activity_id.to_owned());
+            if let Block::Stretch(s) = &mut self.items[at.0].block {
+                s.agents.push(activity_id.to_owned());
+            }
+        }
+        self.activities
+            .insert(activity_id.to_owned(), (at, nested));
+        self.touch(at.0);
+    }
+
+    fn subagent(&mut self, activity_id: &str, event: &AgentEvent, now: Instant) {
+        use AgentEvent::*;
+        // A subagent's background commands outlive it and report to its parent, so every
+        // ancestor tracks them too.
+        let mut inner = event;
+        while let Subagent { event, .. } = inner {
+            inner = event;
+        }
+        if matches!(
+            inner,
+            BackgroundJobStarted { .. } | BackgroundJobCompleted { .. }
+        ) {
+            self.apply_at(inner, now);
+        }
+        let (said, from) = {
+            let agent = self
+                .agents
+                .entry(activity_id.to_owned())
+                .or_insert_with(|| AgentView::new(activity_id, ""));
+            agent.session.apply_at(event, now);
+            agent.last_active = Some(now);
+            match event {
+                TurnStarted { .. } => {
+                    agent.stopped = false;
+                    agent.failed = None;
+                }
+                TurnFinished { cancelled, .. } => agent.stopped = *cancelled,
+                _ => {}
+            }
+            (std::mem::take(&mut agent.session.to_parent), agent.title())
+        };
+        for text in said {
+            self.push(
+                Block::Message {
+                    from: from.clone(),
+                    text,
+                },
+                true,
+            );
+        }
+        // The stretch that started it shows its progress line.
+        if let Some(i) = self.items.iter().rposition(|it| {
+            matches!(&it.block, Block::Stretch(s) if s.agents.iter().any(|a| a == activity_id))
+        }) {
+            self.touch(i);
+        }
+    }
+
+    /// A `message` call finished: show it in the recipient's view.
+    fn message_sent(&mut self, at: StepAt, to: String, text: String) {
+        self.step(at)
+            .details
+            .push(format!("→ {to}: {}", one_line(&text, 100)));
+        self.touch(at.0);
+        if to == "parent" {
+            self.to_parent.push(text);
+        } else if let Some(agent) = self.agents.values_mut().find(|a| a.name == to)
+            && !agent.session.has_recent_message("parent", &text)
+        {
+            let from = "parent".to_owned();
+            agent.session.push(Block::Message { from, text }, true);
+        }
+    }
+
+    /// The same message is already among the last few items.
+    fn has_recent_message(&self, from: &str, text: &str) -> bool {
+        self.items.iter().rev().take(50).any(|it| {
+            matches!(&it.block, Block::Message { from: f, text: t } if f == from && t == text)
+        })
+    }
+
+    /// What woke this idle thread. Job completions already arrived as events, and messages
+    /// as their sender's `message` call, so mostly reports and failures add rows here.
+    pub fn apply_wakeup(&mut self, wake: &Wakeup) {
+        self.rev += 1;
+        for job in &wake.jobs {
+            let text = job_row(&job.command, job.exit_code, job.duration_ms);
+            let failed = job.exit_code != Some(0);
+            self.push(Block::Job { text, failed }, true);
+        }
+        for item in &wake.inbox {
+            match item {
+                InboxItem::Finished { from, .. } => {
+                    let text = format!("{from} finished");
+                    self.push(Block::Status { text, failed: false }, true);
+                }
+                // Stopped by the user: not a failure; it stays and can be messaged.
+                InboxItem::Failed { from, error }
+                    if error.contains("stopped") || error.contains("interrupted") =>
+                {
+                    let text = format!("{from} stopped");
+                    self.push(Block::Status { text, failed: false }, true);
+                }
+                InboxItem::Failed { from, error } => {
+                    if let Some(agent) = self.agents.values_mut().find(|a| a.name == *from) {
+                        agent.failed = Some(one_line(error, 100));
+                    }
+                    let text = format!("{from} failed: {}", one_line(error, 100));
+                    self.push(Block::Status { text, failed: true }, true);
+                }
+                InboxItem::Message { from, text } => {
+                    // Sent from a code program, its words never streamed as call arguments.
+                    let seen = self.items.iter().rev().take(50).any(|it| {
+                        matches!(&it.block, Block::Message { from: f, text: t } if f == from && t == text)
+                    });
+                    if !seen {
+                        let (from, text) = (from.clone(), clean(text));
+                        self.push(Block::Message { from, text }, true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The user closed this subagent for good; its own subagents went with it.
+    pub fn mark_closed(&mut self, activity_id: &str) {
+        fn close_all(agent: &mut AgentView) {
+            agent.closed = true;
+            for child in agent.session.agents.values_mut() {
+                close_all(child);
+            }
+        }
+        self.rev += 1;
+        if let Some(agent) = self.find_agent_mut(activity_id) {
+            close_all(agent);
+        }
+    }
+
+    /// A subagent at any depth, to change.
+    pub fn find_agent_mut(&mut self, activity_id: &str) -> Option<&mut AgentView> {
+        if self.agents.contains_key(activity_id) {
+            return self.agents.get_mut(activity_id);
+        }
+        self.agents
+            .values_mut()
+            .find_map(|a| a.session.find_agent_mut(activity_id))
+    }
+
+    /// Commit held prose on a stall and advance held phase labels. True if anything here or
+    /// in a subagent changed.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(chunk) = self.text_chunks.tick(now) {
+            self.append_text(&chunk, now);
+            changed = true;
+        }
+        if let Some(turn) = &mut self.turn {
+            changed |= turn.settle_phase(now);
+        }
+        for agent in self.agents.values_mut() {
+            changed |= agent.session.tick(now);
+        }
+        if changed {
+            self.rev += 1;
+        }
+        changed
+    }
+
+    /// The earliest time `tick` could change something, here or in a subagent.
+    pub fn deadline(&self) -> Option<Instant> {
+        let phase = self
+            .turn
+            .as_ref()
+            .filter(|t| t.shown != t.phase)
+            .map(|t| t.shown_since + PHASE_HOLD);
+        [
+            self.text_chunks.deadline(),
+            phase,
+        ]
+        .into_iter()
+        .chain(self.agents.values().map(|a| a.session.deadline()))
+        .flatten()
+        .min()
+    }
+
+    /// The turn starts now, before the engine acknowledges it.
+    pub fn begin_turn(&mut self, now: Instant) {
+        self.rev += 1;
+        self.context_full = false;
+        self.turn = Some(Turn::new(now));
+    }
+
+    pub fn push_user(&mut self, text: &str, images: Vec<ImageRef>) {
+        self.push(Block::User(clean(text)), true);
+        for image in images {
+            self.push(Block::Image(image), false);
+        }
+    }
+
+    /// The turn's future resolved. Idempotent after `TurnFinished`; `error` explains a turn
+    /// that failed without one.
+    pub fn end_turn(&mut self, error: Option<String>) {
+        let now = Instant::now();
+        self.rev += 1;
+        if self.turn.is_some() || error.is_some() {
+            self.settle(error.is_some(), now);
+        }
+        self.turn = None;
+        self.compacting = false;
+        if let Some(e) = error {
+            self.note(format!("Failed: {e}"), Tone::Muted);
+        }
+    }
+
+    /// A request went out and no `ModelApplied` has said which model it used: the engine
+    /// reports only switches, so the frontend names the first one.
+    pub fn confirm_model(&mut self, slug: &str) {
+        if self.model.is_none() {
+            self.model = Some(slug.to_owned());
+            self.rev += 1;
+        }
+    }
+
+    pub fn note(&mut self, text: impl AsRef<str>, tone: Tone) -> usize {
+        self.rev += 1;
+        self.push(Block::Note(clean(text.as_ref()), tone), true)
+    }
+
+    /// Rebuild the timeline from a resumed thread's history. Returns how many user images it
+    /// had, so new attachments continue the numbering.
+    pub fn restore(&mut self, history: &[HistoryItem]) -> usize {
+        let now = Instant::now();
+        let mut images = 0;
+        for item in history {
+            match item {
+                HistoryItem::User {
+                    text, images: imgs, ..
+                } => {
+                    self.close_stretch(now);
+                    self.push(Block::User(clean(text)), true);
+                    for image in imgs {
+                        images += 1;
+                        let label = match &image.label {
+                            Some(l) if l.starts_with("Image #") => format!("[{l}]"),
+                            _ => format!("[Image #{images}]"),
+                        };
+                        let path = PathBuf::from(&image.path);
+                        self.push(
+                            Block::Image(ImageRef {
+                                label,
+                                link: path.clone(),
+                                path,
+                                data_base64: Some(image.data_base64.as_str().into()),
+                            }),
+                            false,
+                        );
+                    }
+                }
+                HistoryItem::AssistantMessage { text, .. } => {
+                    self.close_stretch(now);
+                    self.push(Block::Assistant(clean(text)), true);
+                }
+                HistoryItem::ToolCall {
+                    name, arguments, ..
+                } => {
+                    let (kind, targets) = activity::from_call(name, arguments);
+                    let mut step = Step::new(None, name, now);
+                    step.base = kind;
+                    step.targets = targets;
+                    step.outcome = Outcome::Ok;
+                    step.ended = Some(now);
+                    self.add_step(step);
+                }
+                _ => {}
+            }
+        }
+        self.close_stretch(now);
+        self.rev += 1;
+        images
+    }
+
+    /// The most recent image with this label (`[Image #2]`), or the most recent of all.
+    pub fn image(&self, label: Option<&str>) -> Option<&ImageRef> {
+        self.items.iter().rev().find_map(|item| match &item.block {
+            Block::Image(img) if label.is_none_or(|l| l == img.label) => Some(img),
+            _ => None,
+        })
+    }
+
+    /// Every subagent at any depth, in start order, with its nesting depth (0 = direct child).
+    pub fn all_agents(&self) -> Vec<(usize, &AgentView)> {
+        fn walk<'a>(s: &'a Session, depth: usize, out: &mut Vec<(usize, &'a AgentView)>) {
+            for agent in s.agents.values() {
+                out.push((depth, agent));
+                walk(&agent.session, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, 0, &mut out);
+        out
+    }
+
+    /// A subagent at any depth.
+    pub fn find_agent(&self, activity_id: &str) -> Option<&AgentView> {
+        self.agents.get(activity_id).or_else(|| {
+            self.agents
+                .values()
+                .find_map(|a| a.session.find_agent(activity_id))
+        })
+    }
+
+    fn push(&mut self, block: Block, gap: bool) -> usize {
+        self.rev += 1;
+        self.items.push(Item {
+            block,
+            gap,
+            rev: self.rev,
+        });
+        self.items.len() - 1
+    }
+
+    fn touch(&mut self, i: usize) {
+        self.rev += 1;
+        self.items[i].rev = self.rev;
+    }
+
+    fn step(&mut self, (i, s): StepAt) -> &mut Step {
+        match &mut self.items[i].block {
+            Block::Stretch(stretch) => &mut stretch.steps[s],
+            _ => unreachable!("step index points at a stretch"),
+        }
+    }
+
+    fn count(&mut self, bytes: usize) {
+        if let Some(turn) = &mut self.turn {
+            turn.streamed_bytes += bytes;
+        }
+    }
+
+    /// Add a step to the open stretch, opening one after any prose.
+    fn add_step(&mut self, step: Step) -> StepAt {
+        self.end_prose(step.started);
+        let i = match self.stretch {
+            Some(i) => i,
+            None => {
+                let i = self.push(Block::Stretch(Stretch::new(step.started)), true);
+                self.stretch = Some(i);
+                i
+            }
+        };
+        let Block::Stretch(stretch) = &mut self.items[i].block else {
+            unreachable!("open stretch index points at a stretch")
+        };
+        stretch.steps.push(step);
+        let at = (i, stretch.steps.len() - 1);
+        self.touch(i);
+        at
+    }
+
+    fn close_stretch(&mut self, now: Instant) {
+        if let Some(i) = self.stretch.take() {
+            if let Block::Stretch(s) = &mut self.items[i].block {
+                s.ended = Some(now);
+            }
+            self.touch(i);
+        }
+    }
+
+    fn append_text(&mut self, chunk: &str, now: Instant) {
+        match self.text {
+            Some(i) => {
+                if let Block::Assistant(text) = &mut self.items[i].block {
+                    text.push_str(&clean(chunk));
+                }
+                self.touch(i);
+            }
+            None => {
+                // Prose ends the stretch before it.
+                self.close_stretch(now);
+                self.text = Some(self.push(Block::Assistant(clean(chunk)), true));
+            }
+        }
+    }
+
+    /// Commit held prose before anything that must appear after it.
+    fn flush_prose(&mut self, now: Instant) {
+        let text = self.text_chunks.flush();
+        if !text.is_empty() {
+            self.append_text(&text, now);
+        }
+    }
+
+    /// Flush and close the current prose blocks: later text starts new ones.
+    fn end_prose(&mut self, now: Instant) {
+        self.flush_prose(now);
+        self.text = None;
+    }
+
+    /// End of turn: close the stretch; steps still open finished (or were interrupted).
+    fn settle(&mut self, interrupted: bool, now: Instant) {
+        self.end_prose(now);
+        if let Some(i) = self.stretch
+            && let Block::Stretch(s) = &mut self.items[i].block
+        {
+            for step in s.steps.iter_mut().filter(|s| s.live()) {
+                let outcome = if interrupted {
+                    Outcome::Failed("interrupted".into())
+                } else {
+                    Outcome::Ok
+                };
+                step.finish(outcome, now);
+            }
+        }
+        self.close_stretch(now);
+        self.calls.clear();
+        self.code_steps.clear();
+        self.activities.clear();
+        self.message_args.clear();
+        self.call_args.clear();
+    }
+}
+
+/// How the engine signs a parent's message to a subagent.
+const PARENT_PREFIX: &str = "[message from parent]: ";
+
+/// `to` and `text` of a `message` call's JSON arguments.
+fn parse_message(args: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(args).ok()?;
+    let to = v.get("to")?.as_str()?.to_owned();
+    let text = v.get("text")?.as_str()?.to_owned();
+    Some((to, clean(&text)))
+}

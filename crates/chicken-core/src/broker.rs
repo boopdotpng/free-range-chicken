@@ -1,0 +1,1569 @@
+use crate::patch::{FileDelta, apply_patch_serialized, lock_paths};
+use crate::session::SessionStore;
+use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chicken_mcp::McpManager;
+use globset::GlobBuilder;
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc, watch};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BashResult {
+    pub exit: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub log: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadResult {
+    pub text: String,
+    pub image: Option<ImageAttachment>,
+    pub was_duplicate: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobNotification {
+    pub job_id: String,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub tail: String,
+    pub log_path: String,
+}
+
+type JobExit = Option<(Option<i32>, u64)>;
+
+struct LiveJob {
+    id: String,
+    command: String,
+    started: Instant,
+    log_path: PathBuf,
+    stdin: Mutex<Option<ChildStdin>>,
+    stdout_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<Mutex<JobExit>>,
+    kill_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Who hears about completion: the engine that started the job, or whoever adopted it.
+    /// Held while sending so a handover can't lose a notification.
+    owner: std::sync::Mutex<mpsc::UnboundedSender<JobNotification>>,
+}
+
+pub struct JobTable {
+    jobs: Mutex<HashMap<String, Arc<LiveJob>>>,
+    seq: AtomicU64,
+}
+
+impl Default for JobTable {
+    fn default() -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            seq: AtomicU64::new(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ReadCacheKey {
+    path: PathBuf,
+    start: usize,
+    end: usize,
+}
+
+struct ReadCacheEntry {
+    mtime: SystemTime,
+}
+
+tokio::task_local! {
+    /// The tool call being executed, so activity events can name it.
+    pub static CALL_ID: String;
+}
+
+pub(crate) fn current_call_id() -> Option<String> {
+    CALL_ID.try_with(Clone::clone).ok()
+}
+
+pub struct SubagentReport {
+    /// How the model addresses this subagent in `message`, e.g. `agent-1`.
+    pub name: String,
+    /// The subagent's final message (for a background start, a note that it started).
+    pub text: String,
+    /// Its full readable thread, for a parent that wants more than the final message.
+    pub transcript: PathBuf,
+}
+
+pub struct SubagentRequest<'a> {
+    pub prompt: String,
+    pub fork: Option<bool>,
+    pub effort: Option<String>,
+    /// Return as soon as it starts; its report arrives later like a finished job.
+    pub background: bool,
+    /// The parent's `Agent` activity; child events are forwarded under it.
+    pub activity_id: String,
+    /// Resolves when the parent is interrupted.
+    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+}
+
+/// Callback interface for `agent()` and `handoff()` so the ToolBroker stays cleanly decoupled
+/// from the outer AgentEngine recursion.
+#[async_trait::async_trait]
+pub trait EngineHooks: Send + Sync {
+    async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport>;
+    /// Deliver `text` to a subagent by name, or to `"parent"` from a subagent. Never blocks.
+    async fn send_message(&self, to: &str, text: String) -> Result<String>;
+    async fn trigger_handoff(&self, note: String) -> Result<String>;
+}
+
+pub struct ToolBroker {
+    pub cwd: PathBuf,
+    pub session: Arc<Mutex<SessionStore>>,
+    pub mcp: Arc<McpManager>,
+    pub events_tx: mpsc::UnboundedSender<AgentEvent>,
+    pub job_done_tx: mpsc::UnboundedSender<JobNotification>,
+    /// Shared by a parent and its subagents, so job IDs are unique across the tree and a job
+    /// outlives the subagent that started it.
+    job_table: Arc<JobTable>,
+    read_cache: Mutex<HashMap<ReadCacheKey, ReadCacheEntry>>,
+    current_turn: AtomicU64,
+    pub duplicate_reads_this_turn: AtomicU64,
+    pub tool_calls_this_turn: AtomicU64,
+    pub tool_errors_this_turn: AtomicU64,
+    hooks: Mutex<Option<Arc<dyn EngineHooks>>>,
+    /// Bumped on every user interrupt; foreground work started under an older value aborts.
+    cancel_tx: watch::Sender<u64>,
+    pub stats: TurnStats,
+}
+
+/// Per-user-turn counters for the end-of-turn receipt.
+#[derive(Default)]
+pub struct TurnStats {
+    pub reads: AtomicU64,
+    pub edits: AtomicU64,
+    pub lines_added: AtomicU64,
+    pub lines_removed: AtomicU64,
+    pub commands: AtomicU64,
+    pub searches: AtomicU64,
+    pub mcp_calls: AtomicU64,
+    pub subagents: AtomicU64,
+}
+
+impl TurnStats {
+    pub fn reset(&self) {
+        for a in [
+            &self.reads,
+            &self.edits,
+            &self.lines_added,
+            &self.lines_removed,
+            &self.commands,
+            &self.searches,
+            &self.mcp_calls,
+            &self.subagents,
+        ] {
+            a.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// e.g. "3 reads · 2 edits (+84/-12) · 1 command"
+    pub fn summary(&self) -> String {
+        let g = |a: &AtomicU64| a.load(Ordering::SeqCst);
+        let plural =
+            |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if g(&self.reads) > 0 {
+            parts.push(plural(g(&self.reads), "read", "reads"));
+        }
+        if g(&self.searches) > 0 {
+            parts.push(plural(g(&self.searches), "search", "searches"));
+        }
+        if g(&self.edits) > 0 {
+            parts.push(format!(
+                "{} (+{}/-{})",
+                plural(g(&self.edits), "edit", "edits"),
+                g(&self.lines_added),
+                g(&self.lines_removed)
+            ));
+        }
+        if g(&self.commands) > 0 {
+            parts.push(plural(g(&self.commands), "command", "commands"));
+        }
+        if g(&self.mcp_calls) > 0 {
+            parts.push(plural(g(&self.mcp_calls), "MCP call", "MCP calls"));
+        }
+        if g(&self.subagents) > 0 {
+            parts.push(plural(g(&self.subagents), "subagent", "subagents"));
+        }
+        parts.join(" · ")
+    }
+}
+
+impl ToolBroker {
+    pub fn new(
+        cwd: PathBuf,
+        session: Arc<Mutex<SessionStore>>,
+        mcp: Arc<McpManager>,
+        events_tx: mpsc::UnboundedSender<AgentEvent>,
+        job_done_tx: mpsc::UnboundedSender<JobNotification>,
+    ) -> Self {
+        Self {
+            cwd,
+            session,
+            mcp,
+            events_tx,
+            job_done_tx,
+            job_table: Arc::new(JobTable::default()),
+            read_cache: Mutex::new(HashMap::new()),
+            current_turn: AtomicU64::new(1),
+            duplicate_reads_this_turn: AtomicU64::new(0),
+            tool_calls_this_turn: AtomicU64::new(0),
+            tool_errors_this_turn: AtomicU64::new(0),
+            hooks: Mutex::new(None),
+            cancel_tx: watch::channel(0).0,
+            stats: TurnStats::default(),
+        }
+    }
+
+    pub fn cancel_gen(&self) -> u64 {
+        *self.cancel_tx.borrow()
+    }
+
+    /// Abort foreground work (running bash, MCP calls, subagents). Background jobs keep running.
+    pub fn cancel_foreground(&self) {
+        self.cancel_tx.send_modify(|g| *g += 1);
+    }
+
+    /// Resolves when an interrupt happens after generation `since`.
+    pub async fn cancelled_since(&self, since: u64) {
+        let mut rx = self.cancel_tx.subscribe();
+        loop {
+            if *rx.borrow_and_update() != since {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub async fn set_hooks(&self, hooks: Arc<dyn EngineHooks>) {
+        *self.hooks.lock().await = Some(hooks);
+    }
+
+    pub fn begin_turn(&self, turn: u64) {
+        self.current_turn.store(turn, Ordering::SeqCst);
+        self.duplicate_reads_this_turn.store(0, Ordering::SeqCst);
+        self.tool_calls_this_turn.store(0, Ordering::SeqCst);
+        self.tool_errors_this_turn.store(0, Ordering::SeqCst);
+    }
+
+    pub async fn clear_read_cache(&self) {
+        self.read_cache.lock().await.clear();
+    }
+
+    /// Share `table` with another broker (a subagent shares its parent's).
+    pub fn with_job_table(mut self, table: Arc<JobTable>) -> Self {
+        self.job_table = table;
+        self
+    }
+
+    pub fn job_table(&self) -> Arc<JobTable> {
+        self.job_table.clone()
+    }
+
+    /// Redirect completion notices for jobs this broker started to `to`, e.g. when a subagent
+    /// finishes and its parent adopts its still-running jobs.
+    pub async fn hand_over_jobs(&self, to: &mpsc::UnboundedSender<JobNotification>) -> usize {
+        let mut moved = 0;
+        for j in self.job_table.jobs.lock().await.values() {
+            let mut owner = j.owner.lock().unwrap();
+            if owner.same_channel(&self.job_done_tx) {
+                *owner = to.clone();
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    /// Jobs still running anywhere in this engine's tree.
+    pub async fn running_jobs(&self) -> usize {
+        let mut n = 0;
+        for j in self.job_table.jobs.lock().await.values() {
+            n += usize::from(j.done.lock().await.is_none());
+        }
+        n
+    }
+
+    /// `job 3 \`cargo build\` · 2m 10s` for each job still running.
+    pub async fn running_job_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for j in self.job_table.jobs.lock().await.values() {
+            if j.done.lock().await.is_none() {
+                let secs = j.started.elapsed().as_secs();
+                out.push(format!("job {} `{}` · running {}m {}s", j.id, j.command, secs / 60, secs % 60));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub async fn kill_all_jobs(&self) -> usize {
+        let jobs = self.job_table.jobs.lock().await;
+        let mut killed = 0;
+        for j in jobs.values() {
+            if let Some(tx) = j.kill_tx.lock().await.take() {
+                let _ = tx.send(());
+                killed += 1;
+            }
+        }
+        killed
+    }
+
+    pub async fn active_jobs_summary(&self) -> String {
+        let jobs = self.job_table.jobs.lock().await;
+        let mut lines = Vec::new();
+        for j in jobs.values() {
+            let done = *j.done.lock().await;
+            if done.is_none() {
+                lines.push(format!(
+                    "- {} (running {}s): {}",
+                    j.id,
+                    j.started.elapsed().as_secs(),
+                    truncate_one_line(&j.command, 80)
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn resolve_path(&self, path: &str) -> PathBuf {
+        let pb = PathBuf::from(path);
+        if pb.is_absolute() {
+            pb
+        } else {
+            self.cwd.join(pb)
+        }
+    }
+
+    fn emit_start(
+        &self,
+        category: ActivityCategory,
+        label: impl Into<String>,
+        target: Option<String>,
+        from_code_mode: bool,
+    ) -> (String, Instant) {
+        self.tool_calls_this_turn.fetch_add(1, Ordering::SeqCst);
+        let id = Uuid::now_v7().to_string();
+        let _ = self.events_tx.send(AgentEvent::ToolActivityStarted {
+            activity_id: id.clone(),
+            call_id: current_call_id(),
+            category,
+            label: label.into(),
+            target,
+            from_code_mode,
+        });
+        (id, Instant::now())
+    }
+
+    fn emit_finish(
+        &self,
+        id: String,
+        started: Instant,
+        category: ActivityCategory,
+        settled_label: impl Into<String>,
+        detail: impl Into<String>,
+        ok: bool,
+        from_code_mode: bool,
+    ) {
+        if !ok {
+            self.tool_errors_this_turn.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = self.events_tx.send(AgentEvent::ToolActivityFinished {
+            activity_id: id,
+            call_id: current_call_id(),
+            category,
+            settled_label: settled_label.into(),
+            detail: detail.into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            ok,
+            from_code_mode,
+        });
+    }
+
+    pub async fn read_file(
+        &self,
+        path: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        raw: bool,
+        force: bool,
+        from_code_mode: bool,
+    ) -> Result<ReadResult> {
+        let abs = self.resolve_path(path);
+        let display = rel_display(&self.cwd, &abs);
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Read,
+            "Reading",
+            Some(display.clone()),
+            from_code_mode,
+        );
+
+        let res = self
+            .read_file_inner(&abs, &display, start_line, end_line, raw, force)
+            .await;
+
+        match &res {
+            Ok(rr) => {
+                if let Some(img) = &rr.image {
+                    let _ = self.events_tx.send(AgentEvent::ImageDisplayed {
+                        image: img.clone(),
+                        caption: format!("read: {display}"),
+                    });
+                }
+                self.stats.reads.fetch_add(1, Ordering::SeqCst);
+                let settled = if rr.was_duplicate {
+                    format!("Reread {display}")
+                } else {
+                    format!("Read {display}")
+                };
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Read,
+                    settled,
+                    truncate_preview(&rr.text, 600),
+                    true,
+                    from_code_mode,
+                );
+            }
+            Err(e) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Read,
+                    format!("Read failed: {display}"),
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+            }
+        }
+        res
+    }
+
+    async fn read_file_inner(
+        &self,
+        abs: &Path,
+        display: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        raw: bool,
+        force: bool,
+    ) -> Result<ReadResult> {
+        let meta = fs::metadata(abs).with_context(|| format!("cannot stat '{}'", display))?;
+        if meta.is_dir() {
+            let mut entries = Vec::new();
+            for e in fs::read_dir(abs)?.flatten() {
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let mut name = e.file_name().to_string_lossy().to_string();
+                if is_dir {
+                    name.push('/');
+                }
+                entries.push(name);
+            }
+            entries.sort();
+            return Ok(ReadResult {
+                text: format!(
+                    "[directory {display}: {} entries]\n{}",
+                    entries.len(),
+                    entries.join("\n")
+                ),
+                image: None,
+                was_duplicate: false,
+            });
+        }
+
+        if let Some(mime) = image_mime_for_path(abs) {
+            let bytes = fs::read(abs)?;
+            let b64 = BASE64.encode(&bytes);
+            let img = ImageAttachment {
+                path: abs.display().to_string(),
+                mime_type: mime.to_string(),
+                data_base64: b64,
+                label: Some(display.to_string()),
+            };
+            return Ok(ReadResult {
+                text: format!(
+                    "[image attached: {display} ({mime}, {} bytes)]",
+                    bytes.len()
+                ),
+                image: Some(img),
+                was_duplicate: false,
+            });
+        }
+
+        let content = fs::read_to_string(abs)
+            .with_context(|| format!("failed reading UTF-8 text from '{}'", display))?;
+        let lines: Vec<&str> = content.lines().collect();
+        let total = lines.len();
+        let s = start_line.unwrap_or(1).max(1);
+        if end_line.is_some_and(|end| end < s) {
+            bail!("end line must be at least the start line ({s})");
+        }
+        let default_end = if raw {
+            total
+        } else {
+            total.min(s.saturating_add(1999))
+        };
+        let e = end_line.unwrap_or(default_end).min(total);
+
+        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let cache_key = ReadCacheKey {
+            path: canon,
+            start: s,
+            end: e,
+        };
+
+        // Repeat reads are the model's call; they are only counted, for local diagnostics.
+        let was_duplicate = !force
+            && !raw
+            && self
+                .read_cache
+                .lock()
+                .await
+                .get(&cache_key)
+                .is_some_and(|entry| entry.mtime == mtime);
+        if was_duplicate {
+            self.duplicate_reads_this_turn
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        if !force && !raw {
+            self.read_cache
+                .lock()
+                .await
+                .insert(cache_key, ReadCacheEntry { mtime });
+        }
+
+        if raw {
+            // Exact bytes, so `write(p, await read(p))` is a no-op: line endings, a trailing
+            // newline and blank last lines all survive. A range keeps its lines' own endings.
+            let slice = if start_line.is_none() && end_line.is_none() {
+                content.clone()
+            } else if total == 0 || s > total {
+                String::new()
+            } else {
+                content.split_inclusive('\n').skip(s - 1).take(e + 1 - s).collect()
+            };
+            return Ok(ReadResult {
+                text: slice,
+                image: None,
+                was_duplicate: false,
+            });
+        }
+
+        let mut out = format!("=== {display} (lines {s}-{e} of {total}) ===\n");
+        if total > 0 && s <= total {
+            for idx in s..=e {
+                let l = lines[idx - 1];
+                out.push_str(&format!("{idx:>5}| {l}\n"));
+            }
+        }
+        if e < total {
+            out.push_str(&format!(
+                "[{} more lines; read again with start_line {} to continue]\n",
+                total - e,
+                e + 1
+            ));
+        }
+        Ok(ReadResult {
+            text: out,
+            image: None,
+            was_duplicate,
+        })
+    }
+
+    pub async fn write_file(
+        &self,
+        path: &str,
+        content: &str,
+        from_code_mode: bool,
+    ) -> Result<Value> {
+        let abs = self.resolve_path(path);
+        let display = rel_display(&self.cwd, &abs);
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Write,
+            "Writing",
+            Some(display.clone()),
+            from_code_mode,
+        );
+        // Same per-path lock as `edit`, so a write never interleaves with a patch to the file.
+        let _guard = lock_paths([abs.clone()]).await;
+        let res = (|| -> Result<Value> {
+            if let Some(p) = abs.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::write(&abs, content)?;
+            Ok(json!({
+                "path": display,
+                "bytes": content.len(),
+                "lines": content.lines().count()
+            }))
+        })();
+        match &res {
+            Ok(v) => {
+                self.invalidate_path_cache(&abs).await;
+                self.stats.edits.fetch_add(1, Ordering::SeqCst);
+                self.stats
+                    .lines_added
+                    .fetch_add(content.lines().count() as u64, Ordering::SeqCst);
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Write,
+                    format!("Wrote {display} ({} lines)", content.lines().count()),
+                    v.to_string(),
+                    true,
+                    from_code_mode,
+                );
+            }
+            Err(e) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Write,
+                    format!("Write failed: {display}"),
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+            }
+        }
+        res
+    }
+
+    pub async fn edit_patch(
+        &self,
+        patch_text: &str,
+        from_code_mode: bool,
+    ) -> Result<Vec<FileDelta>> {
+        let (aid, started) =
+            self.emit_start(ActivityCategory::Edit, "Editing", None, from_code_mode);
+        // Serialized per path across the parent and every subagent; matched against current
+        // disk contents and re-checked just before each file is replaced.
+        let res = apply_patch_serialized(&self.cwd, patch_text).await;
+        match &res {
+            Ok(deltas) => {
+                let total_add: usize = deltas.iter().map(|d| d.added).sum();
+                let total_rem: usize = deltas.iter().map(|d| d.removed).sum();
+                self.stats
+                    .edits
+                    .fetch_add(deltas.len() as u64, Ordering::SeqCst);
+                self.stats
+                    .lines_added
+                    .fetch_add(total_add as u64, Ordering::SeqCst);
+                self.stats
+                    .lines_removed
+                    .fetch_add(total_rem as u64, Ordering::SeqCst);
+                for d in deltas {
+                    for p in std::iter::once(&d.path).chain(&d.from) {
+                        let abs = self.resolve_path(p);
+                        self.invalidate_path_cache(&abs).await;
+                    }
+                }
+                let settled = if deltas.len() == 1 {
+                    format!("Edited {} (+{total_add} -{total_rem})", deltas[0].path)
+                } else {
+                    format!("Edited {} files (+{total_add} -{total_rem})", deltas.len())
+                };
+                let detail = deltas
+                    .iter()
+                    .map(|d| format!("{} {} (+{} -{})", d.action, d.path, d.added, d.removed))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Edit,
+                    settled,
+                    detail,
+                    true,
+                    from_code_mode,
+                );
+            }
+            Err(e) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Edit,
+                    "Patch failed",
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+            }
+        }
+        res
+    }
+
+    async fn invalidate_path_cache(&self, abs: &Path) {
+        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+        self.read_cache
+            .lock()
+            .await
+            .retain(|k, _| k.path != canon && k.path != abs);
+    }
+
+    pub async fn glob_files(
+        &self,
+        pattern: &str,
+        root: Option<&str>,
+        from_code_mode: bool,
+    ) -> Result<Vec<String>> {
+        let base = root
+            .map(|r| self.resolve_path(r))
+            .unwrap_or_else(|| self.cwd.clone());
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Search,
+            "Searching",
+            Some(pattern.to_string()),
+            from_code_mode,
+        );
+        self.stats.searches.fetch_add(1, Ordering::SeqCst);
+        let pat = pattern.to_string();
+        let cwd = self.cwd.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let matcher = GlobBuilder::new(&pat)
+                .literal_separator(false)
+                .build()?
+                .compile_matcher();
+            let mut out = Vec::new();
+            for entry in WalkBuilder::new(&base).hidden(false).build().flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let rel = rel_display(&cwd, entry.path());
+                if matcher.is_match(&rel)
+                    || entry
+                        .path()
+                        .file_name()
+                        .map(|n| matcher.is_match(n))
+                        .unwrap_or(false)
+                {
+                    out.push(rel);
+                    if out.len() >= 5000 {
+                        break;
+                    }
+                }
+            }
+            out.sort();
+            Ok(out)
+        })
+        .await?;
+
+        match &res {
+            Ok(list) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Search,
+                format!("Found {} files matching `{pattern}`", list.len()),
+                list.iter().take(20).cloned().collect::<Vec<_>>().join("\n"),
+                true,
+                from_code_mode,
+            ),
+            Err(e) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Search,
+                format!("Glob failed: {pattern}"),
+                e.to_string(),
+                false,
+                from_code_mode,
+            ),
+        }
+        res
+    }
+
+    pub async fn grep_files(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        glob_pat: Option<&str>,
+        limit: usize,
+        from_code_mode: bool,
+    ) -> Result<Vec<Value>> {
+        let base = path
+            .map(|r| self.resolve_path(r))
+            .unwrap_or_else(|| self.cwd.clone());
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Search,
+            "Searching",
+            Some(pattern.to_string()),
+            from_code_mode,
+        );
+        self.stats.searches.fetch_add(1, Ordering::SeqCst);
+        let pat = pattern.to_string();
+        let glob_s = glob_pat.map(|s| s.to_string());
+        let cwd = self.cwd.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            let re = RegexBuilder::new(&pat).build()?;
+            let gmatch = match glob_s {
+                Some(g) => Some(
+                    GlobBuilder::new(&g)
+                        .literal_separator(false)
+                        .build()?
+                        .compile_matcher(),
+                ),
+                None => None,
+            };
+            let mut hits = Vec::new();
+            for entry in WalkBuilder::new(&base).build().flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let rel = rel_display(&cwd, entry.path());
+                if let Some(gm) = &gmatch {
+                    if !gm.is_match(&rel)
+                        && !entry
+                            .path()
+                            .file_name()
+                            .map(|n| gm.is_match(n))
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                let Ok(text) = fs::read_to_string(entry.path()) else {
+                    continue;
+                };
+                for (i, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        hits.push(json!({
+                            "file": rel,
+                            "line": i + 1,
+                            "text": line.chars().take(300).collect::<String>()
+                        }));
+                        if hits.len() >= limit {
+                            return Ok(hits);
+                        }
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await?;
+
+        match &res {
+            Ok(hits) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Search,
+                format!("Found {} matches for `{pattern}`", hits.len()),
+                format!("{} matches", hits.len()),
+                true,
+                from_code_mode,
+            ),
+            Err(e) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Search,
+                format!("Grep failed: {pattern}"),
+                e.to_string(),
+                false,
+                from_code_mode,
+            ),
+        }
+        res
+    }
+
+    /// Execute a shell command with **10s sync-to-async auto-promotion** and full capture logging.
+    /// No sandbox, no permission prompts, explicit `exit` code always preserved.
+    pub async fn bash_run(
+        &self,
+        command: &str,
+        cwd_override: Option<&str>,
+        timeout_ms: Option<u64>,
+        from_code_mode: bool,
+    ) -> Result<BashResult> {
+        let dir = cwd_override
+            .map(|c| self.resolve_path(c))
+            .unwrap_or_else(|| self.cwd.clone());
+        let grace = Duration::from_millis(timeout_ms.unwrap_or(10_000));
+        let gen0 = self.cancel_gen();
+        let short_cmd = truncate_one_line(command, 72);
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Bash,
+            "Running",
+            Some(short_cmd.clone()),
+            from_code_mode,
+        );
+
+        self.stats.commands.fetch_add(1, Ordering::SeqCst);
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let mut cmd = Command::new(&shell);
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(&dir)
+            // Own process group so interrupt/kill takes down the whole tree, not just the shell.
+            .process_group(0)
+            // Never block on a pager or an interactive editor.
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_EDITOR", "true")
+            .env("CHICKEN", "1")
+            // Null stdin so tools that auto-detect piped stdin (like `rg <pat>` without a path)
+            // search the workspace instead of blocking forever waiting for EOF.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child: Child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Bash,
+                    format!("Bash spawn failed: {short_cmd}"),
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+                return Err(e.into());
+            }
+        };
+
+        let pgid = child.id();
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let out_clone = stdout_buf.clone();
+        let out_task = tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                out_clone.lock().await.extend_from_slice(&chunk[..n]);
+            }
+        });
+
+        let err_clone = stderr_buf.clone();
+        let err_task = tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                err_clone.lock().await.extend_from_slice(&chunk[..n]);
+            }
+        });
+
+        let wait_res = tokio::select! {
+            r = tokio::time::timeout(grace, child.wait()) => r,
+            _ = self.cancelled_since(gen0) => {
+                kill_process_group(pgid);
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), out_task).await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), err_task).await;
+                let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
+                let err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Bash,
+                    format!("Interrupted `{short_cmd}`"),
+                    clip_shell_output(&out_str, &err_str, 600),
+                    false,
+                    from_code_mode,
+                );
+                bail!(
+                    "interrupted by user after {}ms\n{}",
+                    started.elapsed().as_millis(),
+                    clip_shell_output(&out_str, &err_str, 2000)
+                );
+            }
+        };
+
+        match wait_res {
+            Ok(Ok(status)) => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
+                let err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                let exit = status.code();
+                let combined = format!(
+                    "$ {command}\n[exit={:?} | {duration_ms}ms]\n--- stdout ---\n{out_str}\n--- stderr ---\n{err_str}\n",
+                    exit
+                );
+                let log_path = self.session.lock().await.save_log("bash", &combined);
+                let ok = exit == Some(0);
+                let settled = if ok {
+                    format!("Ran `{short_cmd}`")
+                } else {
+                    format!("`{short_cmd}` exited {}", exit.unwrap_or(-1))
+                };
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Bash,
+                    settled,
+                    clip_shell_output(&out_str, &err_str, 1200),
+                    ok,
+                    from_code_mode,
+                );
+                Ok(BashResult {
+                    exit,
+                    stdout: out_str,
+                    stderr: err_str,
+                    duration_ms,
+                    log: log_path.display().to_string(),
+                    job_id: None,
+                })
+            }
+            Ok(Err(e)) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Bash,
+                    format!("Bash wait failed: {short_cmd}"),
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+                Err(e.into())
+            }
+            Err(_) => {
+                // Exceeded grace window: auto-promote to a reactive background job!
+                let seq = self.job_table.seq.fetch_add(1, Ordering::SeqCst);
+                let job_id = format!("job_{seq}");
+                let log_path = self
+                    .session
+                    .lock()
+                    .await
+                    .logs_dir
+                    .join(format!("{job_id}.log"));
+                let done_slot = Arc::new(Mutex::new(None));
+                let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel();
+
+                let job = Arc::new(LiveJob {
+                    id: job_id.clone(),
+                    command: command.to_string(),
+                    started,
+                    log_path: log_path.clone(),
+                    stdin: Mutex::new(stdin),
+                    stdout_buf: stdout_buf.clone(),
+                    stderr_buf: stderr_buf.clone(),
+                    done: done_slot.clone(),
+                    kill_tx: Mutex::new(Some(kill_tx)),
+                    owner: std::sync::Mutex::new(self.job_done_tx.clone()),
+                });
+                self.job_table.jobs.lock().await.insert(job_id.clone(), job.clone());
+                let _ = self.events_tx.send(AgentEvent::BackgroundJobStarted {
+                    job_id: job_id.clone(),
+                    command: command.to_string(),
+                    log_path: log_path.display().to_string(),
+                });
+
+                let cmd_owned = command.to_string();
+                let jid = job_id.clone();
+                let lp = log_path.clone();
+                let out_b = stdout_buf.clone();
+                let err_b = stderr_buf.clone();
+                let ev_tx = self.events_tx.clone();
+                let job_for_task = job.clone();
+
+                tokio::spawn(async move {
+                    let exit_code = tokio::select! {
+                        _ = &mut kill_rx => {
+                            kill_process_group(pgid);
+                            let _ = child.wait().await;
+                            None
+                        }
+                        st = child.wait() => st.ok().and_then(|s| s.code()),
+                    };
+                    let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
+                    let dur = started.elapsed().as_millis() as u64;
+                    let o = String::from_utf8_lossy(&out_b.lock().await).to_string();
+                    let e = String::from_utf8_lossy(&err_b.lock().await).to_string();
+                    let full = format!(
+                        "$ {cmd_owned}\n[exit={:?} | {dur}ms]\n--- stdout ---\n{o}\n--- stderr ---\n{e}\n",
+                        exit_code
+                    );
+                    let _ = fs::write(&lp, &full);
+                    *done_slot.lock().await = Some((exit_code, dur));
+                    let tail = clip_shell_output(&o, &e, 3000);
+                    let _ = ev_tx.send(AgentEvent::BackgroundJobCompleted {
+                        job_id: jid.clone(),
+                        command: cmd_owned.clone(),
+                        exit_code,
+                        duration_ms: dur,
+                    });
+                    let _ = job_for_task.owner.lock().unwrap().send(JobNotification {
+                        job_id: jid,
+                        command: cmd_owned,
+                        exit_code,
+                        duration_ms: dur,
+                        tail,
+                        log_path: lp.display().to_string(),
+                    });
+                });
+
+                let partial_out = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
+                let partial_err = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                let duration_ms = started.elapsed().as_millis() as u64;
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Bash,
+                    format!("Backgrounded `{short_cmd}` → {job_id}"),
+                    clip_shell_output(&partial_out, &partial_err, 600),
+                    true,
+                    from_code_mode,
+                );
+                Ok(BashResult {
+                    exit: None,
+                    stdout: partial_out,
+                    stderr: partial_err,
+                    duration_ms,
+                    log: log_path.display().to_string(),
+                    job_id: Some(job_id),
+                })
+            }
+        }
+    }
+
+    pub async fn jobs_control(
+        &self,
+        action: &str,
+        job_id: Option<&str>,
+        input: Option<&str>,
+        from_code_mode: bool,
+    ) -> Result<Value> {
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Jobs,
+            format!("jobs:{action}"),
+            job_id.map(|s| s.to_string()),
+            from_code_mode,
+        );
+        let res: Result<Value> = async {
+            let jobs = self.job_table.jobs.lock().await;
+            match action {
+                "list" => {
+                    let mut arr = Vec::new();
+                    for j in jobs.values() {
+                        let done = *j.done.lock().await;
+                        arr.push(json!({
+                            "job_id": j.id,
+                            "command": j.command,
+                            "running": done.is_none(),
+                            "exit": done.and_then(|d| d.0),
+                            "elapsed_ms": done.map(|d| d.1).unwrap_or_else(|| j.started.elapsed().as_millis() as u64),
+                            "log": j.log_path.display().to_string()
+                        }));
+                    }
+                    Ok(json!(arr))
+                }
+                "status" => {
+                    let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
+                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    let done = *j.done.lock().await;
+                    let o = String::from_utf8_lossy(&j.stdout_buf.lock().await).to_string();
+                    let e = String::from_utf8_lossy(&j.stderr_buf.lock().await).to_string();
+                    Ok(json!({
+                        "job_id": j.id,
+                        "running": done.is_none(),
+                        "exit": done.and_then(|d| d.0),
+                        "elapsed_ms": j.started.elapsed().as_millis() as u64,
+                        "tail": clip_shell_output(&o, &e, 4000),
+                        "log": j.log_path.display().to_string()
+                    }))
+                }
+                "input" => {
+                    let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
+                    let data = input.ok_or_else(|| anyhow!("input required"))?;
+                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    let mut stdin = j.stdin.lock().await;
+                    let Some(s) = stdin.as_mut() else {
+                        bail!("job {id} stdin is closed");
+                    };
+                    s.write_all(data.as_bytes()).await?;
+                    s.flush().await?;
+                    Ok(json!({ "ok": true, "bytes_written": data.len() }))
+                }
+                "kill" => {
+                    let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
+                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    if let Some(tx) = j.kill_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(json!({ "ok": true, "killed": id }))
+                }
+                other => bail!("unknown jobs action '{other}' (expected list|status|input|kill)"),
+            }
+        }
+        .await;
+
+        self.emit_finish(
+            aid,
+            started,
+            ActivityCategory::Jobs,
+            format!("jobs {action}"),
+            res.as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|e| e.to_string()),
+            res.is_ok(),
+            from_code_mode,
+        );
+        res
+    }
+
+    pub async fn mcp_call(
+        &self,
+        server: &str,
+        tool: &str,
+        args: Value,
+        from_code_mode: bool,
+    ) -> Result<(String, Vec<ImageAttachment>, bool)> {
+        let label = format!("{server}:{tool}");
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Mcp,
+            format!("MCP {server}"),
+            Some(tool.to_string()),
+            from_code_mode,
+        );
+        self.stats.mcp_calls.fetch_add(1, Ordering::SeqCst);
+        let gen0 = self.cancel_gen();
+        let res = tokio::select! {
+            r = self.mcp.call_tool(server, tool, args, None) => r,
+            _ = self.cancelled_since(gen0) => Err(anyhow!("interrupted by user")),
+        };
+        match res {
+            Ok(out) => {
+                let mut imgs = Vec::new();
+                for (i, im) in out.images.into_iter().enumerate() {
+                    let ext = if im.mime_type.contains("jpeg") {
+                        "jpg"
+                    } else {
+                        "png"
+                    };
+                    let save_path = self.session.lock().await.attachments_dir.join(format!(
+                        "mcp-{}-{}-{i}.{ext}",
+                        server,
+                        Uuid::now_v7()
+                    ));
+                    if let Ok(raw) = BASE64.decode(&im.data_base64) {
+                        let _ = fs::write(&save_path, raw);
+                    }
+                    let att = ImageAttachment {
+                        path: save_path.display().to_string(),
+                        mime_type: im.mime_type,
+                        data_base64: im.data_base64,
+                        label: Some(label.clone()),
+                    };
+                    let _ = self.events_tx.send(AgentEvent::ImageDisplayed {
+                        image: att.clone(),
+                        caption: format!("mcp {label}"),
+                    });
+                    imgs.push(att);
+                }
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Mcp,
+                    format!("{label}{}", if out.is_error { " (error)" } else { "" }),
+                    truncate_preview(&out.text, 800),
+                    !out.is_error,
+                    from_code_mode,
+                );
+                Ok((out.text, imgs, out.is_error))
+            }
+            Err(e) => {
+                self.emit_finish(
+                    aid,
+                    started,
+                    ActivityCategory::Mcp,
+                    format!("{label} failed"),
+                    e.to_string(),
+                    false,
+                    from_code_mode,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn show_image(&self, path: &str) -> Result<ImageAttachment> {
+        let abs = self.resolve_path(path);
+        let mime = image_mime_for_path(&abs)
+            .ok_or_else(|| anyhow!("unsupported image extension: {}", abs.display()))?;
+        let bytes = fs::read(&abs)?;
+        let att = ImageAttachment {
+            path: abs.display().to_string(),
+            mime_type: mime.to_string(),
+            data_base64: BASE64.encode(&bytes),
+            label: Some(rel_display(&self.cwd, &abs)),
+        };
+        let _ = self.events_tx.send(AgentEvent::ImageDisplayed {
+            image: att.clone(),
+            caption: rel_display(&self.cwd, &abs),
+        });
+        Ok(att)
+    }
+
+    pub async fn run_subagent(
+        &self,
+        prompt: String,
+        fork: Option<bool>,
+        effort: Option<String>,
+        background: bool,
+        from_code_mode: bool,
+    ) -> Result<SubagentReport> {
+        let short = truncate_one_line(&prompt, 60);
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Agent,
+            "Subagent",
+            Some(short.clone()),
+            from_code_mode,
+        );
+        let hooks = self
+            .hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("subagent hooks not initialized"))?;
+        self.stats.subagents.fetch_add(1, Ordering::SeqCst);
+        let gen0 = self.cancel_gen();
+        // The hook stops the child itself on interrupt, so its foreground work is killed and
+        // its history closed instead of the future being dropped mid-tool.
+        let res = hooks
+            .run_subagent(SubagentRequest {
+                prompt,
+                fork,
+                effort,
+                background,
+                activity_id: aid.clone(),
+                cancelled: Box::pin(self.cancelled_since(gen0)),
+            })
+            .await;
+        match &res {
+            Ok(out) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Agent,
+                format!("Subagent done: {short}"),
+                truncate_preview(&out.text, 600),
+                true,
+                from_code_mode,
+            ),
+            Err(e) => self.emit_finish(
+                aid,
+                started,
+                ActivityCategory::Agent,
+                format!("Subagent failed: {short}"),
+                e.to_string(),
+                false,
+                from_code_mode,
+            ),
+        }
+        res
+    }
+
+    pub async fn send_message(&self, to: &str, text: String, from_code_mode: bool) -> Result<String> {
+        let (aid, started) = self.emit_start(
+            ActivityCategory::Agent,
+            "Message",
+            Some(to.to_string()),
+            from_code_mode,
+        );
+        let hooks = self
+            .hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("message hooks not initialized"))?;
+        let res = hooks.send_message(to, text).await;
+        self.emit_finish(
+            aid,
+            started,
+            ActivityCategory::Agent,
+            format!("Messaged {to}"),
+            res.as_ref().cloned().unwrap_or_else(|e| e.to_string()),
+            res.is_ok(),
+            from_code_mode,
+        );
+        res
+    }
+
+    pub async fn trigger_handoff(&self, note: String, from_code_mode: bool) -> Result<String> {
+        let (aid, started) =
+            self.emit_start(ActivityCategory::Handoff, "Handoff", None, from_code_mode);
+        let hooks = self
+            .hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("handoff hooks not initialized"))?;
+        let res = hooks.trigger_handoff(note).await;
+        self.emit_finish(
+            aid,
+            started,
+            ActivityCategory::Handoff,
+            "Rolled over to fresh 0k context",
+            res.as_ref().cloned().unwrap_or_else(|e| e.to_string()),
+            res.is_ok(),
+            from_code_mode,
+        );
+        res
+    }
+}
+
+fn kill_process_group(pgid: Option<u32>) {
+    if let Some(pid) = pgid {
+        // SAFETY: plain syscall; a stale pgid just returns ESRCH.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+/// 2:1 stderr-weighted head/tail clipping (stolen from autolith's shell-output.lisp).
+pub fn clip_shell_output(stdout: &str, stderr: &str, max_bytes: usize) -> String {
+    let total = stdout.len() + stderr.len();
+    if total <= max_bytes {
+        let mut s = String::new();
+        if !stdout.is_empty() {
+            s.push_str(stdout);
+        }
+        if !stderr.is_empty() {
+            if !s.is_empty() && !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str("[stderr]\n");
+            s.push_str(stderr);
+        }
+        return s;
+    }
+
+    let err_budget = if stderr.is_empty() {
+        0
+    } else if stdout.is_empty() {
+        max_bytes
+    } else {
+        (max_bytes * 2) / 3
+    };
+    let out_budget = max_bytes.saturating_sub(err_budget);
+    let mut s = String::new();
+    if !stdout.is_empty() && out_budget > 0 {
+        s.push_str(&head_tail_clip(stdout, out_budget));
+    }
+    if !stderr.is_empty() && err_budget > 0 {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str("[stderr]\n");
+        s.push_str(&head_tail_clip(stderr, err_budget));
+    }
+    s
+}
+
+pub fn head_tail_clip(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let head_len = max_bytes / 3;
+    let tail_len = max_bytes.saturating_sub(head_len);
+    let head_end = floor_char_boundary(text, head_len);
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_len));
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n... [omitted {omitted} bytes] ...\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+pub fn rel_display(cwd: &Path, path: &Path) -> String {
+    path.strip_prefix(cwd)
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                p.display().to_string()
+            }
+        })
+        .unwrap_or_else(|_| path.display().to_string())
+}
+
+pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn truncate_one_line(s: &str, max_chars: usize) -> String {
+    let first = s.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= max_chars {
+        first.to_string()
+    } else {
+        let prefix: String = first.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+pub fn truncate_preview(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        let cut = floor_char_boundary(s, max_bytes);
+        format!("{}…", &s[..cut])
+    }
+}

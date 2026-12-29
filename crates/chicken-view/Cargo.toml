@@ -1,0 +1,16 @@
+[package]
+name = "chicken-view"
+version.workspace = true
+edition.workspace = true
+
+# A terminal-agnostic view model of an engine's event stream. Any frontend (the fullscreen
+# terminal, a future ACP client) can reduce `AgentEvent`s into the same `Session`.
+[dependencies]
+chicken-core = { path = "../chicken-core" }
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true

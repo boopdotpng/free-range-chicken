@@ -1,0 +1,502 @@
+mod app;
+mod audio;
+mod images;
+mod mascot;
+mod settings;
+mod term;
+mod ui;
+
+use anyhow::{Result, ensure};
+use chicken_core::auth;
+use chicken_core::models::{self, ModelInfo};
+use chicken_core::engine::{Engine, EngineOptions, TurnReport};
+use chicken_core::testing::{ScriptedModel, call, code, text};
+use chicken_core::types::{AgentEvent, ReasoningEffort};
+use chicken_core::wire::{CodexModel, ModelClient};
+use clap::{Parser, Subcommand};
+use std::io::{self, IsTerminal, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "chicken",
+    version,
+    about = "Chat with Astra in the current directory. Tools run with your privileges; use trusted projects only."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Ask once and exit. Omit to chat interactively.
+    prompt: Option<String>,
+    /// Reasoning effort (default: the last one picked, else the model's default).
+    #[arg(long, global = true, value_parser = parse_effort)]
+    effort: Option<ReasoningEffort>,
+    /// Model slug or prefix (default: the last one picked, else gpt-6.3-astra). `/model` lists them.
+    #[arg(long, global = true)]
+    model: Option<String>,
+    /// Skip project MCP discovery.
+    #[arg(long, global = true)]
+    no_mcp: bool,
+    /// Continue a previous conversation (not its JavaScript variables).
+    #[arg(long)]
+    resume: Option<String>,
+    /// Run an offline scripted turn through the real engine and QuickJS.
+    #[arg(long, conflicts_with_all = ["prompt", "resume"])]
+    demo: bool,
+    /// Include tool result previews.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Search this directory's threads, or continue one by ID.
+    Resume {
+        id: Option<String>,
+        /// Skip the picker and continue the most recently updated thread.
+        #[arg(long, conflicts_with = "id")]
+        last: bool,
+    },
+    /// Sign in to Chicken with ChatGPT, separately from the Codex CLI.
+    Login {
+        /// Use device sign-in instead of a local browser (e.g. over SSH).
+        #[arg(long)]
+        device: bool,
+    },
+    /// Check local sign-in availability without requesting inference.
+    Status,
+}
+
+/// `--demo` with `CHICKEN_DEMO_AGENTS` set: a background subagent that messages its parent,
+/// works through a long silence and reports. One shared queue serves both threads, so the
+/// order below is the order the requests arrive in (the message reaches the parent mid-turn,
+/// so it takes no turn of its own).
+fn demo_with_agent() -> Vec<Vec<chicken_core::testing::Step>> {
+    use chicken_core::testing::Step::Sleep;
+    use serde_json::json;
+    vec![
+        // Main, turn 1.
+        vec![
+            text("Starting a subagent on the crates while I check the toolchain."),
+            call(
+                "agent",
+                json!({ "prompt": "Survey the crates and report what each one is for", "background": true, "fork": false }),
+            ),
+            call("bash", json!({ "command": "sleep 2 && cargo --version" })),
+        ],
+        // agent-1, turn 1: a message to the parent, then a long silence.
+        vec![
+            text("Surveying the crates."),
+            call("read", json!({ "path": "Cargo.toml" })),
+            call("message", json!({ "to": "parent", "text": "Five crates. Reading each manifest next." })),
+            Sleep(9000),
+            call("read", json!({ "path": "crates/chicken-view/Cargo.toml" })),
+            call("bash", json!({ "command": "ls crates" })),
+        ],
+        // Main, turn 1 continued.
+        vec![text("Toolchain is fine. Waiting on agent-1.")],
+        // agent-1, turn 1 continued: its report.
+        vec![
+            Sleep(1500),
+            text("chicken-core runs the engine, chicken-view reduces events for frontends, chicken-cli is the terminal app, chicken-mcp talks to MCP servers."),
+        ],
+        // Main, woken by the report.
+        vec![text("agent-1 reported the crate layout.")],
+        // agent-1, woken by whatever the user sends it.
+        vec![call("read", json!({ "path": "README.md" }))],
+        vec![Sleep(3000), text("Done. The README matches the crates.")],
+        // Main, woken by that report.
+        vec![text("agent-1 checked the README too.")],
+    ]
+}
+
+fn parse_effort(s: &str) -> Result<ReasoningEffort, String> {
+    ReasoningEffort::from_str_loose(s)
+        .filter(ReasoningEffort::is_api_level)
+        .ok_or_else(|| "expected low, medium, high, xhigh or max".into())
+}
+
+/// The model and effort to start with: `--model`/`--effort`, else what the user last picked
+/// (if the catalog still has it), else the default model at its default effort. A `--model`
+/// the cached catalog lacks is looked up in the live one before giving up.
+async fn starting_model(
+    cli: &Cli,
+    http: &reqwest::Client,
+    home: &std::path::Path,
+) -> Result<(Vec<ModelInfo>, ModelInfo, ReasoningEffort)> {
+    let mut catalog = models::cached_catalog(home);
+    let saved = if cli.demo { settings::Saved::default() } else { settings::load(home) };
+    let model = match &cli.model {
+        Some(q) => {
+            let found = chicken_view::models::resolve(&catalog, q).cloned();
+            match found {
+                Ok(m) => m,
+                Err(_) if !cli.demo => {
+                    catalog = models::fetch_catalog(http, home).await.unwrap_or(catalog);
+                    chicken_view::models::resolve(&catalog, q)
+                        .cloned()
+                        .map_err(anyhow::Error::msg)?
+                }
+                Err(e) => anyhow::bail!(e),
+            }
+        }
+        None => saved
+            .model
+            .as_deref()
+            .and_then(|s| catalog.iter().find(|m| m.slug == s))
+            .or_else(|| catalog.iter().find(|m| m.slug == chicken_core::types::DEFAULT_MODEL))
+            .cloned()
+            .unwrap_or_else(ModelInfo::default_model),
+    };
+    let effort = cli.effort.or(saved.effort).unwrap_or(model.default_effort);
+    let effort = model.clamp_effort(effort);
+    Ok((catalog, model, effort))
+}
+
+#[tokio::main]
+async fn main() -> Result<ExitCode> {
+    let mut cli = Cli::parse();
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+    match cli.command.take() {
+        Some(Command::Resume { id, last }) => {
+            ensure!(
+                !cli.demo && cli.resume.is_none(),
+                "use resume without --demo or --resume"
+            );
+            cli.resume = if let Some(id) = id {
+                Some(id)
+            } else {
+                let threads = chicken_core::session::recent_threads(
+                    &auth::chicken_home(),
+                    &std::env::current_dir()?,
+                )?;
+                let Some(first) = threads.first() else {
+                    eprintln!("No threads here yet. Run chicken to start one.");
+                    return Ok(ExitCode::SUCCESS);
+                };
+                if last {
+                    Some(first.id.clone())
+                } else {
+                    ensure!(
+                        io::stdin().is_terminal() && io::stdout().is_terminal(),
+                        "use chicken resume --last or supply a thread ID when piping"
+                    );
+                    let Some(id) = ui::picker::pick_thread(&threads).await? else {
+                        return Ok(ExitCode::SUCCESS);
+                    };
+                    Some(id)
+                }
+            };
+        }
+        Some(Command::Login { device }) => {
+            if device {
+                auth::login_device(&http).await?;
+            } else {
+                auth::login_pkce(&http).await?;
+            }
+            println!("Signed in to Chicken with ChatGPT.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::Status) => {
+            auth::load_credentials(&http).await?;
+            let source = if auth::auth_file_path().exists() {
+                "Chicken"
+            } else {
+                "Codex CLI (read-only)"
+            };
+            println!("ChatGPT credentials available via {source} (not probed).");
+            return Ok(ExitCode::SUCCESS);
+        }
+        None => {}
+    }
+
+    // In a terminal the demo opens the fullscreen chat; piped, it runs one scripted turn.
+    let prompt = if cli.demo && !io::stdout().is_terminal() {
+        Some("Run the offline demo".into())
+    } else if cli.prompt.is_none() && !io::stdin().is_terminal() {
+        Some(io::read_to_string(io::stdin())?)
+    } else {
+        cli.prompt.take()
+    };
+    ensure!(
+        prompt.as_ref().is_none_or(|p| !p.trim().is_empty()),
+        "empty prompt"
+    );
+    let model: Arc<dyn ModelClient> = if cli.demo && std::env::var_os("CHICKEN_DEMO_AGENTS").is_some() {
+        Arc::new(ScriptedModel::with_token_delay(demo_with_agent(), Duration::from_millis(40)))
+    } else if cli.demo {
+        Arc::new(ScriptedModel::with_token_delay(
+            vec![
+                vec![
+                    text(
+                        "Checking the workspace. I'll read the manifest and the readme, e.g. to find the crates, then list the directory.",
+                    ),
+                    call("read", serde_json::json!({ "path": "Cargo.toml" })),
+                    call("read", serde_json::json!({ "path": "README.md" })),
+                    call("bash", serde_json::json!({ "command": "ls" })),
+                    call("bash", serde_json::json!({ "command": "sleep 3 && cargo --version" })),
+                ],
+                vec![
+                    text("Now one batch in QuickJS."),
+                    code("(await read('.')).split('\\n')[0]"),
+                ],
+                vec![text(
+                    "Offline demo complete. Everything ran through the real engine and broker.\n\n```sh\ncargo run -p chicken-cli -- --demo\n```\nThat's all.",
+                )],
+            ],
+            Duration::from_millis(55),
+        ))
+    } else {
+        auth::load_credentials(&http).await?;
+        Arc::new(CodexModel::new(http.clone()))
+    };
+    let home = auth::chicken_home();
+    let (catalog, model_info, effort) = starting_model(&cli, &http, &home).await?;
+    let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
+    opts.http = http.clone();
+    opts.effort = effort;
+    opts.model_info = model_info.clone();
+    opts.connect_mcp = !cli.no_mcp && !cli.demo;
+    opts.resume_session = cli.resume.clone();
+    let (mut engine, handle, mut events) = Engine::new(opts).await?;
+    let Some(prompt) = prompt else {
+        ensure!(
+            io::stdout().is_terminal(),
+            "pass a prompt to use redirected stdout"
+        );
+        let (mut handle, mut events) = (handle, events);
+        loop {
+            let chat_opts = app::ChatOptions {
+                catalog: catalog.clone(),
+                home: home.clone(),
+                http: http.clone(),
+                demo: cli.demo,
+                verbose: cli.verbose,
+            };
+            // Carried into a continued subagent thread.
+            let (model_now, effort_now) = (handle.model(), handle.settings().effort);
+            let result = app::chat(&mut engine, handle, events, chat_opts).await;
+            eprintln!("chicken resume {}", engine.session_id().await);
+            // The user chose to continue a closed subagent's thread in place of this one.
+            let Some(thread) = result? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
+            opts.http = http.clone();
+            opts.effort = effort_now;
+            opts.model_info = model_now;
+            opts.connect_mcp = !cli.no_mcp && !cli.demo;
+            opts.resume_session = Some(thread);
+            (engine, handle, events) = Engine::new(opts).await?;
+        }
+    };
+
+    let demo = if cli.demo { " · offline demo" } else { "" };
+    let model_label = if chicken_view::models::is_default(&model_info.slug) {
+        String::new()
+    } else {
+        format!("{} · ", chicken_view::models::short_name(&model_info.slug))
+    };
+    eprintln!("chicken{demo} · {model_label}{}", effort.as_wire());
+    eprintln!("· Working…");
+    let mut result = drive(
+        engine.run_turn(&prompt, vec![]),
+        &mut events,
+        &handle,
+        cli.verbose,
+    )
+    .await;
+    if let Ok(report) = &result {
+        eprintln!("{}", receipt(report));
+    }
+    // Background commands and subagents wake the model when they finish, as in the fullscreen
+    // client: don't leave while either is still working or its report is undelivered.
+    while result.as_ref().is_ok_and(|r| !r.cancelled) {
+        let Some(wake) = next_one_shot_wakeup(&mut engine, &handle).await else {
+            break;
+        };
+        result = drive(
+            engine.run_wakeup_turn(&wake),
+            &mut events,
+            &handle,
+            cli.verbose,
+        )
+        .await;
+        if let Ok(report) = &result {
+            eprintln!("{}", receipt(report));
+        }
+    }
+    eprintln!("chicken resume {}", engine.session_id().await);
+    let report = result?;
+    Ok(if report.cancelled {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// How long a subagent that just went idle has to deliver its report: it clears its running
+/// flag a moment before the report reaches the parent's inbox.
+const REPORT_GRACE: Duration = Duration::from_millis(300);
+
+/// Subagents (at any depth) still in a turn.
+fn working_agents(handle: &chicken_core::engine::EngineHandle) -> usize {
+    handle.agents().iter().filter(|id| handle.agent_running(id)).count()
+}
+
+/// One-shot mode, between turns: what wakes the model next, or `None` when nothing is left
+/// that could (no running jobs, no working subagents, no undelivered reports). Ctrl+C stops
+/// the jobs and gives up.
+async fn next_one_shot_wakeup(
+    engine: &mut Engine,
+    handle: &chicken_core::engine::EngineHandle,
+) -> Option<chicken_core::engine::Wakeup> {
+    let mut said = String::new();
+    loop {
+        let jobs = engine.running_jobs().await;
+        let agents = working_agents(handle);
+        if jobs == 0 && agents == 0 {
+            // Idle: only a report already on its way can still arrive.
+            return tokio::time::timeout(REPORT_GRACE, engine.next_wakeup()).await.ok();
+        }
+        let mut waiting = Vec::new();
+        if jobs > 0 {
+            waiting.push(format!("{jobs} background command{}", if jobs == 1 { "" } else { "s" }));
+        }
+        if agents > 0 {
+            waiting.push(format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }));
+        }
+        let line = format!("· Waiting for {}…", waiting.join(" and "));
+        if line != said {
+            eprintln!("{line}");
+            said = line;
+        }
+        tokio::select! {
+            wake = engine.next_wakeup() => return Some(wake),
+            // Re-check: a subagent may go idle without reporting (it already did once).
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                handle.kill_background_jobs().await;
+                return None;
+            }
+        }
+    }
+}
+
+/// Print one turn's events until it finishes; Ctrl+C cancels the turn.
+async fn drive(
+    run: impl std::future::Future<Output = Result<TurnReport>>,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    handle: &chicken_core::engine::EngineHandle,
+    verbose: bool,
+) -> Result<TurnReport> {
+    tokio::pin!(run);
+    let result = loop {
+        tokio::select! {
+            result = &mut run => break result,
+            Some(event) = events.recv() => print_event(event, verbose)?,
+            _ = tokio::signal::ctrl_c() => handle.cancel(),
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        print_event(event, verbose)?;
+    }
+    result
+}
+
+fn print_event(event: AgentEvent, verbose: bool) -> io::Result<()> {
+    match event {
+        AgentEvent::TextDelta { delta, .. } => {
+            let mut out = io::stdout().lock();
+            write!(out, "{delta}")?;
+            out.flush()?;
+        }
+        AgentEvent::TextDone { .. } => writeln!(io::stdout().lock())?,
+        other => {
+            if let Some(line) = activity(other, verbose) {
+                eprintln!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn receipt(report: &TurnReport) -> String {
+    let status = if report.cancelled {
+        "Interrupted"
+    } else {
+        "Done"
+    };
+    let mut line = match chicken_view::format::took(report.elapsed_ms) {
+        Some(t) => format!("{status} in {t}"),
+        None => status.to_owned(),
+    };
+    if !report.summary.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&report.summary);
+    }
+    line
+}
+
+fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
+    use AgentEvent::*;
+    Some(match event {
+        ToolCallStarted { name, .. } => format!("· {name}"),
+        ToolActivityStarted { label, target, .. } => match target {
+            Some(path) => format!("  {label} {path}"),
+            None => format!("  {label}"),
+        },
+        ToolActivityFinished {
+            settled_label,
+            detail,
+            ok,
+            ..
+        } => {
+            let mut line = format!("  {} {settled_label}", if ok { "✓" } else { "!" });
+            if !detail.is_empty() && (verbose || !ok) {
+                line.push('\n');
+                line.push_str(detail.trim_end());
+            }
+            line
+        }
+        CodeBlockExecuted {
+            ok, output_preview, ..
+        } if verbose || !ok => format!("  {output_preview}"),
+        SteerInjected { text } => format!("↳ Steer injected: {text}"),
+        BackgroundJobStarted { job_id, .. } => format!("  {job_id}: running in the background"),
+        BackgroundJobCompleted {
+            command,
+            exit_code,
+            duration_ms,
+            ..
+        } => format!(
+            "  {}",
+            chicken_view::session::job_row(&command, exit_code, duration_ms)
+        ),
+        HandoffTriggered { .. } => "  Continued in a fresh thread".into(),
+        CompactionStarted { background: false } => "· Compacting context…".into(),
+        Compacted {
+            tokens_before,
+            waited_ms,
+            ..
+        } => {
+            let mut line = format!(
+                "  Context compacted · {} → fresh",
+                chicken_view::format::tokens(tokens_before)
+            );
+            if waited_ms >= 1000 {
+                line.push_str(&format!(
+                    " · waited {}",
+                    chicken_view::format::duration(waited_ms)
+                ));
+            }
+            line
+        }
+        Error { message } => format!("! {message}"),
+        _ => return None,
+    })
+}

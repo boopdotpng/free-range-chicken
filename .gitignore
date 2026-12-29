@@ -1,0 +1,11 @@
+/target
+Cargo.lock
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local Claude Code investigations and scratch session directories
+CLAUDE_COMPACTION.md
+scripts/analysis/claude_lab/
+scripts/analysis/claude_compaction.py
+mp1/

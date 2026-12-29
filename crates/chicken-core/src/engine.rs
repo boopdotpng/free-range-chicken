@@ -1,0 +1,2073 @@
+//! The agent loop: user message -> model -> tools -> model ... until the model stops.
+//!
+//! - Tool calls start as soon as each one finishes streaming. Read-only calls run in parallel
+//!   right away; calls that can change things run one at a time, in the order the model emitted
+//!   them, still overlapping with the rest of the stream.
+//! - Steering: text sent with `EngineHandle::steer` is added at the next tool boundary. If the
+//!   model is about to finish when a steer is queued, the turn continues with it.
+//! - Cancel: `EngineHandle::cancel` stops the stream, kills foreground commands, interrupts the
+//!   JS runtime, and keeps history consistent (every tool call gets an output). Background jobs
+//!   and their notifications survive.
+//! - Background jobs that finish during a turn are reported to the model at the next boundary;
+//!   ones that finish while idle wait in `pending_job_notifications`.
+//! - `handoff(note)` (model) or `Engine::handoff` (user) continues in a fresh session.
+
+use crate::broker::{
+    EngineHooks, JobNotification, JobTable, SubagentReport, SubagentRequest, ToolBroker, clip_shell_output,
+    head_tail_clip, truncate_one_line,
+};
+use crate::profile::{self, ToolMode};
+use crate::repl::CodeRepl;
+use crate::session::{ParentLink, SessionStore};
+use crate::types::{
+    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, ReasoningEffort, ReasoningSummaryMode,
+    TokenUsage, WireToolCall,
+};
+use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
+use crate::handoff::{handoff_message, HandoffFacts, UserWords, COMPACTION_HEADER, HANDOFF_HEADER};
+use crate::workspace::{discover_workspace, git_status_short};
+use anyhow::{Result, anyhow, bail};
+use chicken_mcp::{McpManager, discover_mcp_configs};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+
+const MODEL_RETRIES: u32 = 3;
+
+pub struct EngineOptions {
+    pub cwd: PathBuf,
+    /// Session storage, telemetry and system.md. Inherited by handoffs and subagents.
+    pub home: PathBuf,
+    pub model: Arc<dyn ModelClient>,
+    pub effort: ReasoningEffort,
+    pub summary_mode: ReasoningSummaryMode,
+    pub fast: bool,
+    pub tool_mode: ToolMode,
+    /// Continue an existing session instead of starting a new one.
+    pub resume_session: Option<String>,
+    /// Discover `.mcp.json` from `cwd` and connect. Ignored if `mcp` is given.
+    pub connect_mcp: bool,
+    /// Share an already-connected MCP manager (subagents).
+    pub mcp: Option<Arc<McpManager>>,
+    pub http: reqwest::Client,
+    // --- subagent plumbing ---
+    pub depth: u32,
+    pub initial_history: Option<Vec<HistoryItem>>,
+    pub prompt_cache_key: Option<String>,
+    /// Share the parent's background jobs (subagents).
+    pub job_table: Option<Arc<JobTable>>,
+    /// Set for subagents: links the child's thread to its parent's.
+    pub parent: Option<ParentLink>,
+    /// Set for subagents: where `message("parent", ..)` goes, and the name it's signed with.
+    pub parent_inbox: Option<(mpsc::UnboundedSender<InboxItem>, String)>,
+    /// Automatic compaction thresholds; `None` turns it off (the turn then pauses at the
+    /// ceiling and the user chooses). The default scales with the model's context window.
+    pub compact: Option<profile::CompactAt>,
+    /// Which model to use (from `models::cached_catalog`/`fetch_catalog`).
+    pub model_info: crate::models::ModelInfo,
+}
+
+/// Something addressed to this engine by its subagents.
+#[derive(Debug, Clone)]
+pub enum InboxItem {
+    Message { from: String, text: String },
+    Finished { from: String, text: String, transcript: PathBuf },
+    Failed { from: String, error: String },
+}
+
+impl InboxItem {
+    fn render(&self) -> String {
+        match self {
+            Self::Message { from, text } => format!("[message from {from}]: {text}"),
+            Self::Finished { from, text, transcript } => format!(
+                "[{from} finished]\n{text}\n[subagent transcript: {}]",
+                transcript.display()
+            ),
+            Self::Failed { from, error } => format!("[{from} failed: {error}]"),
+        }
+    }
+}
+
+/// What woke an idle engine: finished background jobs and subagent mail.
+#[derive(Debug, Default)]
+pub struct Wakeup {
+    pub jobs: Vec<JobNotification>,
+    pub inbox: Vec<InboxItem>,
+}
+
+impl Wakeup {
+    /// The text a wakeup turn starts with.
+    pub fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.jobs.is_empty() {
+            parts.push(job_notification_text(&self.jobs));
+        }
+        parts.extend(self.inbox.iter().map(InboxItem::render));
+        parts.join("\n\n")
+    }
+}
+
+impl EngineOptions {
+    pub fn new(cwd: PathBuf, model: Arc<dyn ModelClient>) -> Self {
+        Self {
+            cwd,
+            home: crate::auth::chicken_home(),
+            model,
+            effort: ReasoningEffort::High,
+            summary_mode: ReasoningSummaryMode::Off,
+            fast: false,
+            tool_mode: ToolMode::Hybrid,
+            resume_session: None,
+            connect_mcp: true,
+            mcp: None,
+            http: reqwest::Client::new(),
+            depth: 0,
+            initial_history: None,
+            prompt_cache_key: None,
+            job_table: None,
+            parent: None,
+            parent_inbox: None,
+            compact: Some(profile::CompactAt::default()),
+            model_info: crate::models::ModelInfo::default_model(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnReport {
+    /// The model's last message of the turn (empty if it ended on a tool call or was cancelled).
+    pub final_text: String,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    /// The turn stopped before a request that would pass the context ceiling. Nothing was
+    /// lost; the frontend offers: `ask_for_handoff`, `handoff(note)` or `allow_past_ceiling`.
+    pub context_full: bool,
+}
+
+/// A summary of `history[..covered]`, being written or ready. Stale once `epoch` changes
+/// (a handoff or compaction replaced the history it covers).
+enum Compactor {
+    Running {
+        epoch: u64,
+        covered: usize,
+        task: tokio::task::JoinHandle<Result<HistoryItem>>,
+    },
+    Ready {
+        epoch: u64,
+        covered: usize,
+        item: HistoryItem,
+    },
+}
+
+impl Compactor {
+    fn epoch(&self) -> u64 {
+        match self {
+            Compactor::Running { epoch, .. } | Compactor::Ready { epoch, .. } => *epoch,
+        }
+    }
+}
+
+enum Rollover {
+    Handoff { note: String, by_model: bool },
+    Compaction { item: HistoryItem, covered: usize, waited_ms: u64 },
+}
+
+/// Asks the model for a compaction of `history` (one request with a trigger item appended).
+async fn compact_history(
+    model: Arc<dyn ModelClient>,
+    cfg: RequestConfig,
+    mut history: Vec<HistoryItem>,
+) -> Result<HistoryItem> {
+    history.push(HistoryItem::CompactionTrigger);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let out = model.stream_turn(&cfg, &history, tx, cancel_rx).await?;
+    out.items
+        .into_iter()
+        .find(|i| matches!(i, HistoryItem::Compaction { .. }))
+        .ok_or_else(|| anyhow!("the compaction request returned no compaction item"))
+}
+
+/// Whether requests may go past `profile::CONTEXT_CEILING` (billed at 2x past it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PastCeiling {
+    No,
+    ThisTurn,
+    UntilHandoff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub effort: ReasoningEffort,
+    pub summary_mode: ReasoningSummaryMode,
+    pub fast: bool,
+    pub tool_mode: ToolMode,
+}
+
+#[derive(Default)]
+struct TurnInput {
+    running: bool,
+    steers: Vec<String>,
+}
+
+/// State shared between the engine, its handle and the subagent/handoff hooks.
+struct Shared {
+    input: std::sync::Mutex<TurnInput>,
+    cancel_tx: watch::Sender<bool>,
+    pending_handoff: std::sync::Mutex<Option<String>>,
+    /// Committed history, for forked subagents.
+    history_snapshot: std::sync::Mutex<Vec<HistoryItem>>,
+    settings: std::sync::Mutex<Settings>,
+    /// The model for the next request; changeable at any time, like the effort.
+    model: std::sync::Mutex<crate::models::ModelInfo>,
+    session_id: std::sync::Mutex<String>,
+    /// Subagents by the parent's `Agent` activity ID. They stay until closed or until this
+    /// engine goes away, idle between turns, so they can be messaged to continue.
+    agents: std::sync::Mutex<HashMap<String, AgentEntry>>,
+    agent_seq: AtomicU64,
+    inbox_tx: mpsc::UnboundedSender<InboxItem>,
+}
+
+struct AgentEntry {
+    /// How models address it: `agent-1`, `agent-2`, ... per parent.
+    name: String,
+    handle: EngineHandle,
+    /// Wakes the idle subagent with a new turn. Dropping it ends the subagent.
+    mailbox: mpsc::UnboundedSender<String>,
+    /// Set when the user stopped this subagent alone, so the parent hears why.
+    stopped: Arc<AtomicBool>,
+}
+
+impl AgentEntry {
+    /// Into the running turn at its next step, or as a new turn if it's idle.
+    fn deliver(&self, text: String) {
+        if !self.handle.steer(text.clone()) {
+            let _ = self.mailbox.send(text);
+        }
+    }
+}
+
+/// Cheap, cloneable remote control for a running engine (for the frontend).
+#[derive(Clone)]
+pub struct EngineHandle {
+    shared: Arc<Shared>,
+    broker: Arc<ToolBroker>,
+    repl: Arc<CodeRepl>,
+}
+
+impl EngineHandle {
+    /// Queue without interrupting the current stream or its tools. False means the caller
+    /// still owns the text: the turn closed, was interrupted, or the input was empty.
+    pub fn steer(&self, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let mut input = self.shared.input.lock().unwrap();
+        if !input.running || *self.shared.cancel_tx.borrow() || text.trim().is_empty() {
+            return false;
+        }
+        input.steers.push(text);
+        true
+    }
+
+    /// Queued steers that have not been sent yet (the frontend may let the user edit them).
+    pub fn queued_steers(&self) -> Vec<String> {
+        self.shared.input.lock().unwrap().steers.clone()
+    }
+
+    /// Take back queued steers (e.g. Up arrow to edit before they fire).
+    pub fn take_queued_steers(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.input.lock().unwrap().steers)
+    }
+
+    /// Soft interrupt: stop the current turn. Background jobs keep running.
+    pub fn cancel(&self) {
+        let input = self.shared.input.lock().unwrap();
+        if input.running {
+            self.shared.cancel_tx.send_replace(true);
+            self.repl.interrupt();
+        }
+    }
+
+    /// Hard interrupt: also kill background jobs.
+    pub async fn kill_background_jobs(&self) -> usize {
+        self.broker.kill_all_jobs().await
+    }
+
+    /// Activity IDs of running subagents, nested ones included.
+    pub fn agents(&self) -> Vec<String> {
+        let agents = self.shared.agents.lock().unwrap();
+        let mut out = Vec::new();
+        for (id, a) in agents.iter() {
+            out.push(id.clone());
+            out.extend(a.handle.agents());
+        }
+        out
+    }
+
+    /// Send the user's text to one subagent, at any depth: into its running turn, or as a new
+    /// turn if it's idle. False if there's no such subagent.
+    pub fn steer_agent(&self, activity_id: &str, text: impl Into<String>) -> bool {
+        let text = text.into();
+        self.with_agent(activity_id, |a| a.deliver(text)).is_some()
+    }
+
+    /// Stop one subagent's running turn; the parent goes on and is told the user stopped it.
+    /// The subagent stays and can be messaged again.
+    pub fn stop_agent(&self, activity_id: &str) -> bool {
+        self.with_agent(activity_id, |a| {
+            if a.handle.is_running() {
+                a.stopped.store(true, Ordering::SeqCst);
+                a.handle.cancel();
+            }
+        })
+        .is_some()
+    }
+
+    /// Stop a subagent for good: its running turn is cancelled and it can't be messaged again.
+    /// Its background jobs carry on and report to the parent.
+    pub fn close_agent(&self, activity_id: &str) -> bool {
+        let Some(owner) = self.agent_owner(activity_id) else {
+            return false;
+        };
+        let Some(a) = owner.agents.lock().unwrap().remove(activity_id) else {
+            return false;
+        };
+        a.stopped.store(true, Ordering::SeqCst);
+        a.handle.cancel();
+        true
+    }
+
+    /// Whether a subagent is in a turn right now (false when idle or unknown).
+    pub fn agent_running(&self, activity_id: &str) -> bool {
+        self.with_agent(activity_id, |a| a.handle.is_running())
+            .unwrap_or(false)
+    }
+
+    fn with_agent<T>(&self, id: &str, f: impl FnOnce(&mut AgentEntry) -> T) -> Option<T> {
+        let owner = self.agent_owner(id)?;
+        let mut agents = owner.agents.lock().unwrap();
+        agents.get_mut(id).map(f)
+    }
+
+    /// The engine whose registry holds `id`: this one or a descendant.
+    fn agent_owner(&self, id: &str) -> Option<Arc<Shared>> {
+        let children: Vec<EngineHandle> = {
+            let agents = self.shared.agents.lock().unwrap();
+            if agents.contains_key(id) {
+                return Some(self.shared.clone());
+            }
+            agents.values().map(|a| a.handle.clone()).collect()
+        };
+        children.iter().find_map(|c| c.agent_owner(id))
+    }
+
+    /// The current thread ID (it changes on handoff).
+    pub fn session_id(&self) -> String {
+        self.shared.session_id.lock().unwrap().clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.shared.input.lock().unwrap().running
+    }
+
+    pub fn settings(&self) -> Settings {
+        *self.shared.settings.lock().unwrap()
+    }
+
+    /// Takes effect at the next model call.
+    pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.shared.settings.lock().unwrap());
+    }
+
+    /// The model the next request will use.
+    pub fn model(&self) -> crate::models::ModelInfo {
+        self.shared.model.lock().unwrap().clone()
+    }
+
+    /// Switch models; takes effect at the next request (reported by `ModelApplied`). The
+    /// effort is moved to the nearest level the new model supports.
+    pub fn set_model(&self, info: crate::models::ModelInfo) {
+        let mut s = self.shared.settings.lock().unwrap();
+        s.effort = info.clamp_effort(s.effort);
+        *self.shared.model.lock().unwrap() = info;
+    }
+}
+
+pub struct Engine {
+    cwd: PathBuf,
+    home: PathBuf,
+    model: Arc<dyn ModelClient>,
+    _writer: std::fs::File,
+    parent: Option<ParentLink>,
+    session: Arc<Mutex<SessionStore>>,
+    broker: Arc<ToolBroker>,
+    repl: Arc<CodeRepl>,
+    mcp: Arc<McpManager>,
+    history: Vec<HistoryItem>,
+    shared: Arc<Shared>,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
+    job_rx: mpsc::UnboundedReceiver<JobNotification>,
+    pending_jobs: Vec<JobNotification>,
+    inbox_rx: mpsc::UnboundedReceiver<InboxItem>,
+    pending_inbox: Vec<InboxItem>,
+    prompt_cache_key: Option<String>,
+    /// Fixed for the session so the tool list (part of the cached prefix) never changes.
+    has_mcp: bool,
+    /// Settings sent with the last request, to report when a change takes effect.
+    applied: Option<Settings>,
+    model_calls: u64,
+    last_usage: TokenUsage,
+    /// History length when the last request went out; items after it are not yet counted in
+    /// `last_usage`.
+    sent_len: usize,
+    past_ceiling: PastCeiling,
+    /// Set by wake turns, whose text is the harness's, not the user's.
+    next_turn_is_wake: bool,
+    compact: Option<profile::CompactAt>,
+    /// The slug the last request used, to notice a switch.
+    applied_model: Option<String>,
+    compactor: Option<Compactor>,
+    /// Bumped whenever the history is replaced; invalidates summaries of the old one.
+    epoch: u64,
+    /// Breaker: compactions in the current turn.
+    compactions_this_turn: u32,
+}
+
+impl Engine {
+    pub async fn new(
+        opts: EngineOptions,
+    ) -> Result<(Engine, EngineHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let session = SessionStore::open(
+            &opts.home,
+            opts.resume_session.as_deref(),
+            &opts.cwd,
+            &opts.model_info.slug,
+            opts.parent.as_ref(),
+        )?;
+        let writer = session.claim_writer()?;
+
+        let mcp = match opts.mcp.clone() {
+            Some(m) => m,
+            None => {
+                let m = Arc::new(McpManager::new(opts.http.clone(), session.logs_dir.clone()));
+                if opts.connect_mcp {
+                    let configs = discover_mcp_configs(&opts.cwd);
+                    if !configs.is_empty() {
+                        let (_, errors) = m.connect_all(configs).await;
+                        for (name, err) in errors {
+                            let _ = events_tx.send(AgentEvent::Error {
+                                message: format!("MCP server {name} failed to start: {err}"),
+                            });
+                        }
+                    }
+                }
+                m
+            }
+        };
+
+        let resumed = opts.resume_session.is_some();
+        let history = if resumed {
+            session.load_history()?
+        } else if let Some(h) = opts.initial_history.clone() {
+            h
+        } else {
+            base_history(&opts.cwd, &opts.home, &mcp).await
+        };
+            if !resumed {
+            for item in &history {
+                session.append_history(item)?;
+            }
+        }
+
+        let session_id = session.session_id.clone();
+        let session = Arc::new(Mutex::new(session));
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
+        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        let mut broker = ToolBroker::new(
+            opts.cwd.clone(),
+            session.clone(),
+            mcp.clone(),
+            events_tx.clone(),
+            job_tx.clone(),
+        );
+        if let Some(table) = opts.job_table.clone() {
+            broker = broker.with_job_table(table);
+        }
+        let broker = Arc::new(broker);
+        let repl = Arc::new(CodeRepl::spawn(broker.clone()));
+
+        let shared = Arc::new(Shared {
+            input: std::sync::Mutex::default(),
+            cancel_tx: watch::channel(false).0,
+            pending_handoff: std::sync::Mutex::new(None),
+            history_snapshot: std::sync::Mutex::new(history.clone()),
+            model: std::sync::Mutex::new(opts.model_info.clone()),
+            settings: std::sync::Mutex::new(Settings {
+                effort: opts.effort,
+                summary_mode: opts.summary_mode,
+                fast: opts.fast,
+                tool_mode: opts.tool_mode,
+            }),
+            session_id: std::sync::Mutex::new(session_id),
+            agents: std::sync::Mutex::default(),
+            agent_seq: AtomicU64::new(1),
+            inbox_tx,
+        });
+
+        broker
+            .set_hooks(Arc::new(Hooks {
+                shared: Arc::downgrade(&shared),
+                model: opts.model.clone(),
+                cwd: opts.cwd.clone(),
+                home: opts.home.clone(),
+                mcp: mcp.clone(),
+                http: opts.http.clone(),
+                depth: opts.depth,
+                events_tx: events_tx.clone(),
+                job_tx,
+                job_table: broker.job_table(),
+                parent_inbox: opts.parent_inbox.clone(),
+            }))
+            .await;
+
+        let has_mcp = !mcp.list_summaries().await.is_empty();
+        let handle = EngineHandle {
+            shared: shared.clone(),
+            broker: broker.clone(),
+            repl: repl.clone(),
+        };
+        let engine = Engine {
+            cwd: opts.cwd,
+            home: opts.home,
+            model: opts.model,
+            _writer: writer,
+            parent: opts.parent.clone(),
+            session,
+            broker,
+            repl,
+            mcp,
+            history,
+            shared,
+            events_tx,
+            job_rx,
+            pending_jobs: Vec::new(),
+            inbox_rx,
+            pending_inbox: Vec::new(),
+            prompt_cache_key: opts.prompt_cache_key,
+            has_mcp,
+            applied: None,
+            model_calls: 0,
+            last_usage: TokenUsage::default(),
+            sent_len: 0,
+            past_ceiling: PastCeiling::No,
+            next_turn_is_wake: false,
+            compact: opts.compact,
+            applied_model: None,
+            compactor: None,
+            epoch: 0,
+            compactions_this_turn: 0,
+        };
+        Ok((engine, handle, events_rx))
+    }
+
+    pub fn history(&self) -> &[HistoryItem] {
+        &self.history
+    }
+
+    pub async fn session_id(&self) -> String {
+        self.session.lock().await.session_id.clone()
+    }
+
+    pub async fn session_dir(&self) -> PathBuf {
+        self.session.lock().await.session_dir.clone()
+    }
+
+    pub async fn transcript_path(&self) -> PathBuf {
+        self.session.lock().await.transcript_path.clone()
+    }
+
+    /// Tokens in context after the last model call.
+    pub fn context_tokens(&self) -> u64 {
+        self.last_usage.input_tokens + self.last_usage.output_tokens
+    }
+
+    pub fn last_usage(&self) -> &TokenUsage {
+        &self.last_usage
+    }
+
+
+    pub async fn mcp_servers(&self) -> Vec<String> {
+        self.mcp
+            .list_summaries()
+            .await
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    pub async fn telemetry_report(&self) -> Result<String> {
+        self.session.lock().await.query_context_rot_stats()
+    }
+
+    pub async fn running_jobs(&self) -> usize {
+        self.broker.running_jobs().await
+    }
+
+    fn take_wakeup(&mut self) -> Wakeup {
+        while let Ok(m) = self.inbox_rx.try_recv() {
+            self.pending_inbox.push(m);
+        }
+        Wakeup {
+            jobs: self.pending_job_notifications(),
+            inbox: std::mem::take(&mut self.pending_inbox),
+        }
+    }
+
+    /// Waits until a background job finishes or a subagent sends something, then returns all
+    /// of it. An idle frontend selects on this and passes the result to `run_wakeup_turn`, so
+    /// the model wakes up instead of polling. Cancel-safe.
+    pub async fn next_wakeup(&mut self) -> Wakeup {
+        if self.pending_jobs.is_empty() && self.pending_inbox.is_empty() {
+            tokio::select! {
+                Some(j) = self.job_rx.recv() => self.pending_jobs.push(j),
+                Some(m) = self.inbox_rx.recv() => self.pending_inbox.push(m),
+                else => std::future::pending::<()>().await,
+            }
+        }
+        self.take_wakeup()
+    }
+
+    /// Start a turn whose input is what woke the engine.
+    pub async fn run_wakeup_turn(&mut self, wake: &Wakeup) -> Result<TurnReport> {
+        self.next_turn_is_wake = true;
+        self.run_turn(&wake.text(), Vec::new()).await
+    }
+
+    /// Waits until a background job finishes, then returns every unreported completion. An idle
+    /// frontend selects on this and passes the result to `run_job_turn`, so the model wakes up
+    /// when a command exits instead of polling. Cancel-safe.
+    pub async fn next_job_completions(&mut self) -> Vec<JobNotification> {
+        if self.pending_jobs.is_empty() {
+            match self.job_rx.recv().await {
+                Some(j) => self.pending_jobs.push(j),
+                // Unreachable while the broker lives; never resolve rather than spin.
+                None => std::future::pending().await,
+            }
+        }
+        self.pending_job_notifications()
+    }
+
+    /// Start a turn whose input is the completion of background jobs.
+    pub async fn run_job_turn(&mut self, jobs: &[JobNotification]) -> Result<TurnReport> {
+        self.next_turn_is_wake = true;
+        self.run_turn(&job_notification_text(jobs), Vec::new()).await
+    }
+
+    /// Background jobs that finished while no turn was running. The frontend can show them
+    /// and start a turn with `job_notification_text`.
+    pub fn pending_job_notifications(&mut self) -> Vec<JobNotification> {
+        while let Ok(j) = self.job_rx.try_recv() {
+            self.pending_jobs.push(j);
+        }
+        std::mem::take(&mut self.pending_jobs)
+    }
+
+    /// Give jobs this engine started, and completions it hasn't reported, to `to`. Used when a
+    /// subagent finishes while its background jobs are still running.
+    async fn hand_over_jobs(&mut self, to: &mpsc::UnboundedSender<JobNotification>) -> usize {
+        // Redirect first, then drain: anything sent before the redirect is already queued here.
+        let running = self.broker.hand_over_jobs(to).await;
+        for j in self.pending_job_notifications() {
+            let _ = to.send(j);
+        }
+        running
+    }
+
+    /// User-initiated handoff: continue in a fresh context with `note`.
+    pub async fn handoff(&mut self, note: &str) -> Result<()> {
+        self.roll_over(Rollover::Handoff { note: note.to_string(), by_model: false })
+            .await
+    }
+
+    /// The user's choice at the ceiling: one more turn past it, asking the model to hand off.
+    pub async fn ask_for_handoff(&mut self) -> Result<TurnReport> {
+        self.past_ceiling = PastCeiling::ThisTurn;
+        self.next_turn_is_wake = true;
+        let text = format!(
+            "[context: {}k of {}k tokens. The user asks you to call handoff(note) now, with what a fresh context needs to continue.]",
+            self.estimated_next_input() / 1000,
+            self.ceiling() / 1000
+        );
+        self.run_turn(&text, Vec::new()).await
+    }
+
+    /// The user's choice at the ceiling: keep going past it, at 2x cost, until the next handoff.
+    pub fn allow_past_ceiling(&mut self) {
+        self.past_ceiling = PastCeiling::UntilHandoff;
+    }
+
+    /// Tokens the next request would send: the last request's total plus everything added
+    /// since. Counted before sending, so one huge tool output can't slip past the ceiling.
+    pub fn estimated_next_input(&self) -> u64 {
+        let added: u64 = self.history[self.sent_len.min(self.history.len())..]
+            .iter()
+            .map(approx_tokens)
+            .sum();
+        self.context_tokens() + added
+    }
+
+    /// The context ceiling for the current model.
+    pub fn ceiling(&self) -> u64 {
+        self.shared.model.lock().unwrap().context_window
+    }
+
+    /// Compaction thresholds for the current model: the defaults scale with its window.
+    fn compact_at(&self) -> Option<profile::CompactAt> {
+        let at = self.compact?;
+        let default = profile::CompactAt::default();
+        let is_default = at.start == default.start && at.swap == default.swap;
+        Some(if is_default { profile::CompactAt::for_window(self.ceiling()) } else { at })
+    }
+
+    fn request_config(&mut self) -> RequestConfig {
+        let model = self.shared.model.lock().unwrap().clone();
+        if self.applied_model.as_deref() != Some(model.slug.as_str()) {
+            if self.applied_model.is_some() {
+                // Encrypted reasoning belongs to the model that wrote it.
+                self.history.retain(|i| !matches!(i, HistoryItem::Reasoning { .. }));
+            }
+            self.emit(AgentEvent::ModelApplied {
+                model: model.slug.clone(),
+                context_window: model.context_window,
+            });
+            self.applied_model = Some(model.slug);
+        }
+        let s = *self.shared.settings.lock().unwrap();
+        if self.applied != Some(s) {
+            self.applied = Some(s);
+            self.emit(AgentEvent::SettingsApplied {
+                effort: s.effort,
+                summary_mode: s.summary_mode,
+                fast: s.fast,
+            });
+        }
+        self.build_config()
+    }
+
+    /// The request configuration, without reporting settings as applied.
+    fn build_config(&self) -> RequestConfig {
+        let s = *self.shared.settings.lock().unwrap();
+        let session_id = self
+            .prompt_cache_key
+            .clone()
+            .unwrap_or_else(|| self.shared.session_id.lock().unwrap().clone());
+        RequestConfig {
+            model: self.shared.model.lock().unwrap().slug.clone(),
+            effort: s.effort,
+            summary_mode: s.summary_mode,
+            fast_tier: s.fast,
+            session_id,
+            tools: profile::tool_definitions(s.tool_mode, self.has_mcp),
+        }
+    }
+
+    async fn push(&mut self, item: HistoryItem) {
+        if let Err(e) = self.session.lock().await.append_history(&item) {
+            tracing::warn!("failed to persist history item: {e}");
+        }
+        self.history.push(item);
+    }
+
+    fn emit(&self, ev: AgentEvent) {
+        let _ = self.events_tx.send(ev);
+    }
+
+    fn take_steers_or_finish(&self, continuing: bool) -> Vec<String> {
+        // No steer may slip between the final queue check and closing the turn.
+        let mut input = self.shared.input.lock().unwrap();
+        if !continuing && input.steers.is_empty() {
+            input.running = false;
+        }
+        std::mem::take(&mut input.steers)
+    }
+
+    /// Run one user turn to completion (or cancel).
+    pub async fn run_turn(
+        &mut self,
+        text: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<TurnReport> {
+        self.run_turn_media(text, images, Vec::new()).await
+    }
+
+    /// Like `run_turn`, with recorded voice notes attached to the user message.
+    pub async fn run_turn_media(
+        &mut self,
+        text: &str,
+        images: Vec<ImageAttachment>,
+        audio: Vec<AudioAttachment>,
+    ) -> Result<TurnReport> {
+        // Between model calls there may be no watchers. `send` would lose the reset.
+        self.shared.cancel_tx.send_replace(false);
+        self.shared.input.lock().unwrap().running = true;
+        let started = Instant::now();
+        let res = self.run_turn_inner(text, images, audio).await;
+        if matches!(&res, Ok((_, false, false))) {
+            self.maybe_compact(true).await;
+        }
+        self.shared.input.lock().unwrap().running = false;
+        self.shared.pending_handoff.lock().unwrap().take();
+        if self.past_ceiling == PastCeiling::ThisTurn {
+            self.past_ceiling = PastCeiling::No;
+        }
+        if let Err(e) = &res {
+            self.emit(AgentEvent::Error {
+                message: format!("{e:#}"),
+            });
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let summary = self.broker.stats.summary();
+        self.emit(AgentEvent::TurnFinished {
+            elapsed_ms,
+            summary: summary.clone(),
+            cancelled: matches!(&res, Ok((_, true, _))),
+        });
+        res.map(|(final_text, cancelled, context_full)| TurnReport {
+            final_text,
+            cancelled,
+            elapsed_ms,
+            summary,
+            context_full,
+        })
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        text: &str,
+        images: Vec<ImageAttachment>,
+        audio: Vec<AudioAttachment>,
+    ) -> Result<(String, bool, bool)> {
+        self.broker.stats.reset();
+        self.compactions_this_turn = 0;
+        if !std::mem::take(&mut self.next_turn_is_wake) {
+            self.record_user_words(text).await;
+        }
+        self.push(HistoryItem::User {
+            text: text.to_string(),
+            images,
+            audio,
+        })
+        .await;
+        self.emit(AgentEvent::TurnStarted {
+            turn_id: self.model_calls + 1,
+        });
+
+        let mut final_text: String;
+        let mut cancelled: bool;
+
+        loop {
+            self.maybe_compact(false).await;
+            let estimate = self.estimated_next_input();
+            if estimate >= self.ceiling() && self.past_ceiling == PastCeiling::No {
+                self.emit(AgentEvent::ContextFull {
+                    estimated_tokens: estimate,
+                    ceiling: self.ceiling(),
+                });
+                return Ok((String::new(), false, true));
+            }
+
+            self.sent_len = self.history.len();
+            self.model_calls += 1;
+            self.broker.begin_turn(self.model_calls);
+            *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+            let call_started = Instant::now();
+
+            let (out, results) = self.model_call_with_tools().await?;
+            let wall_ms = call_started.elapsed().as_millis() as u64;
+            // The user may interrupt after the stream finished, while tools were running.
+            cancelled = out.cancelled || *self.shared.cancel_tx.borrow();
+
+            // Telemetry for every model call, including cancelled ones.
+            {
+                let s = *self.shared.settings.lock().unwrap();
+                let session = self.session.lock().await;
+                let model = self.shared.model.lock().unwrap().slug.clone();
+                let _ = session.record_turn_telemetry(
+                    &model,
+                    s.effort.as_wire(),
+                    &out.usage,
+                    self.broker.tool_calls_this_turn.load(Ordering::SeqCst),
+                    self.broker.tool_errors_this_turn.load(Ordering::SeqCst),
+                    self.broker.duplicate_reads_this_turn.load(Ordering::SeqCst),
+                    wall_ms,
+                    cancelled,
+                );
+            }
+            if !out.cancelled {
+                self.last_usage = out.usage.clone();
+                self.emit(AgentEvent::UsageUpdated {
+                    usage: out.usage.clone(),
+                    cache_drop_warning: out.cache_drop_warning.clone(),
+                });
+            }
+
+            final_text = out
+                .items
+                .iter()
+                .rev()
+                .find_map(|i| match i {
+                    HistoryItem::AssistantMessage { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            let had_tool_calls = !results.is_empty();
+            for item in out.items {
+                self.push(item).await;
+            }
+            let n_results = results.len();
+            for (idx, (call_id, is_custom, mut result)) in results.into_iter().enumerate() {
+                if idx + 1 == n_results {
+                    let transcript = self.session.lock().await.transcript_path.clone();
+                    if let Some(hint) = profile::context_hint(self.context_tokens(), self.ceiling(), &transcript) {
+                        result.output.push_str("\n\n");
+                        result.output.push_str(&hint);
+                    }
+                }
+                self.push(HistoryItem::ToolOutput {
+                    call_id,
+                    is_custom,
+                    output: result.output,
+                    images: result.images,
+                })
+                .await;
+            }
+
+            if cancelled {
+                self.push(HistoryItem::User {
+                    text: "[The user interrupted this turn.]".into(),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                })
+                .await;
+                final_text.clear();
+                break;
+            }
+
+            let handoff_note = self.shared.pending_handoff.lock().unwrap().take();
+            let continuing = had_tool_calls || handoff_note.is_some();
+            if let Some(note) = handoff_note {
+                self.roll_over(Rollover::Handoff { note, by_model: true }).await?;
+            }
+
+            if had_tool_calls {
+                // Jobs that finished meanwhile go to the model now.
+                // So do finished jobs and subagent mail.
+                let wake = self.take_wakeup();
+                if !wake.jobs.is_empty() || !wake.inbox.is_empty() {
+                    self.push(HistoryItem::User {
+                        text: wake.text(),
+                        images: Vec::new(),
+                        audio: Vec::new(),
+                    })
+                    .await;
+                }
+            }
+
+            let steers = self.take_steers_or_finish(continuing);
+            for steer in &steers {
+                self.record_user_words(steer).await;
+            }
+            if !steers.is_empty() {
+                let text = steers.join("\n\n");
+                self.push(HistoryItem::User {
+                    text: text.clone(),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                })
+                .await;
+                self.emit(AgentEvent::SteerInjected { text });
+            } else if !continuing {
+                break;
+            }
+        }
+
+        Ok((final_text, cancelled, false))
+    }
+
+    async fn record_user_words(&self, text: &str) {
+        let words = UserWords {
+            time: chrono::Local::now().format("%H:%M").to_string(),
+            text: text.to_string(),
+        };
+        let _ = self.session.lock().await.record_user_words(&words);
+    }
+
+    /// One model call with overlapping tool execution, plus retries for failures that happen
+    /// before anything was streamed.
+    async fn model_call_with_tools(
+        &mut self,
+    ) -> Result<(TurnOutput, Vec<(String, bool, ToolResult)>)> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (res, streamed_anything) = self.model_call_once().await;
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e) if !streamed_anything && attempt <= MODEL_RETRIES && is_retryable(&e) => {
+                    let wait = Duration::from_millis(1000 * (1 << (attempt - 1)));
+                    self.emit(AgentEvent::Error {
+                        message: format!(
+                            "model request failed ({}); retrying in {}s",
+                            truncate_one_line(&format!("{e:#}"), 160),
+                            wait.as_secs()
+                        ),
+                    });
+                    let mut cancel_rx = self.shared.cancel_tx.subscribe();
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = cancel_rx.wait_for(|c| *c) => {
+                            return Ok((TurnOutput::cancelled(Vec::new()), Vec::new()));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn model_call_once(
+        &mut self,
+    ) -> (Result<(TurnOutput, Vec<(String, bool, ToolResult)>)>, bool) {
+        let cfg = self.request_config();
+        self.emit(AgentEvent::ModelRequestStarted {
+            model_call: self.model_calls,
+        });
+        let exec = ToolExec {
+            broker: self.broker.clone(),
+            repl: self.repl.clone(),
+            cancel: self.shared.cancel_tx.subscribe(),
+            generation: self.broker.cancel_gen(),
+        };
+        let (wtx, mut wrx) = mpsc::unbounded_channel::<WireEvent>();
+        let cancel_rx = self.shared.cancel_tx.subscribe();
+        let model = self.model.clone();
+        let history = &self.history;
+        let events_tx = self.events_tx.clone();
+
+        let stream = async move { model.stream_turn(&cfg, history, wtx, cancel_rx).await };
+
+        let (seq_tx, mut seq_rx) =
+            mpsc::unbounded_channel::<(WireToolCall, oneshot::Sender<ToolResult>)>();
+        let worker = tokio::spawn(async move {
+            let mut running = tokio::task::JoinSet::new();
+            let mut group = None;
+            while let Some((tc, tx)) = seq_rx.recv().await {
+                let g = profile::concurrency_group(&tc.name);
+                // A call outside the running group is a barrier, including backfilled calls.
+                if g.is_none() || g != group {
+                    while running.join_next().await.is_some() {}
+                }
+                group = g;
+                if g.is_some() {
+                    let exec = exec.clone();
+                    running.spawn(async move {
+                        let _ = tx.send(exec.run(tc).await);
+                    });
+                } else {
+                    let _ = tx.send(exec.run(tc).await);
+                }
+            }
+            while running.join_next().await.is_some() {}
+        });
+        let dispatch = async {
+            let mut streamed_anything = false;
+            let mut pending = Vec::new();
+            let mut dispatched = HashSet::new();
+            let mut item_to_call: HashMap<String, String> = HashMap::new();
+
+            while let Some(ev) = wrx.recv().await {
+                match ev {
+                    WireEvent::ReasoningStarted { item_id } => {
+                        let _ = events_tx.send(AgentEvent::ReasoningStarted { item_id });
+                    }
+                    WireEvent::ReasoningDone { item_id } => {
+                        let _ = events_tx.send(AgentEvent::ReasoningDone { item_id });
+                    }
+                    WireEvent::ReasoningSummaryDelta { item_id, delta } => {
+                        streamed_anything = true;
+                        let _ =
+                            events_tx.send(AgentEvent::ReasoningSummaryDelta { item_id, delta });
+                    }
+                    WireEvent::ReasoningSummaryDone { item_id, full } => {
+                        let _ = events_tx.send(AgentEvent::ReasoningSummaryDone { item_id, full });
+                    }
+                    WireEvent::TextDelta { phase, delta, .. } => {
+                        streamed_anything = true;
+                        let _ = events_tx.send(AgentEvent::TextDelta { phase, delta });
+                    }
+                    WireEvent::TextDone { phase, full, .. } => {
+                        let _ = events_tx.send(AgentEvent::TextDone { phase, full });
+                    }
+                    WireEvent::ToolCallStarted {
+                        id, call_id, name, ..
+                    } => {
+                        streamed_anything = true;
+                        item_to_call.insert(id, call_id.clone());
+                        let _ = events_tx.send(AgentEvent::ToolCallStarted { call_id, name });
+                    }
+                    WireEvent::ToolCallArgsDelta { item_id, delta } => {
+                        let call_id = item_to_call.get(&item_id).cloned().unwrap_or(item_id);
+                        let _ = events_tx.send(AgentEvent::ToolInputDelta { call_id, delta });
+                    }
+                    WireEvent::ToolCallReady(tc) => {
+                        streamed_anything = true;
+                        if dispatched.insert(tc.call_id.clone()) {
+                            pending.push(schedule(&seq_tx, tc));
+                        }
+                    }
+                    WireEvent::Completed { .. } => {}
+                }
+            }
+            (pending, dispatched, streamed_anything)
+        };
+
+        let (out, (mut pending, mut dispatched, streamed_anything)) =
+            tokio::join!(stream, dispatch);
+
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                drop(seq_tx);
+                // The response is lost, but tools may already have run: wait for them and tell
+                // the model what happened so history matches reality.
+                if !pending.is_empty() {
+                    let mut lines = Vec::new();
+                    for p in pending {
+                        let r =
+                            p.rx.await
+                                .unwrap_or_else(|_| ToolResult::error("tool task failed"));
+                        lines.push(format!(
+                            "- {}({}) -> {}",
+                            p.name,
+                            truncate_one_line(&p.arguments, 120),
+                            truncate_one_line(&r.output, 200)
+                        ));
+                    }
+                    let _ = worker.await;
+                    self.push(HistoryItem::User {
+                        text: format!(
+                            "[The previous response failed mid-stream ({}). These tool calls had already run:\n{}]",
+                            truncate_one_line(&format!("{e:#}"), 200),
+                            lines.join("\n")
+                        ),
+                        images: Vec::new(),
+                        audio: Vec::new(),
+                    })
+                    .await;
+                }
+                return (Err(e), streamed_anything);
+            }
+        };
+
+        // Any tool call in the final items that never got a ready event (e.g. backfilled from
+        // response.completed) still has to run, unless the turn was cancelled.
+        for item in &out.items {
+            if let HistoryItem::ToolCall {
+                id,
+                call_id,
+                name,
+                is_custom,
+                arguments,
+            } = item
+            {
+                if !dispatched.insert(call_id.clone()) {
+                    continue;
+                }
+                let tc = WireToolCall {
+                    id: id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    is_custom: *is_custom,
+                    arguments: arguments.clone(),
+                };
+                if out.cancelled {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(ToolResult::error("not run: the user interrupted this turn"));
+                    pending.push(PendingCall::new(&tc, rx));
+                } else {
+                    pending.push(schedule(&seq_tx, tc));
+                }
+            }
+        }
+        drop(seq_tx);
+
+        let mut results = Vec::new();
+        for p in pending {
+            let r = if out.cancelled {
+                match tokio::time::timeout(Duration::from_secs(5), p.rx).await {
+                    Ok(Ok(r)) => r,
+                    _ => ToolResult::error("interrupted by user"),
+                }
+            } else {
+                p.rx.await
+                    .unwrap_or_else(|_| ToolResult::error("tool task failed"))
+            };
+            results.push((p.call_id, p.is_custom, r));
+        }
+        if !out.cancelled {
+            let _ = worker.await;
+        }
+        (Ok((out, results)), streamed_anything)
+    }
+
+    /// Automatic compaction, checked before every request (`idle == false`) and after a turn.
+    /// Never fails the turn: if compaction is impossible, the ceiling check decides.
+    async fn maybe_compact(&mut self, idle: bool) {
+        let Some(at) = self.compact_at() else { return };
+        // Collect a finished background summary; drop one made for a replaced history.
+        if let Some(Compactor::Running { task, .. }) = &self.compactor
+            && task.is_finished()
+        {
+            let Some(Compactor::Running { epoch, covered, task }) = self.compactor.take() else {
+                unreachable!()
+            };
+            match task.await {
+                Ok(Ok(item)) => self.compactor = Some(Compactor::Ready { epoch, covered, item }),
+                Ok(Err(e)) => tracing::warn!("background compaction failed: {e:#}"),
+                Err(e) => tracing::warn!("background compaction panicked: {e}"),
+            }
+        }
+        if self.compactor.as_ref().is_some_and(|c| c.epoch() != self.epoch) {
+            if let Some(Compactor::Running { task, .. }) = self.compactor.take() {
+                task.abort();
+            }
+        }
+
+        let estimate = self.estimated_next_input();
+        let swap_at = if idle { at.idle_swap } else { at.swap };
+        if estimate >= swap_at && self.compactions_this_turn < 3 {
+            if idle && !matches!(self.compactor, Some(Compactor::Ready { .. })) {
+                // Never make an idle user wait; just make sure a summary is on its way.
+                if self.compactor.is_none() {
+                    self.start_background_compaction();
+                }
+                return;
+            }
+            let waited = Instant::now();
+            let ready = match self.compactor.take() {
+                Some(Compactor::Ready { covered, item, .. }) => Some((covered, item)),
+                Some(Compactor::Running { covered, task, .. }) => {
+                    self.emit(AgentEvent::CompactionStarted { background: false });
+                    match task.await {
+                        Ok(Ok(item)) => Some((covered, item)),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            let ready = match ready {
+                Some(r) => Some(r),
+                None => {
+                    self.emit(AgentEvent::CompactionStarted { background: false });
+                    let covered = self.history.len();
+                    match compact_history(self.model.fork(), self.build_config(), self.history.clone()).await {
+                        Ok(item) => Some((covered, item)),
+                        Err(e) => {
+                            tracing::warn!("compaction failed: {e:#}");
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some((covered, item)) = ready {
+                let waited_ms = waited.elapsed().as_millis() as u64;
+                match self.roll_over(Rollover::Compaction { item, covered, waited_ms }).await {
+                    Ok(()) => self.compactions_this_turn += 1,
+                    Err(e) => tracing::warn!("could not switch to the compacted context: {e:#}"),
+                }
+            }
+        } else if estimate >= at.start {
+            let stale_tail = match &self.compactor {
+                None => true,
+                Some(Compactor::Ready { covered, .. }) => {
+                    let tail: u64 = self.history[(*covered).min(self.history.len())..]
+                        .iter()
+                        .map(approx_tokens)
+                        .sum();
+                    tail > at.refresh_tail
+                }
+                Some(Compactor::Running { .. }) => false,
+            };
+            if stale_tail {
+                self.start_background_compaction();
+            }
+        }
+    }
+
+    /// Summarize the history as it stands, on a forked client, while the model keeps working.
+    /// Only called between requests, so the snapshot never splits a call from its output.
+    fn start_background_compaction(&mut self) {
+        let model = self.model.fork();
+        let cfg = self.build_config();
+        let snapshot = self.history.clone();
+        self.compactor = Some(Compactor::Running {
+            epoch: self.epoch,
+            covered: snapshot.len(),
+            task: tokio::spawn(compact_history(model, cfg, snapshot)),
+        });
+        self.emit(AgentEvent::CompactionStarted { background: true });
+    }
+
+    /// Replace the history with a fresh context in a new session file: after a handoff (the
+    /// note), or a compaction (the summary item plus everything after its snapshot, verbatim).
+    async fn roll_over(&mut self, how: Rollover) -> Result<()> {
+        let tokens_before = self.estimated_next_input();
+        let (prev_transcript, prev_conversation, mut recent, prev_origin) = {
+            let s = self.session.lock().await;
+            (
+                s.transcript_path.clone(),
+                s.conversation_path.clone(),
+                s.user_words(),
+                s.origin(),
+            )
+        };
+        // The chain's first request: carried from the last rollover, or this context's first.
+        let origin = prev_origin.or_else(|| recent.first().cloned());
+        let tail: Vec<HistoryItem> = match &how {
+            Rollover::Compaction { covered, .. } => self.history[(*covered).min(self.history.len())..]
+                .iter()
+                .filter(|i| !matches!(i, HistoryItem::Reasoning { .. }))
+                .cloned()
+                .collect(),
+            Rollover::Handoff { .. } => Vec::new(),
+        };
+        // Messages already in the verbatim tail need not be repeated in the facts.
+        recent.retain(|w| {
+            !tail.iter().any(|i| matches!(i, HistoryItem::User { text, .. } if *text == w.text))
+        });
+        let mut live = self.broker.running_job_lines().await;
+        for a in self.shared.agents.lock().unwrap().values() {
+            let state = if a.handle.shared.input.lock().unwrap().running { "working" } else { "idle" };
+            live.push(format!("subagent {} · {state}", a.name));
+        }
+        let git = git_status_short(&self.cwd);
+
+        let new_session = SessionStore::open(
+            &self.home,
+            None,
+            &self.cwd,
+            &self.shared.model.lock().unwrap().slug.clone(),
+            self.parent.as_ref(),
+        )?;
+        let writer = new_session.claim_writer()?;
+        let _ = new_session.note_previous_conversation(&prev_conversation);
+        if let Some(o) = &origin {
+            new_session.set_origin(o)?;
+        }
+        let (header, note, by_model) = match &how {
+            Rollover::Handoff { note, by_model } => (HANDOFF_HEADER, Some(note.as_str()), *by_model),
+            Rollover::Compaction { .. } => (COMPACTION_HEADER, None, false),
+        };
+        let facts = handoff_message(&HandoffFacts {
+            header,
+            origin: origin.as_ref(),
+            note,
+            note_by_model: by_model,
+            recent: &recent,
+            live: &live,
+            git_status: git.as_deref(),
+            prev_conversation: &prev_conversation,
+            prev_transcript: &prev_transcript,
+            overflow_dir: &new_session.session_dir.join("handoff"),
+        });
+        let new_id = new_session.session_id.clone();
+        self._writer = writer;
+        *self.session.lock().await = new_session;
+        *self.shared.session_id.lock().unwrap() = new_id.clone();
+        self.prompt_cache_key = None;
+        self.last_usage = TokenUsage::default();
+        self.sent_len = 0;
+        self.past_ceiling = PastCeiling::No;
+        self.epoch += 1;
+        if let Some(Compactor::Running { task, .. }) = self.compactor.take() {
+            task.abort();
+        }
+
+        self.history.clear();
+        for item in base_history(&self.cwd, &self.home, &self.mcp).await {
+            self.push(item).await;
+        }
+        match how {
+            Rollover::Handoff { .. } => {
+                // A handoff is a fresh start: no JS state, no read history.
+                self.repl.reset().await;
+                self.broker.clear_read_cache().await;
+                self.push(HistoryItem::User { text: facts, images: Vec::new(), audio: Vec::new() })
+                    .await;
+                self.emit(AgentEvent::HandoffTriggered {
+                    new_session_id: new_id,
+                    prev_transcript_path: prev_transcript.display().to_string(),
+                });
+            }
+            Rollover::Compaction { item, waited_ms, .. } => {
+                // The same work continues: JS state stays, so the verbatim tail still holds.
+                self.push(item).await;
+                self.push(HistoryItem::User { text: facts, images: Vec::new(), audio: Vec::new() })
+                    .await;
+                for i in tail {
+                    self.push(i).await;
+                }
+                self.emit(AgentEvent::Compacted {
+                    new_session_id: new_id,
+                    prev_transcript_path: prev_transcript.display().to_string(),
+                    waited_ms,
+                    tokens_before,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn base_history(
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    mcp: &McpManager,
+) -> Vec<HistoryItem> {
+    let workspace = discover_workspace(cwd);
+    let manifest = mcp.compact_manifest().await;
+    let system_override = std::fs::read_to_string(home.join("system.md")).ok();
+    let prompt =
+        profile::developer_prompt(cwd, &workspace, &manifest, system_override.as_deref());
+    vec![HistoryItem::Developer { text: prompt }]
+}
+
+/// Rough token count for an item not yet sent: ~4 characters a token, images and audio at
+/// conservative flat rates.
+fn approx_tokens(item: &HistoryItem) -> u64 {
+    let chars = match item {
+        HistoryItem::Developer { text } => text.len(),
+        HistoryItem::AdditionalTools { tools } => serde_json::to_string(tools).map_or(0, |s| s.len()),
+        HistoryItem::User { text, images, audio } => {
+            text.len() + images.len() * 6_000 + audio.iter().map(|a| a.duration_ms as usize).sum::<usize>() / 10
+        }
+        HistoryItem::Reasoning { encrypted_content, summary, .. } => {
+            encrypted_content.as_ref().map_or(0, |e| e.len() / 2) + summary.iter().map(String::len).sum::<usize>()
+        }
+        HistoryItem::AssistantMessage { text, .. } => text.len(),
+        HistoryItem::ToolCall { arguments, .. } => arguments.len() + 40,
+        HistoryItem::ToolOutput { output, images, .. } => output.len() + images.len() * 6_000,
+        // Opaque; replayed compactions bill far fewer tokens than their base64 length.
+        HistoryItem::Compaction { encrypted_content, .. } => encrypted_content.len() / 8,
+        HistoryItem::CompactionTrigger => 0,
+    };
+    (chars / 4) as u64
+}
+
+pub fn job_notification_text(jobs: &[JobNotification]) -> String {
+    let mut out = String::new();
+    for j in jobs {
+        let status = match j.exit_code {
+            Some(c) => format!("exited {c}"),
+            None => "was killed".to_string(),
+        };
+        out.push_str(&format!(
+            "[Background job {} ({}) {} after {:.1}s. Full log: {}]\n{}\n",
+            j.job_id,
+            truncate_one_line(&j.command, 100),
+            status,
+            j.duration_ms as f64 / 1000.0,
+            j.log_path,
+            j.tail.trim_end()
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+fn is_retryable(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_ascii_lowercase();
+    let fatal = [
+        "not logged in",
+        "expired",
+        "401",
+        "403",
+        "invalid_request",
+        "context_length",
+        "context window",
+        "prefix_mismatch",
+        "unsupported",
+    ];
+    !fatal.iter().any(|f| s.contains(f))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool execution
+
+#[derive(Debug, Clone)]
+pub struct ToolResult {
+    pub output: String,
+    pub images: Vec<ImageAttachment>,
+    pub ok: bool,
+}
+
+impl ToolResult {
+    fn ok(output: String) -> Self {
+        Self {
+            output,
+            images: Vec::new(),
+            ok: true,
+        }
+    }
+    fn error(msg: impl Into<String>) -> Self {
+        Self {
+            output: format!("Error: {}", msg.into()),
+            images: Vec::new(),
+            ok: false,
+        }
+    }
+}
+
+struct PendingCall {
+    call_id: String,
+    is_custom: bool,
+    name: String,
+    arguments: String,
+    rx: oneshot::Receiver<ToolResult>,
+}
+
+impl PendingCall {
+    fn new(tc: &WireToolCall, rx: oneshot::Receiver<ToolResult>) -> Self {
+        Self {
+            call_id: tc.call_id.clone(),
+            is_custom: tc.is_custom,
+            name: tc.name.clone(),
+            arguments: tc.arguments.clone(),
+            rx,
+        }
+    }
+}
+
+fn schedule(
+    seq_tx: &mpsc::UnboundedSender<(WireToolCall, oneshot::Sender<ToolResult>)>,
+    tc: WireToolCall,
+) -> PendingCall {
+    let (tx, rx) = oneshot::channel();
+    let pc = PendingCall::new(&tc, rx);
+    let _ = seq_tx.send((tc, tx));
+    pc
+}
+
+#[derive(Clone)]
+struct ToolExec {
+    broker: Arc<ToolBroker>,
+    repl: Arc<CodeRepl>,
+    cancel: watch::Receiver<bool>,
+    generation: u64,
+}
+
+impl ToolExec {
+    async fn run(&self, tc: WireToolCall) -> ToolResult {
+        crate::broker::CALL_ID
+            .scope(tc.call_id.clone(), self.run_call(tc))
+            .await
+    }
+
+    async fn run_call(&self, tc: WireToolCall) -> ToolResult {
+        // Never start a queued call after the user interrupted.
+        if *self.cancel.borrow() || self.broker.cancel_gen() != self.generation {
+            return ToolResult::error("not run: the user interrupted this turn");
+        }
+        let mut r = match tc.name.as_str() {
+            "read" => self.read(&tc).await,
+            "bash" => self.bash(&tc).await,
+            "edit" => self.edit(&tc).await,
+            "agent" => self.agent(&tc).await,
+            "mcp" => self.mcp(&tc).await,
+            "message" => self.message(&tc).await,
+            "handoff" => self.handoff(&tc).await,
+            "code" => self.code(&tc).await,
+            other => ToolResult::error(format!(
+                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, handoff, mcp, code."
+            )),
+        };
+        if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
+            let path = self
+                .broker
+                .session
+                .lock()
+                .await
+                .save_log(&tc.name, &r.output);
+            r.output = format!(
+                "{}\n[output clipped from {} bytes; full output: {}]",
+                head_tail_clip(&r.output, profile::TOOL_OUTPUT_MAX_BYTES),
+                r.output.len(),
+                path.display()
+            );
+        }
+        r
+    }
+
+    async fn read(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return ToolResult::error("read needs a `path`");
+        };
+        let start = args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let end = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        match self
+            .broker
+            .read_file(path, start, end, false, false, false)
+            .await
+        {
+            Ok(rr) => ToolResult {
+                output: rr.text,
+                images: rr.image.into_iter().collect(),
+                ok: true,
+            },
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn bash(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let Some(command) = args.get("command").and_then(Value::as_str) else {
+            return ToolResult::error("bash needs a `command`");
+        };
+        let timeout = args.get("timeout_ms").and_then(Value::as_u64);
+        let cwd = args.get("cwd").and_then(Value::as_str);
+        match self.broker.bash_run(command, cwd, timeout, false).await {
+            Ok(r) => {
+                let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
+                let clipped = r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES;
+                let mut out = match (&r.job_id, r.exit) {
+                    (Some(job), _) => format!(
+                        "Still running after {:.1}s, so it continues in the background as {job}. Its result will arrive when it exits.\n",
+                        r.duration_ms as f64 / 1000.0
+                    ),
+                    (None, Some(code)) => {
+                        format!("exit {code} · {:.1}s\n", r.duration_ms as f64 / 1000.0)
+                    }
+                    (None, None) => format!(
+                        "killed by a signal · {:.1}s\n",
+                        r.duration_ms as f64 / 1000.0
+                    ),
+                };
+                out.push_str(if body.is_empty() {
+                    "(no output)"
+                } else {
+                    &body
+                });
+                if clipped {
+                    out.push_str(&format!("\n[full output: {}]", r.log));
+                }
+                ToolResult {
+                    output: out,
+                    images: Vec::new(),
+                    ok: r.exit.map(|c| c == 0).unwrap_or(r.job_id.is_some()),
+                }
+            }
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn edit(&self, tc: &WireToolCall) -> ToolResult {
+        // Freeform patch text; accept a JSON {"patch": ...} wrapper too.
+        let patch = match serde_json::from_str::<Value>(&tc.arguments) {
+            Ok(v) if v.get("patch").and_then(Value::as_str).is_some() => {
+                v["patch"].as_str().unwrap().to_string()
+            }
+            _ => tc.arguments.clone(),
+        };
+        match self.broker.edit_patch(&patch, false).await {
+            Ok(deltas) => ToolResult::ok(crate::patch::render_receipt(&deltas)),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn agent(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return ToolResult::error("agent needs a `prompt`");
+        };
+        let fork = args.get("fork").and_then(Value::as_bool);
+        let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+        match self
+            .broker
+            .run_subagent(prompt.to_string(), fork, None, background, false)
+            .await
+        {
+            Ok(r) if background => ToolResult::ok(format!(
+                "Started {} in the background. Its report arrives when it finishes. Transcript: {}",
+                r.name,
+                r.transcript.display()
+            )),
+            Ok(r) => ToolResult::ok(format!(
+                "{}\n\n[{} · subagent transcript: {}]",
+                r.text,
+                r.name,
+                r.transcript.display()
+            )),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn message(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let (Some(to), Some(text)) = (
+            args.get("to").and_then(Value::as_str),
+            args.get("text").and_then(Value::as_str),
+        ) else {
+            return ToolResult::error("message needs `to` and `text`");
+        };
+        match self.broker.send_message(to, text.to_string(), false).await {
+            Ok(note) => ToolResult::ok(note),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn handoff(&self, tc: &WireToolCall) -> ToolResult {
+        let note = match parse_args(&tc.arguments) {
+            Ok(a) => a.get("note").and_then(Value::as_str).unwrap_or("").to_string(),
+            Err(e) => return ToolResult::error(e),
+        };
+        match self.broker.trigger_handoff(note, false).await {
+            Ok(msg) => ToolResult::ok(msg),
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn mcp(&self, tc: &WireToolCall) -> ToolResult {
+        let args = match parse_args(&tc.arguments) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::error(e),
+        };
+        let Some(server) = args.get("server").and_then(Value::as_str) else {
+            return ToolResult::error("mcp needs a `server`");
+        };
+        let Some(tool) = args.get("tool").and_then(Value::as_str) else {
+            return match self.broker.mcp.describe_server(server).await {
+                Ok(text) => ToolResult::ok(text),
+                Err(e) => ToolResult::error(format!("{e:#}")),
+            };
+        };
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+        match self.broker.mcp_call(server, tool, arguments, false).await {
+            Ok((output, images, ok)) => ToolResult { output, images, ok },
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+
+    async fn code(&self, tc: &WireToolCall) -> ToolResult {
+        // Freeform JS; accept a JSON {"code": ...} wrapper too.
+        let code = match serde_json::from_str::<Value>(&tc.arguments) {
+            Ok(v) if v.get("code").and_then(Value::as_str).is_some() => {
+                v["code"].as_str().unwrap().to_string()
+            }
+            _ => tc.arguments.clone(),
+        };
+        match self.repl.eval_at(code, self.generation).await {
+            Ok(o) => ToolResult {
+                output: o.output,
+                images: o.images,
+                ok: o.ok,
+            },
+            Err(e) => ToolResult::error(format!("{e:#}")),
+        }
+    }
+}
+
+fn parse_args(raw: &str) -> std::result::Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    serde_json::from_str(raw).map_err(|e| {
+        format!(
+            "arguments are not valid JSON ({e}): {}",
+            truncate_one_line(raw, 200)
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subagents and handoff
+
+struct Hooks {
+    shared: Weak<Shared>,
+    model: Arc<dyn ModelClient>,
+    cwd: PathBuf,
+    home: PathBuf,
+    mcp: Arc<McpManager>,
+    http: reqwest::Client,
+    depth: u32,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
+    job_tx: mpsc::UnboundedSender<JobNotification>,
+    job_table: Arc<JobTable>,
+    parent_inbox: Option<(mpsc::UnboundedSender<InboxItem>, String)>,
+}
+
+#[async_trait::async_trait]
+impl EngineHooks for Hooks {
+    async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport> {
+        let SubagentRequest {
+            prompt,
+            fork,
+            effort,
+            background,
+            activity_id,
+            cancelled,
+            ..
+        } = req;
+        if self.depth >= profile::MAX_SUBAGENT_DEPTH {
+            bail!(
+                "subagents can only be nested {} levels deep",
+                profile::MAX_SUBAGENT_DEPTH
+            );
+        }
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| anyhow!("parent engine is gone"))?;
+        let settings = *shared.settings.lock().unwrap();
+        let fork = fork.unwrap_or(true);
+
+        let mut opts = EngineOptions::new(self.cwd.clone(), self.model.fork());
+        opts.home = self.home.clone();
+        opts.effort = effort
+            .as_deref()
+            .and_then(ReasoningEffort::from_str_loose)
+            .unwrap_or(settings.effort);
+        opts.summary_mode = ReasoningSummaryMode::Off;
+        opts.fast = settings.fast;
+        opts.model_info = shared.model.lock().unwrap().clone();
+        opts.tool_mode = settings.tool_mode;
+        opts.mcp = Some(self.mcp.clone());
+        opts.http = self.http.clone();
+        opts.depth = self.depth + 1;
+        opts.job_table = Some(self.job_table.clone());
+        // The prompt goes in as written: no harness framing around it.
+        let task = prompt.clone();
+        if fork {
+            opts.initial_history = Some(shared.history_snapshot.lock().unwrap().clone());
+            // Same cache key as the parent so the shared prefix hits the warm KV cache.
+            opts.prompt_cache_key = Some(shared.session_id.lock().unwrap().clone());
+        }
+
+        let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
+        opts.parent = Some(ParentLink {
+            session_id: shared.session_id.lock().unwrap().clone(),
+            title: prompt.clone(),
+        });
+        opts.parent_inbox = Some((shared.inbox_tx.clone(), name.clone()));
+        let (child, child_handle, mut events) = Engine::new(opts).await?;
+        let transcript = child.transcript_path().await;
+        let _ = self.events_tx.send(AgentEvent::SubagentSpawned {
+            activity_id: activity_id.clone(),
+            session_id: child.session_id().await,
+            prompt: prompt.clone(),
+            name: name.clone(),
+        });
+        // The child's timeline appears under the parent's activity row.
+        let parent_events = self.events_tx.clone();
+        let fwd_id = activity_id.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let wrapped = AgentEvent::Subagent {
+                    activity_id: fwd_id.clone(),
+                    event: Box::new(event),
+                };
+                if parent_events.send(wrapped).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        shared.agents.lock().unwrap().insert(
+            activity_id.clone(),
+            AgentEntry {
+                name: name.clone(),
+                handle: child_handle.clone(),
+                mailbox,
+                stopped: stopped.clone(),
+            },
+        );
+        let (first_tx, first_rx) = oneshot::channel();
+        tokio::spawn(run_agent(AgentActor {
+            child,
+            name: name.clone(),
+            transcript: transcript.clone(),
+            first: (!background).then_some(first_tx),
+            mailbox: mailbox_rx,
+            stopped,
+            parent_inbox: shared.inbox_tx.clone(),
+            parent_jobs: self.job_tx.clone(),
+            task,
+        }));
+        drop(shared);
+
+        if background {
+            return Ok(SubagentReport {
+                name,
+                text: String::new(),
+                transcript,
+            });
+        }
+        tokio::pin!(first_rx);
+        let first = tokio::select! {
+            r = &mut first_rx => r,
+            _ = cancelled => {
+                // Let the child stop its own stream, processes and JS, and close its history.
+                child_handle.cancel();
+                first_rx.await
+            }
+        };
+        first.map_err(|_| anyhow!("the subagent ended unexpectedly"))?
+    }
+
+    async fn send_message(&self, to: &str, text: String) -> Result<String> {
+        if to == "parent" {
+            let Some((inbox, from)) = &self.parent_inbox else {
+                bail!("there is no parent: this is the top-level agent");
+            };
+            inbox
+                .send(InboxItem::Message {
+                    from: from.clone(),
+                    text,
+                })
+                .map_err(|_| anyhow!("the parent is gone"))?;
+            return Ok("Sent to parent.".into());
+        }
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| anyhow!("engine is gone"))?;
+        let agents = shared.agents.lock().unwrap();
+        let Some(agent) = agents.values().find(|a| a.name == to) else {
+            let mut names: Vec<_> = agents.values().map(|a| a.name.as_str()).collect();
+            names.sort();
+            bail!(
+                "no subagent named {to:?}; yours: {}",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            );
+        };
+        agent.deliver(format!("[message from parent]: {text}"));
+        Ok(format!("Sent to {to}."))
+    }
+
+    async fn trigger_handoff(&self, note: String) -> Result<String> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| anyhow!("engine is gone"))?;
+        if note.trim().is_empty() {
+            bail!("handoff needs a note: everything the fresh context must know to continue");
+        }
+        *shared.pending_handoff.lock().unwrap() = Some(note);
+        Ok("Handoff scheduled. When this tool call returns, the conversation continues in a fresh context that starts with your note.".into())
+    }
+}
+
+struct AgentActor {
+    child: Engine,
+    name: String,
+    transcript: PathBuf,
+    /// A foreground `agent` call waiting for the first report; later reports go to the inbox.
+    first: Option<oneshot::Sender<Result<SubagentReport>>>,
+    mailbox: mpsc::UnboundedReceiver<String>,
+    stopped: Arc<AtomicBool>,
+    parent_inbox: mpsc::UnboundedSender<InboxItem>,
+    parent_jobs: mpsc::UnboundedSender<JobNotification>,
+    task: String,
+}
+
+/// A subagent's life: run a turn, report, then idle until a message or one of its own jobs
+/// or subagents wakes it. It ends when the parent closes it or goes away. The subagent decides
+/// when a turn is done (by answering); the parent or the user decides when it's done for good.
+async fn run_agent(mut a: AgentActor) {
+    let mut input = Some(a.task.clone());
+    loop {
+        if let Some(text) = input.take() {
+            let result = a.child.run_turn(&text, Vec::new()).await;
+            let stopped = a.stopped.swap(false, Ordering::SeqCst);
+            let outcome = match result {
+                Ok(r) if r.cancelled && stopped => Err(anyhow!("the user stopped this subagent")),
+                Ok(r) if r.cancelled => Err(anyhow!("interrupted by user")),
+                Ok(r) if r.context_full => Err(anyhow!(
+                    "its context is full ({}k of {}k tokens); it stopped before its next request",
+                    a.child.estimated_next_input() / 1000,
+                    a.child.ceiling() / 1000
+                )),
+                Ok(r) if r.final_text.trim().is_empty() => {
+                    Ok("(the subagent finished without a final message)".to_string())
+                }
+                Ok(r) => Ok(r.final_text),
+                Err(e) => Err(e),
+            };
+            match a.first.take() {
+                Some(tx) => {
+                    let _ = tx.send(outcome.map(|text| SubagentReport {
+                        name: a.name.clone(),
+                        text,
+                        transcript: a.transcript.clone(),
+                    }));
+                }
+                None => {
+                    let item = match outcome {
+                        Ok(text) => InboxItem::Finished {
+                            from: a.name.clone(),
+                            text,
+                            transcript: a.transcript.clone(),
+                        },
+                        Err(e) => InboxItem::Failed {
+                            from: a.name.clone(),
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    let _ = a.parent_inbox.send(item);
+                }
+            }
+        }
+        tokio::select! {
+            msg = a.mailbox.recv() => match msg {
+                Some(first) => {
+                    // Several messages while idle become one turn.
+                    let mut text = first;
+                    while let Ok(more) = a.mailbox.try_recv() {
+                        text.push_str("\n\n");
+                        text.push_str(&more);
+                    }
+                    input = Some(text);
+                }
+                None => break,
+            },
+            wake = a.child.next_wakeup() => input = Some(wake.text()),
+        }
+    }
+    // Closed: anything still running in the background now reports to the parent.
+    a.child.hand_over_jobs(&a.parent_jobs).await;
+}

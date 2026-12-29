@@ -1,0 +1,288 @@
+//! Everything tuned for the one model chicken targets: gpt-6.3-astra.
+//!
+//! This file is the harness's tuning surface: tool names, tool descriptions, the developer
+//! prompt, and the context thresholds. Change behavior here, measure it with telemetry, repeat.
+
+use crate::patch::APPLY_PATCH_LARK_GRAMMAR;
+use crate::workspace::WorkspaceContext;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub const MODEL: &str = "gpt-6.3-astra";
+
+/// Hard ceiling: past 272k input tokens the backend bills at 2x.
+pub const CONTEXT_CEILING: u64 = 272_000;
+
+/// When automatic compaction runs, in estimated input tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct CompactAt {
+    /// Start summarizing in the background.
+    pub start: u64,
+    /// Swap in the summary before the next request (waiting for it if it isn't ready).
+    pub swap: u64,
+    /// Swap while idle if a summary is ready.
+    pub idle_swap: u64,
+    /// Refresh the background summary once this much has been added since its snapshot.
+    pub refresh_tail: u64,
+}
+
+impl CompactAt {
+    /// The defaults, scaled to a model's context window (defaults are for 272k).
+    pub fn for_window(window: u64) -> Self {
+        let d = Self::default();
+        let scale = |v: u64| v * window / CONTEXT_CEILING;
+        Self { start: scale(d.start), swap: scale(d.swap), idle_swap: scale(d.idle_swap), refresh_tail: d.refresh_tail }
+    }
+}
+
+impl Default for CompactAt {
+    fn default() -> Self {
+        Self { start: 220_000, swap: 250_000, idle_swap: 230_000, refresh_tail: 15_000 }
+    }
+}
+/// From here on, tool outputs carry a one-line context-usage hint.
+pub const CONTEXT_HINT_RATIO: f64 = 0.75;
+
+/// Largest tool output sent back to the model; the full text goes to a log file.
+pub const TOOL_OUTPUT_MAX_BYTES: usize = 24 * 1024;
+/// Shell output budget inside a `bash` tool result.
+pub const BASH_OUTPUT_MAX_BYTES: usize = 12 * 1024;
+
+/// Subagents can spawn subagents, but only this deep.
+pub const MAX_SUBAGENT_DEPTH: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    /// Direct `read`/`bash`/`edit`/`agent`/`mcp` tools for step-by-step work, plus `code` for bulk work.
+    Hybrid,
+    /// Only the `code` tool (pure Code Mode, as in the original spec).
+    Code,
+}
+
+impl ToolMode {
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid" | "h" => Some(Self::Hybrid),
+            "code" | "c" => Some(Self::Code),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Code => "code",
+        }
+    }
+}
+
+/// Adjacent calls in the same group run at the same time; anything else is an ordering barrier.
+/// Reads can't conflict; parallel subagents are what the model asks for by emitting several.
+pub fn concurrency_group(name: &str) -> Option<&'static str> {
+    match name {
+        "read" => Some("read"),
+        "agent" => Some("agent"),
+        _ => None,
+    }
+}
+
+pub const CODE_TOOL_DESCRIPTION: &str = r#"Run JavaScript in a persistent async REPL (QuickJS). Top-level variables and functions persist across calls; top-level await works; the value of the last expression is returned, together with anything passed to log().
+
+Built-ins (all async unless noted):
+read(path, {start, end}?) -> string            full file text; images are attached for you to see
+write(path, content) -> {path, bytes, lines}    creates parent directories
+edit(patch) -> [{path, action, added, removed, syntax_warning?}]   same patch format as the edit tool, atomic
+glob(pattern, root?) -> string[]                gitignore-aware
+grep(regex, {path, glob, limit}?) -> [{file, line, text}]
+bash(cmd, {cwd, timeout_ms, nothrow}?) -> {exit, stdout, stderr, duration_ms, log, job_id?}
+    throws on non-zero exit unless nothrow:true; still running after timeout_ms (default 10000) -> exit:null and job_id (runs on in the background; you are told when it exits)
+jobs("list"|"status"|"input"|"kill", job_id?, input?)
+agent(prompt, {fork, background}?) -> string    subagent; returns its final report. fork:true (default) starts it with a copy of this conversation. Run several with Promise.all. background:true returns its name at once; its report arrives when it finishes
+message(to, text)                               send to a subagent by name, or to "parent" from a subagent; arrives at its next step
+handoff(note)                                   continue in a fresh, empty context that starts with your note
+show(imagePath)                                 attach an image for you and the user to see
+mcp.servers() -> string[]; mcp.describe(server) -> tool signatures and server instructions; mcp.<server>.<tool>(args) -> result
+sleep(ms), setTimeout(fn, ms), log(...values) (sync)"#;
+
+pub const EDIT_TOOL_DESCRIPTION: &str = r#"Edit files with a patch. Atomic: if any hunk fails to apply, no file changes.
+
+*** Begin Patch
+*** Update File: src/app.rs
+@@ fn main
+ unchanged context line
+-line to remove
++line to add
+*** Add File: notes/plan.md
++every line of a new file starts with +
+*** Delete File: old.txt
+*** End Patch
+
+Context and removed lines must match the file exactly (leave out the line-number prefix that read shows). An @@ line with a nearby unique line (like a function signature) helps place a hunk. To rename, put "*** Move to: new/path" right after the Update File line."#;
+
+pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
+    let code = json!({
+        "type": "custom",
+        "name": "code",
+        "description": CODE_TOOL_DESCRIPTION,
+    });
+    if mode == ToolMode::Code {
+        return vec![code];
+    }
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "name": "read",
+            "description": "Read a text file with line numbers (2000 lines at a time), an image (attached so you can see it), or a directory listing.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute, or relative to the project directory" },
+                    "start_line": { "type": "integer", "description": "First line to read (1-based)" },
+                    "end_line": { "type": "integer", "description": "Last line to read (inclusive)" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "bash",
+            "description": "Run a shell command in the project directory, with full access to the machine. Returns the exit code and output. A command still running after timeout_ms (default 10000) keeps running in the background, and its result arrives automatically when it exits.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "description": "How long to wait before moving the command to the background" },
+                    "cwd": { "type": "string", "description": "Working directory, if not the project directory" }
+                },
+                "required": ["command"]
+            }
+        }),
+        json!({
+            "type": "custom",
+            "name": "edit",
+            "description": EDIT_TOOL_DESCRIPTION,
+            "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": APPLY_PATCH_LARK_GRAMMAR,
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "agent",
+            "description": "Give a task to a subagent and get back its final message. Several agent calls in one response run at the same time. A subagent stays available after it reports: message it to continue.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "fork": { "type": "boolean", "description": "true (default): start from a copy of this conversation. false: start from only the prompt." },
+                    "background": { "type": "boolean", "description": "Return its name at once instead of waiting; its report arrives when it finishes" }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "message",
+            "description": "Send a message to a subagent by name, or to \"parent\" if you are a subagent. It arrives at the recipient's next step, or wakes it if idle.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["to", "text"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "handoff",
+            "description": "Continue in a fresh, empty context. It starts with your note, the user's original request and recent messages verbatim, what is still running, and paths to this conversation.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": { "note": { "type": "string" } },
+                "required": ["note"]
+            }
+        }),
+        code,
+    ];
+    if has_mcp {
+        tools.push(json!({
+            "type": "function",
+            "name": "mcp",
+            "description": "Call a tool on one of the project's MCP servers. Without `tool`, returns the server's tools and instructions.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["server"]
+            }
+        }));
+    }
+    tools
+}
+
+/// The developer message at the start of every conversation. Deliberately small: the optional
+/// user override (`~/.chicken/system.md`), facts about the environment, project instructions
+/// and an MCP index. Behavior comes from the tools, not from prose rules.
+pub fn developer_prompt(
+    cwd: &Path,
+    workspace: &WorkspaceContext,
+    mcp_manifest: &str,
+    system_override: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(sys) = system_override.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(sys);
+        out.push_str("\n\n");
+    }
+
+    out.push_str(&format!(
+        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n</environment>\n",
+        cwd.display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        chrono::Local::now().format("%Y-%m-%d"),
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+    ));
+
+    for (path, text) in &workspace.instruction_files {
+        out.push_str(&format!(
+            "\n<project_instructions path=\"{}\">\n{}\n</project_instructions>\n",
+            path.display(),
+            text.trim()
+        ));
+    }
+
+    if !mcp_manifest.trim().is_empty() {
+        out.push_str(&format!(
+            "\n<mcp>\n{}</mcp>\n",
+            mcp_manifest
+        ));
+    }
+    out
+}
+
+/// One-line context usage note appended to tool output once usage is high.
+pub fn context_hint(context_tokens: u64, ceiling: u64, transcript_path: &Path) -> Option<String> {
+    let ratio = context_tokens as f64 / ceiling as f64;
+    if ratio < CONTEXT_HINT_RATIO {
+        return None;
+    }
+    Some(format!(
+        "[context: {}k/{}k ({:.0}%) · full transcript: {}]",
+        context_tokens / 1000,
+        ceiling / 1000,
+        ratio * 100.0,
+        transcript_path.display()
+    ))
+}

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chicken-core",
+    "crates/chicken-mcp",
+    "crates/chicken-cli",
+    "crates/chicken-view",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+cpal = "0.18"
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "6"
+eventsource-stream = "0.2.3"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+libc = "0.2"
+rand = "0.9"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rquickjs = { version = "0.9", features = ["futures", "macro", "array-buffer"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+toml = "0.8"
+tracing = "0.1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v7", "v4", "serde"] }
+zstd = "0.13"
