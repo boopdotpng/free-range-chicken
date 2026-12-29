@@ -3,9 +3,10 @@
 //! - 1 blank line separates distinct blocks (explore, edit, command, agent).
 //! - Settled exploration (`  Read report.sh`, `  Explored 3 files, 1 search`) uses a quiet
 //!   2-space indent with no `●` dot so it never competes with mutations or prose.
-//! - Edits (`● Edit(report.sh)` + `  ⎿  +1 −1`) and labeled shell blocks
-//!   (`● Run carton tests · 2s` + `  ⎿  $ sh tests/run.sh  ✓`) use bold headers and clean `⎿`
-//!   detail rows (live stdout tail while running, 1-line diagnostic on failure).
+//! - Edits are one row (`● Edit(report.sh)  +1 −1`). Labeled shell blocks
+//!   (`● Run carton tests · 2s` + `  ⎿  $ sh tests/run.sh  ✓`) use a bold header and a `⎿`
+//!   detail row (live stdout tail while running, 1-line diagnostic on failure); without a
+//!   label the command is the header (`● $ git status · 1s`).
 //! - Stretches up to 5 folded beats stay inline with zero collapse snap; larger settled
 //!   stretches fold into a single `●` receipt line (click or `Ctrl+O` to unfold every step).
 use super::theme::{
@@ -426,6 +427,19 @@ fn merge_live_into_beat(beat: &mut Beat, st: &Stretch, step: &Step) {
     }
 }
 
+/// `  +12 −3`, leaving out a zero side.
+fn diffstat_spans(add: usize, del: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    if add > 0 {
+        out.push(Span::styled(format!("  +{add}"), green()));
+    }
+    if del > 0 {
+        let gap = if add > 0 { " " } else { "  " };
+        out.push(Span::styled(format!("{gap}−{del}"), failed()));
+    }
+    out
+}
+
 fn bold(color: Color) -> Style {
     Style::new().fg(color).add_modifier(Modifier::BOLD)
 }
@@ -497,39 +511,71 @@ fn beat_lines(
         } else {
             dim()
         };
-        let label = bash_block_label(
-            beat.description.as_deref(),
-            &beat.targets,
-            beat.test_check,
-            is_live,
-        );
         let title_color = if is_live || bad || beat.check {
             ink()
         } else {
             settled()
         };
-        let mut header = vec![
-            Span::styled("● ", dot_color),
-            Span::styled(label, bold(title_color)),
-        ];
-        if let Some(dur) = beat.took_ms.and_then(took) {
-            header.push(Span::styled(format!(" · {dur}"), dim()));
-        }
-        if beat.count > 1 && !bad {
-            header.push(Span::styled(format!("  ×{}", beat.count), dim()));
-        }
-        if beat.background && beat.ok.is_none() {
-            header.push(Span::styled(format!(" · {} background", tuning::JOB_GLYPH), dim()));
-        }
-        let mut out = vec![Line::from(wrap::truncate(header, width))];
-
-        // Sub-line: `  ⎿  $ <tidied command>  ✓` or `  ✗ exit 1`
         let cmd_text = beat
             .command
             .as_deref()
             .filter(|c| !c.is_empty())
             .map(str::to_owned)
             .or_else(|| (!beat.targets.is_empty()).then(|| beat.targets.join(", ")));
+        let labeled = beat.description.as_deref().is_some_and(|d| !d.trim().is_empty());
+        let mut header = vec![Span::styled("● ", dot_color)];
+        let mut tail = Vec::new();
+        if let Some(dur) = beat.took_ms.and_then(took) {
+            tail.push(Span::styled(format!(" · {dur}"), dim()));
+        }
+        if beat.count > 1 && !bad {
+            tail.push(Span::styled(format!("  ×{}", beat.count), dim()));
+        }
+        if beat.background && beat.ok.is_none() {
+            tail.push(Span::styled(format!(" · {} background", tuning::JOB_GLYPH), dim()));
+        }
+        // Without a label the command is the header: `● $ git status · 1s  ✓`.
+        if !labeled
+            && !expanded
+            && let Some(cmd) = &cmd_text
+        {
+            // The outcome reads right after the command, before the duration.
+            if beat.ok == Some(true) && beat.check {
+                tail.insert(0, Span::styled("  ✓", green()));
+            } else if bad {
+                let reason = beat.reason.as_deref().unwrap_or("failed");
+                let times = if beat.failed_count > 1 {
+                    format!(" ×{}", beat.failed_count)
+                } else {
+                    String::new()
+                };
+                tail.insert(0, Span::styled(format!("  {FAILED_GLYPH} {reason}{times}"), failed()));
+            }
+            let cmd_room = room.saturating_sub(2 + wrap::width(&tail)).max(6);
+            header.push(Span::styled("$ ", dim()));
+            header.push(Span::styled(one_line(cmd, cmd_room), title_color));
+            header.extend(tail);
+            let mut out = vec![Line::from(wrap::truncate(header, width))];
+            if bad
+                && let Some(hint) = &beat.error_hint
+            {
+                let mut line = vec![Span::styled(DETAIL_PREFIX, dim())];
+                line.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+                out.push(Line::from(wrap::truncate(line, width)));
+            }
+            return out;
+        }
+        let label = bash_block_label(
+            beat.description.as_deref(),
+            &beat.targets,
+            beat.test_check,
+            is_live,
+        );
+        header.push(Span::styled(label, bold(title_color)));
+        header.extend(tail);
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
+
+        // Sub-line: `  ⎿  $ <tidied command>  ✓` or `  ✗ exit 1`
 
         let mut outcome: Vec<Span<'static>> = Vec::new();
         if beat.ok == Some(true) && beat.check {
@@ -608,7 +654,7 @@ fn beat_lines(
         return out;
     }
 
-    // 3. Edit block (`● Edit(report.sh)` + `  ⎿  +1 −1`):
+    // 3. Edit block (`● Edit(report.sh)  +1 −1`):
     if beat.kind == StepKind::Edit {
         let dot_color = if is_live {
             pulse_color(started, now, reduced_motion)
@@ -629,6 +675,13 @@ fn beat_lines(
         if more > 0 {
             suffix.push(Span::styled(format!(" +{more}"), dim()));
         }
+        if let Some((add, del)) = beat.diffstat {
+            suffix.extend(diffstat_spans(add, del));
+        }
+        if bad {
+            let reason = beat.reason.as_deref().unwrap_or("failed");
+            suffix.push(Span::styled(format!("  {FAILED_GLYPH} {reason}"), failed()));
+        }
         let suffix_w = wrap::width(&suffix);
         let arg_room = room.saturating_sub(6 + suffix_w).max(6);
         let mut header = vec![
@@ -642,34 +695,13 @@ fn beat_lines(
         let mut out = vec![Line::from(wrap::truncate(header, width))];
 
         let mut detail_started = false;
-        if let Some((add, del)) = beat.diffstat {
+        if bad
+            && let Some(hint) = &beat.error_hint
+        {
             detail_started = true;
-            let mut sub = vec![Span::styled(DETAIL_PREFIX, dim())];
-            if add > 0 {
-                sub.push(Span::styled(format!("+{add}"), green()));
-            }
-            if del > 0 {
-                if add > 0 {
-                    sub.push(Span::raw(" "));
-                }
-                sub.push(Span::styled(format!("−{del}"), failed()));
-            }
-            out.push(Line::from(wrap::truncate(sub, width)));
-        }
-        if bad {
-            let prefix = if detail_started { DETAIL_CONT } else { DETAIL_PREFIX };
-            detail_started = true;
-            let reason = beat.reason.as_deref().unwrap_or("failed");
-            let sub = vec![
-                Span::styled(prefix, dim()),
-                Span::styled(format!("{FAILED_GLYPH} {reason}"), failed()),
-            ];
-            out.push(Line::from(wrap::truncate(sub, width)));
-            if let Some(hint) = &beat.error_hint {
-                let mut row = vec![Span::styled(DETAIL_CONT, dim())];
-                row.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
-                out.push(Line::from(wrap::truncate(row, width)));
-            }
+            let mut row = vec![Span::styled(DETAIL_PREFIX, dim())];
+            row.extend(wrap::truncate(vec![Span::styled(hint.clone(), quiet)], detail_room));
+            out.push(Line::from(wrap::truncate(row, width)));
         }
         if expanded {
             for note in &beat.notes {
@@ -845,34 +877,43 @@ fn now_lines(
 
     // Running shell command: `● Run carton tests · 3s` + `  ⎿  $ sh tests/run.sh` + live tail.
     if matches!(kind, StepKind::Run | StepKind::Other) && !(step.tool == "code" && step.ops.is_empty()) {
-        let label = bash_block_label(
-            step.description.as_deref(),
-            &step.targets,
-            step.is_test_check(),
-            true,
-        );
-        let mut header = vec![
-            Span::styled("● ", dot_color),
-            Span::styled(label, bold(ink())),
-        ];
-        if running {
-            let run_ms = now
-                .saturating_duration_since(step.run_started.unwrap_or(step.started))
-                .as_millis() as u64;
-            if let Some(dur) = took(run_ms) {
-                header.push(Span::styled(format!(" · {dur}"), dim()));
-            }
-        }
-        if others > 0 {
-            header.push(Span::styled(format!(" +{others}"), dim()));
-        }
-        let mut out = vec![Line::from(wrap::truncate(header, width))];
-
         let cmd = step
             .command
             .clone()
             .filter(|c| !c.is_empty())
             .or(target);
+        let labeled = step.description.as_deref().is_some_and(|d| !d.trim().is_empty());
+        let mut tail = Vec::new();
+        if running {
+            let run_ms = now
+                .saturating_duration_since(step.run_started.unwrap_or(step.started))
+                .as_millis() as u64;
+            if let Some(dur) = took(run_ms) {
+                tail.push(Span::styled(format!(" · {dur}"), dim()));
+            }
+        }
+        if others > 0 {
+            tail.push(Span::styled(format!(" +{others}"), dim()));
+        }
+        let mut header = vec![Span::styled("● ", dot_color)];
+        let cmd = if !labeled && let Some(c) = &cmd {
+            let cmd_room = room.saturating_sub(2 + wrap::width(&tail)).max(6);
+            header.push(Span::styled("$ ", dim()));
+            header.push(Span::styled(one_line(c, cmd_room), ink()));
+            None
+        } else {
+            let label = bash_block_label(
+                step.description.as_deref(),
+                &step.targets,
+                step.is_test_check(),
+                true,
+            );
+            header.push(Span::styled(label, bold(ink())));
+            cmd
+        };
+        header.extend(tail);
+        let mut out = vec![Line::from(wrap::truncate(header, width))];
+
         let mut detail_started = false;
         if let Some(cmd) = cmd {
             detail_started = true;
@@ -906,32 +947,24 @@ fn now_lines(
         return out;
     }
 
-    // Streaming or running Edit: `● Edit(report.sh)` + `  ⎿  +12 −3`.
+    // Streaming or running Edit: `● Edit(report.sh)  +12 −3`, counting up as the patch streams.
     if kind == StepKind::Edit {
         let arg = target.unwrap_or_else(|| "file".into());
-        let trimmed = one_line(&arg, room.saturating_sub(6).max(6));
-        let header = vec![
+        let stat = step
+            .live_diffstat
+            .or(step.diffstat)
+            .map(|(a, d)| diffstat_spans(a, d))
+            .unwrap_or_default();
+        let trimmed = one_line(&arg, room.saturating_sub(6 + wrap::width(&stat)).max(6));
+        let mut header = vec![
             Span::styled("● ", dot_color),
             Span::styled("Edit", bold(ink())),
             Span::styled("(", dim()),
             Span::styled(trimmed, ink()),
             Span::styled(")", dim()),
         ];
-        let mut out = vec![Line::from(wrap::truncate(header, width))];
-        if let Some((add, del)) = step.live_diffstat.or(step.diffstat) {
-            let mut sub = vec![Span::styled(DETAIL_PREFIX, dim())];
-            if add > 0 {
-                sub.push(Span::styled(format!("+{add}"), green()));
-            }
-            if del > 0 {
-                if add > 0 {
-                    sub.push(Span::raw(" "));
-                }
-                sub.push(Span::styled(format!("−{del}"), failed()));
-            }
-            out.push(Line::from(wrap::truncate(sub, width)));
-        }
-        return out;
+        header.extend(stat);
+        return vec![Line::from(wrap::truncate(header, width))];
     }
 
     // Active Read / Search / Code / Agent / Message / MCP / Wait:
@@ -1106,13 +1139,21 @@ mod tests {
         let closed = text(&layout(&st, &session, false, 120, false, false, now, true).lines);
         assert_eq!(closed[0], "  Explored 1 file, 1 search");
         assert_eq!(closed[1], "");
-        assert_eq!(closed[2], "● Edit(stretch.rs)");
-        assert_eq!(closed[3], "  ⎿  +12 −3");
-        assert_eq!(closed[4], "");
-        assert_eq!(closed[5], "● Run view session tests");
-        assert!(closed[6].starts_with("  ⎿  $ cargo test -p chicken-view"));
-        assert!(closed[6].contains("✗ exit 101"));
-        assert!(closed[7].starts_with("     error: something"));
+        // An edit is one row: its diffstat sits on the header.
+        assert_eq!(closed[2], "● Edit(stretch.rs)  +12 −3");
+        assert_eq!(closed[3], "");
+        assert_eq!(closed[4], "● Run view session tests");
+        assert!(closed[5].starts_with("  ⎿  $ cargo test -p chicken-view"));
+        assert!(closed[5].contains("✗ exit 101"));
+        assert!(closed[6].starts_with("     error: something"));
+
+        // Without a label, the command itself is the header.
+        let mut plain = worked(now);
+        plain.steps[3].description = None;
+        let rows = text(&layout(&plain, &session, false, 120, false, false, now, true).lines);
+        assert!(rows[4].starts_with("● $ cargo test -p chicken-view"), "{rows:?}");
+        assert!(rows[4].contains("✗ exit 101"), "{rows:?}");
+        assert!(rows[5].starts_with("  ⎿  error: something"), "{rows:?}");
 
         let focused = text(&layout(&st, &session, false, 100, false, true, now, true).lines);
         assert!(focused.is_empty(), "focus mode hides stretch rows");
