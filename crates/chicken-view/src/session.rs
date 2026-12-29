@@ -28,7 +28,7 @@ pub enum Tone {
 
 /// An image in the timeline. Decoding is the frontend's business; `data_base64` is kept for
 /// images whose file is gone (e.g. a model-viewed screenshot in a temp dir).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
     pub label: String,
     /// What to decode.
@@ -827,7 +827,7 @@ impl Session {
                 }
             }
             SteerInjected { text } => {
-                self.queue.apply(ev);
+                let images = self.queue.apply(ev);
                 self.end_prose(now);
                 self.close_stretch(now);
                 // The parent's `message` reached this subagent mid-turn: the same message the
@@ -843,6 +843,9 @@ impl Session {
                     None => {
                         self.push(Block::Steer(clean(text)), true);
                     }
+                }
+                for image in images {
+                    self.push(Block::Image(image), false);
                 }
             }
             ContextFull {

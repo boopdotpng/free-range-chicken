@@ -3,7 +3,7 @@
 //! - Tool calls start as soon as each one finishes streaming. Read-only calls run in parallel
 //!   right away; calls that can change things run one at a time, in the order the model emitted
 //!   them, still overlapping with the rest of the stream.
-//! - Steering: text sent with `EngineHandle::steer` is added at the next tool boundary. If the
+//! - Steering: user messages, including attachments, are added at the next tool boundary. If the
 //!   model is about to finish when a steer is queued, the turn continues with it.
 //! - Cancel: `EngineHandle::cancel` stops the stream, kills foreground commands, interrupts the
 //!   JS runtime, and keeps history consistent (every tool call gets an output). Background jobs
@@ -212,7 +212,13 @@ pub struct Settings {
 #[derive(Default)]
 struct TurnInput {
     running: bool,
-    steers: Vec<String>,
+    steers: Vec<Steer>,
+}
+
+struct Steer {
+    text: String,
+    images: Vec<ImageAttachment>,
+    audio: Vec<AudioAttachment>,
 }
 
 /// State shared between the engine, its handle and the subagent/handoff hooks.
@@ -272,23 +278,38 @@ impl EngineHandle {
     /// Queue without interrupting the current stream or its tools. False means the caller
     /// still owns the text: the turn closed, was interrupted, or the input was empty.
     pub fn steer(&self, text: impl Into<String>) -> bool {
+        self.steer_media(text, Vec::new(), Vec::new())
+    }
+
+    /// Queue a complete user message. Its attachments travel with it even if the model
+    /// finishes before the next tool call.
+    pub fn steer_media(
+        &self,
+        text: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        audio: Vec<AudioAttachment>,
+    ) -> bool {
         let text = text.into();
         let mut input = self.shared.input.lock().unwrap();
-        if !input.running || *self.shared.cancel_tx.borrow() || text.trim().is_empty() {
+        if !input.running || *self.shared.cancel_tx.borrow()
+            || (text.trim().is_empty() && images.is_empty() && audio.is_empty())
+        {
             return false;
         }
-        input.steers.push(text);
+        input.steers.push(Steer { text, images, audio });
         true
     }
 
-    /// Queued steers that have not been sent yet (the frontend may let the user edit them).
+    /// Display text only, without copying attachment data.
     pub fn queued_steers(&self) -> Vec<String> {
-        self.shared.input.lock().unwrap().steers.clone()
+        let input = self.shared.input.lock().unwrap();
+        input.steers.iter().map(|s| s.text.clone()).collect()
     }
 
-    /// Take back queued steers (e.g. Up arrow to edit before they fire).
+    /// Withdraw complete messages. The frontend keeps the editable drafts and their chips.
     pub fn take_queued_steers(&self) -> Vec<String> {
-        std::mem::take(&mut self.shared.input.lock().unwrap().steers)
+        let taken = std::mem::take(&mut self.shared.input.lock().unwrap().steers);
+        taken.into_iter().map(|s| s.text).collect()
     }
 
     /// Soft interrupt: stop the current turn. Background jobs keep running.
@@ -809,7 +830,7 @@ impl Engine {
         let _ = self.events_tx.send(ev);
     }
 
-    fn take_steers_or_finish(&self, continuing: bool) -> Vec<String> {
+    fn take_steers_or_finish(&self, continuing: bool) -> Vec<Steer> {
         // No steer may slip between the final queue check and closing the turn.
         let mut input = self.shared.input.lock().unwrap();
         if !continuing && input.steers.is_empty() {
@@ -1002,15 +1023,21 @@ impl Engine {
             }
 
             let steers = self.take_steers_or_finish(continuing);
-            for steer in &steers {
-                self.record_user_words(steer).await;
-            }
             if !steers.is_empty() {
-                let text = steers.join("\n\n");
+                let mut messages = Vec::with_capacity(steers.len());
+                let mut images = Vec::new();
+                let mut audio = Vec::new();
+                for steer in steers {
+                    self.record_user_words(&steer.text).await;
+                    messages.push(steer.text);
+                    images.extend(steer.images);
+                    audio.extend(steer.audio);
+                }
+                let text = messages.join("\n\n");
                 self.push(HistoryItem::User {
                     text: text.clone(),
-                    images: Vec::new(),
-                    audio: Vec::new(),
+                    images,
+                    audio,
                 })
                 .await;
                 self.emit(AgentEvent::SteerInjected { text });

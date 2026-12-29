@@ -373,6 +373,57 @@ async fn steers_bundle_after_commentary_and_all_tools_without_interrupting() {
 }
 
 #[tokio::test]
+async fn media_steers_reach_the_next_request_with_their_text() {
+    use chicken_core::types::{AudioAttachment, ImageAttachment};
+    let (_d, dir) = tmp();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let model = ScriptedModel::new(vec![
+        vec![call("bash", json!({"command":"echo ready"})), Step::Wait(gate.clone())],
+        vec![text("received")],
+    ]);
+    let (mut eng, h, mut events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let image = ImageAttachment {
+        path: "shot.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: "YWJj".into(),
+        label: Some("Image #1".into()),
+    };
+    let audio = AudioAttachment {
+        format: "wav".into(),
+        data_base64: "UklGRg==".into(),
+        ..Default::default()
+    };
+    let steer = async {
+        while let Some(ev) = events.recv().await {
+            if matches!(ev, AgentEvent::ToolActivityStarted { .. }) {
+                assert!(h.steer_media("draft", vec![image.clone()], vec![]));
+                assert_eq!(h.take_queued_steers(), ["draft"]);
+                assert!(h.steer("look here"));
+                assert!(h.steer_media("[Image #1]", vec![image], vec![]));
+                assert!(h.steer_media("[Audio #1]", vec![], vec![audio]));
+                gate.notify_one();
+                break;
+            }
+        }
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(eng.run_turn("go", vec![]), steer)
+    }).await.unwrap();
+    assert_eq!(report.unwrap().final_text, "received");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(user_texts(&requests[1]), ["go", "look here\n\n[Image #1]\n\n[Audio #1]"]);
+    let last = requests[1].last().unwrap().to_wire_value();
+    assert_eq!(last["content"], json!([
+        {"type":"input_text", "text":"look here\n\n[Image #1]\n\n[Audio #1]"},
+        {"type":"input_image", "image_url":"data:image/png;base64,YWJj", "detail":"auto"},
+        {"type":"input_audio", "audio_url":"data:audio/wav;base64,UklGRg=="}
+    ]));
+    assert!(h.queued_steers().is_empty());
+    assert_paired(eng.history());
+}
+
+#[tokio::test]
 async fn late_steer_continues_final_answer_once_and_can_be_revised() {
     let (_d, dir) = tmp();
     let finish = Arc::new(tokio::sync::Notify::new());

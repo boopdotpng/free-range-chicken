@@ -15,6 +15,10 @@ pub enum QueueKind {
 pub struct Queued {
     pub kind: QueueKind,
     pub text: String,
+    /// The original composer buffer, with atomic chip markers, for Up or interruption.
+    draft: Option<String>,
+    /// Reuse the composer's thumbnails when the engine acknowledges delivery.
+    images: Vec<crate::ImageRef>,
 }
 
 /// Messages typed during a turn, oldest first, until they are sent or taken back.
@@ -32,12 +36,24 @@ impl Queue {
         self.items.push(Queued {
             kind,
             text: text.into(),
+            draft: None,
+            images: Vec::new(),
+        });
+    }
+
+    pub fn push_steer(&mut self, text: String, draft: String, images: Vec<crate::ImageRef>) {
+        self.items.push(Queued {
+            kind: QueueKind::Steer,
+            text,
+            draft: Some(draft),
+            images,
         });
     }
 
     /// `SteerInjected` carries every steer sent at once, joined by blank lines: drop those from
     /// the front. A steer queued after the engine took the batch stays.
-    pub fn apply(&mut self, ev: &AgentEvent) {
+    pub fn apply(&mut self, ev: &AgentEvent) -> Vec<crate::ImageRef> {
+        let mut images = Vec::new();
         if let AgentEvent::SteerInjected { text } = ev {
             let mut rest = text.as_str();
             let mut sent = Vec::new();
@@ -49,25 +65,30 @@ impl Queue {
                     break;
                 };
                 sent.push(i);
-                rest = after.strip_prefix("\n\n").unwrap_or(after);
+                let Some(next) = after.strip_prefix("\n\n") else { break };
+                rest = next;
             }
-            for i in sent.into_iter().rev() {
-                self.items.remove(i);
+            for (removed, i) in sent.into_iter().enumerate() {
+                images.extend(self.items.remove(i - removed).images);
             }
         }
+        images
     }
 
-    /// Steers the user took back for editing (each removed once, in order).
-    pub fn remove_steers(&mut self, taken: &[String]) {
-        for t in taken {
-            if let Some(i) = self
+    /// An earlier batch may already be in flight, even with identical labels. Take
+    /// drafts from the back, then put them back in submission order for editing.
+    pub fn remove_steers(&mut self, taken: &[String]) -> Vec<String> {
+        let mut drafts = Vec::new();
+        for t in taken.iter().rev() {
+            let draft = self
                 .items
                 .iter()
-                .position(|q| q.kind == QueueKind::Steer && q.text == *t)
-            {
-                self.items.remove(i);
-            }
+                .rposition(|q| q.kind == QueueKind::Steer && q.text == *t)
+                .and_then(|i| self.items.remove(i).draft);
+            drafts.push(draft.unwrap_or_else(|| crate::draft::sanitize(t)));
         }
+        drafts.reverse();
+        drafts
     }
 
     /// The turn is over: no steer can still be waiting for it.
@@ -275,7 +296,9 @@ mod tests {
             s.queue.items,
             vec![Queued {
                 kind: QueueKind::NextTurn,
-                text: "then write docs".into()
+                text: "then write docs".into(),
+                draft: None,
+                images: Vec::new(),
             }]
         );
         s.queue.next_turn_sent();
@@ -290,6 +313,37 @@ mod tests {
         s.apply(&AgentEvent::SteerInjected { text: "a".into() });
         assert_eq!(s.queue.items.len(), 1);
         assert_eq!(s.queue.items[0].text, "b");
+    }
+
+    #[test]
+    fn taking_back_a_steer_restores_chips_and_delivery_shows_images_once() {
+        let mut composer = crate::draft::Composer::default();
+        let image = composer.add_image("src.png".into(), "copy.png".into(), "image/png");
+        let audio = composer.add_audio("note.wav".into(), 1000, 128);
+        composer.draft.insert_chip(image);
+        composer.draft.insert_chip(audio);
+        let raw = composer.take();
+        let text = composer.expand(&raw);
+        let shown = crate::ImageRef {
+            label: "[Image #1]".into(),
+            path: "src.png".into(),
+            link: "copy.png".into(),
+            data_base64: None,
+        };
+        let mut s = Session::new();
+        s.queue.push_steer(text.clone(), raw.clone(), vec![shown.clone()]);
+        let drafts = s.queue.remove_steers(std::slice::from_ref(&text));
+        assert!(s.queue.is_empty());
+        assert_eq!(composer.images_in(&drafts[0]).len(), 1);
+        assert_eq!(composer.audio_in(&drafts[0]).len(), 1);
+
+        s.queue.push_steer(text.clone(), raw, vec![shown.clone()]);
+        s.queue.push(QueueKind::NextTurn, "later");
+        s.apply(&AgentEvent::SteerInjected { text });
+        assert_eq!(s.queue.items.len(), 1);
+        assert_eq!(s.queue.items[0].text, "later");
+        assert_eq!(s.items.len(), 2);
+        assert!(matches!(&s.items[1].block, crate::Block::Image(img) if img == &shown));
     }
 
     #[test]

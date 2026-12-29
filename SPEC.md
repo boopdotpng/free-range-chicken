@@ -209,7 +209,7 @@ Open each transcript with a small pixel chicken, model, effort and working direc
 ### 6.4 Steering, queueing and cancellation
 
 - **Ctrl+G:** edit the draft in Vim without pausing the current turn. Return saved text to the composer, never submit it automatically. **Ctrl+D** or **Ctrl+C twice** exits.
-- **Enter while running:** visibly queue a steer. Allow retrieval/editing with Up. Coalesce multiple steers in order at the next tool boundary before the next model call. A final answer racing a pending steer must continue with it exactly once. Acknowledge actual injection separately from queueing.
+- **Enter while running:** queue text, images and voice notes alike, with one readable `↳` line per message. Up restores editable drafts with the original attachment chips. Coalesce multiple steers in order at the next tool boundary before the next model call. A final answer racing a pending steer must continue with it exactly once. Acknowledge actual injection separately from queueing.
 - **Alt+Enter while running:** keep a separate follow-up for the next turn. Never merge it into the current task. Preserve undelivered input if interrupted.
 - **Esc:** cancel the active stream, foreground process, synchronous JS loop and pending foreground operations. Preserve partial text, available summaries and completed tool results. Prevent queued mutations from starting. A new turn must not inherit cancellation. Leave detached jobs and children alone; double Esc or `/kill` explicitly targets background work.
 - Planned commands: `/login`, `/model`, `/effort`, `/fast`, `/thinking` (`auto`, `detailed`, `off`), `/handoff`, `/new`, `/resume`, `/mcp` (status/reload), `/stats`, `/kill`. Keep engine behavior independent of keybindings.

@@ -3,8 +3,7 @@
 //! composer's top rule shows `● REC 0:07` and a level meter, redrawn on a 100 ms tick that is
 //! only scheduled while recording. Ctrl+O on a chip plays it back with `afplay` (macOS).
 //!
-//! On submit the chips become `AudioAttachment`s for `run_turn_media`. Like images, audio
-//! can't join a running turn as a steer; it is held for the next turn.
+//! Voice chips become `AudioAttachment`s for new messages and steers alike.
 use super::App;
 use crate::audio::{self, Mic};
 use crate::ui::composer::RecordingView;

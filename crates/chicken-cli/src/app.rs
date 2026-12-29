@@ -133,6 +133,13 @@ enum Start {
     Handoff,
 }
 
+#[derive(Default)]
+struct Attachments {
+    images: Vec<ImageAttachment>,
+    audio: Vec<AudioAttachment>,
+    shown: Vec<ImageRef>,
+}
+
 pub struct App {
     term: Term,
     /// Panes, root first; the last is focused.
@@ -147,7 +154,7 @@ pub struct App {
     /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
     quit_confirm: bool,
     reduced_motion: bool,
-    /// Drafts sent with Alt+Enter (or with images) during a turn, run after it.
+    /// Explicit Alt+Enter follow-ups, run after the current turn.
     followups: VecDeque<String>,
     intro: Instant,
     dirty: bool,
@@ -720,12 +727,12 @@ impl App {
 
     fn restore_steers(&mut self) {
         let taken = self.handle.take_queued_steers();
-        self.root().queue.remove_steers(&taken);
-        let mut pending: Vec<String> = taken.iter().map(|s| sanitize(s)).collect();
+        let mut pending = self.root().queue.remove_steers(&taken);
         if pending.is_empty() {
             return;
         }
-        let composer = &mut self.pane().composer.model;
+        // The root owns these chips even if a subagent is focused on interruption.
+        let composer = &mut self.stack[0].composer.model;
         if !composer.draft.text.is_empty() {
             pending.push(composer.take());
         }
@@ -735,16 +742,15 @@ impl App {
 
     /// Enter during a turn: steer it, or queue the draft as the next turn.
     fn submit_running(&mut self, raw: String, later: bool) {
-        let composer = &self.pane().composer.model;
-        let text = composer.expand(&raw);
-        let has_images = !composer.images_in(&raw).is_empty();
-        let has_audio = !composer.audio_in(&raw).is_empty();
-        // Keep attachments and their text together. The queue shows when they'll be sent.
-        if later || has_images || has_audio {
+        let text = self.pane().composer.model.expand(&raw);
+        if later {
             self.root().queue.push(QueueKind::NextTurn, text);
             self.followups.push_back(raw);
-        } else if self.handle.steer(&text) {
-            self.root().queue.push(QueueKind::Steer, text);
+            return;
+        }
+        let Some(media) = self.prepare_attachments(&raw) else { return };
+        if self.handle.steer_media(&text, media.images, media.audio) {
+            self.root().queue.push_steer(text, raw, media.shown);
         } else {
             self.pane().composer.model.set(&raw);
             self.note("↳ Turn closed. Note kept in draft.", Tone::Accent);
@@ -1286,7 +1292,7 @@ impl App {
         if !clean_end && !self.followups.is_empty() {
             let followups = self.followups.drain(..).collect::<Vec<_>>().join("\n\n");
             self.root().queue.clear_next_turn();
-            let draft = &mut self.pane().composer.model.draft;
+            let draft = &mut self.stack[0].composer.model.draft;
             draft.cursor = draft.text.len();
             if !draft.text.is_empty() {
                 draft.insert("\n\n");
@@ -1330,53 +1336,66 @@ impl App {
             }
             _ => {}
         }
-        // Hold the message rather than have the request fail on a model that can't take it.
-        let model = self.handle.model();
+        let media = self.prepare_attachments(raw)?;
+        self.pane().transcript.scroll = 0;
+        self.root().push_user(&prompt, media.shown);
+        self.maybe_generate_title(&prompt);
+        Some(Start::User(prompt, media.images, media.audio))
+    }
+
+    /// New messages and steers use the same encoding and modality checks. Never send
+    /// just a label if an attachment can't be read: keep the entire editable draft.
+    fn prepare_attachments(&mut self, raw: &str) -> Option<Attachments> {
         let composer = &self.pane().composer.model;
-        let lacks = [
-            ("image", "images", !composer.images_in(raw).is_empty()),
-            ("audio", "audio", !composer.audio_in(raw).is_empty()),
-        ]
-        .into_iter()
-        .find(|(m, _, has)| *has && !model.accepts(m));
-        if let Some((_, what, _)) = lacks {
-            self.pane().composer.model.set(raw);
-            self.note(
-                format!(
-                    "↳ {} doesn't take {what} · /model to switch, or remove it · draft kept",
-                    model.display_name
-                ),
-                Tone::Accent,
-            );
-            return None;
+        let images = composer.images_in(raw);
+        let audio = composer.audio_in(raw);
+        let mut media = Attachments::default();
+        if images.is_empty() && audio.is_empty() {
+            return Some(media);
         }
-        let mut attachments = Vec::new();
-        let mut shown = Vec::new();
-        for chip in self.pane().composer.model.images_in(raw) {
+        let model = self.handle.model();
+        for (kind, what, present) in [
+            ("image", "images", !images.is_empty()),
+            ("audio", "audio", !audio.is_empty()),
+        ] {
+            if present && !model.accepts(kind) {
+                self.pane().composer.model.set(raw);
+                self.note(
+                    format!("↳ {} doesn't take {what} · /model to switch, or remove it · draft kept", model.display_name),
+                    Tone::Accent,
+                );
+                return None;
+            }
+        }
+        for chip in images {
             match images::encode_attachment(&chip) {
                 Ok(att) => {
-                    attachments.push(att);
-                    shown.push(ImageRef {
+                    media.images.push(att);
+                    media.shown.push(ImageRef {
                         label: format!("[Image #{}]", chip.n),
-                        path: chip.src.clone(),
-                        link: chip.saved.clone(),
+                        path: chip.src,
+                        link: chip.saved,
                         data_base64: None,
                     });
                 }
-                Err(e) => self.note(format!("! [Image #{}] dropped: {e:#}", chip.n), Tone::Error),
+                Err(e) => {
+                    self.pane().composer.model.set(raw);
+                    self.note(format!("! [Image #{}] {e:#} · draft kept", chip.n), Tone::Error);
+                    return None;
+                }
             }
         }
-        let mut audio = Vec::new();
-        for chip in self.pane().composer.model.audio_in(raw) {
+        for chip in audio {
             match voice::encode_audio(&chip) {
-                Ok(att) => audio.push(att),
-                Err(e) => self.note(format!("! [Audio #{}] dropped: {e:#}", chip.n), Tone::Error),
+                Ok(att) => media.audio.push(att),
+                Err(e) => {
+                    self.pane().composer.model.set(raw);
+                    self.note(format!("! [Audio #{}] {e:#} · draft kept", chip.n), Tone::Error);
+                    return None;
+                }
             }
         }
-        self.pane().transcript.scroll = 0;
-        self.root().push_user(&prompt, shown);
-        self.maybe_generate_title(&prompt);
-        Some(Start::User(prompt, attachments, audio))
+        Some(media)
     }
 }
 

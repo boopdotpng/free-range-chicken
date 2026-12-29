@@ -1,7 +1,7 @@
-//! Messages typed during a turn and not yet sent, one dim line each directly above the
+//! Messages typed during a turn and not yet sent, one line each directly above the
 //! composer: steers wait for the next tool boundary, next-turn messages for the turn to end.
 //! Lines go when the engine confirms the steer or the next turn starts. Up takes steers back.
-use super::theme::{dim, muted, rule};
+use super::theme::muted;
 use super::{Canvas, Component, Cx};
 use chicken_view::controls::QueueKind;
 use chicken_view::format::one_line;
@@ -43,9 +43,9 @@ impl Component for QueueLines {
             };
             let room = (width as usize).saturating_sub(2 + marker.chars().count()).max(1);
             let line = Line::from(vec![
-                Span::styled(format!("{QUEUE_GLYPH} "), rule()),
+                Span::styled(format!("{QUEUE_GLYPH} "), muted()),
                 Span::styled(marker, muted()),
-                Span::styled(summary(&q.text, room), dim()),
+                Span::styled(summary(&q.text, room), muted()),
             ]);
             line.render(
                 Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, top + r as u16, width, 1),
@@ -54,7 +54,7 @@ impl Component for QueueLines {
         }
         if items.len() > QUEUE_ROWS && avail_rows > QUEUE_ROWS {
             let more = format!("  +{} more", items.len() - QUEUE_ROWS);
-            Line::styled(more, rule()).render(
+            Line::styled(more, muted()).render(
                 Rect::new(
                     area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
                     top + QUEUE_ROWS as u16,
