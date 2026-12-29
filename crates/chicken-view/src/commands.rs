@@ -42,6 +42,7 @@ const ALIASES: &[Command] = &[Command { name: "/exit", args: "", about: "leave c
 /// Every command, in menu order. Arguments are all optional.
 pub const COMMANDS: &[Command] = &[
     Command { name: "/agents", args: "", about: "list subagents (Ctrl+T)" },
+    Command { name: "/btw", args: "<question>", about: "quick side question without touching thread history" },
     Command { name: "/compact", args: "", about: "compact context now while keeping JS state" },
     Command { name: "/copy", args: "[N]", about: "copy the last reply (or the Nth last) as Markdown" },
     Command { name: "/fast", args: "on|off", about: "fast mode, billed higher; alone, toggle it" },

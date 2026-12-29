@@ -33,6 +33,14 @@ impl UsagePanel {
     }
 }
 
+fn fmt_toks(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else {
+        tokens(n)
+    }
+}
+
 fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
     let rem = w.remaining_percent();
     let filled = ((rem / 100.0) * BAR_CELLS as f64).round() as usize;
@@ -234,19 +242,19 @@ impl Component for UsagePanel {
         } else {
             let mut spans = vec![
                 Span::styled(format!("{:<LABEL_COL$}", "Chat"), dim()),
-                Span::styled(format!("{} in", tokens(tot.input_tokens)), ink()),
+                Span::styled(format!("{} in", fmt_toks(tot.input_tokens)), ink()),
                 Span::styled(" · ", rule()),
-                Span::styled(format!("{} out", tokens(tot.output_tokens)), ink()),
+                Span::styled(format!("{} out", fmt_toks(tot.output_tokens)), ink()),
             ];
             if tot.reasoning_output_tokens > 0 {
                 spans.push(Span::styled(
-                    format!(" ({} reasoning)", tokens(tot.reasoning_output_tokens)),
+                    format!(" ({} reasoning)", fmt_toks(tot.reasoning_output_tokens)),
                     muted(),
                 ));
             }
             if calls > 0 {
                 spans.push(Span::styled(
-                    format!(" · {calls} call{}", if calls == 1 { "" } else { "s" }),
+                    format!(" · {calls} request{}", if calls == 1 { "" } else { "s" }),
                     dim(),
                 ));
             }
@@ -259,7 +267,7 @@ impl Component for UsagePanel {
         // Row 3: Cache breakdown.
         let cache_line = if tot.input_tokens > 0 {
             let pct = 100.0 * tot.cached_input_tokens as f64 / tot.input_tokens.max(1) as f64;
-            let fresh = tot.input_tokens.saturating_sub(tot.cached_input_tokens);
+            let uncached = tot.input_tokens.saturating_sub(tot.cached_input_tokens);
             let pct_color = if pct >= 70.0 {
                 green()
             } else if pct >= 35.0 {
@@ -272,9 +280,9 @@ impl Component for UsagePanel {
                 Span::styled(format!("{pct:.0}% hit"), pct_color),
                 Span::styled(
                     format!(
-                        " · {} cached · {} fresh",
-                        tokens(tot.cached_input_tokens),
-                        tokens(fresh),
+                        " · {} cached · {} uncached",
+                        fmt_toks(tot.cached_input_tokens),
+                        fmt_toks(uncached),
                     ),
                     muted(),
                 ),

@@ -19,6 +19,7 @@ use voice::Voice;
 use crate::mascot;
 use crate::term::{self, Progress, Term};
 use crate::ui::agents::AgentDock;
+use crate::ui::btw::{BtwPanel, BtwState};
 use crate::ui::commands::CommandMenu;
 use crate::ui::composer::ComposerView;
 use crate::ui::expanded::ExpandedImage;
@@ -169,6 +170,7 @@ pub struct App {
     followups: VecDeque<String>,
     intro: Instant,
     dirty: bool,
+    last_draw: Instant,
     /// Voice-note recording and playback (`app/voice.rs`).
     voice: Voice,
     /// The models `/model` offers: the cached catalog, replaced by the live one once fetched.
@@ -192,6 +194,8 @@ pub struct App {
     overlay_rect: Option<Rect>,
     /// Active mouse-drag text selection (highlighted on screen and copied on release).
     selection: Option<Selection>,
+    /// Only the selected text needs to survive ratatui's frame buffer swap.
+    selected_text: String,
     /// Brief notice shown right above the composer rule (e.g. `✓ Copied 30 lines`).
     toast: Option<(String, Instant)>,
     /// Prompts stashed on this thread via `Ctrl+S` (LIFO, persisted in `stash.json`).
@@ -208,8 +212,10 @@ pub struct App {
     title_tx: mpsc::UnboundedSender<String>,
     /// Shared live subscription usage fetch state for `/usage`.
     account_usage: Arc<Mutex<UsageFetch>>,
-    /// Signals a redraw when a background `/usage` fetch completes.
+    /// Signals a redraw when a background `/usage` or `/btw` task updates.
     usage_tx: mpsc::UnboundedSender<()>,
+    /// Cancels an in-flight `/btw` side-question stream when its card is dismissed.
+    btw_cancel: Option<tokio::sync::watch::Sender<bool>>,
     /// Whether live macOS appearance polling should auto-switch light/dark theme.
     follow_os_theme: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -221,6 +227,7 @@ pub struct ChatOptions {
     pub http: reqwest::Client,
     /// Offline: no catalog fetch, nothing remembered.
     pub demo: bool,
+    pub resumed: bool,
     pub verbose: bool,
     pub focus: bool,
 }
@@ -298,6 +305,7 @@ impl App {
         }
         self.dirty = false;
         let now = Instant::now();
+        self.last_draw = now;
         let settings = self.handle.settings();
         let model = self.handle.model();
         let quit_armed = self.quit_until.is_some_and(|t| now < t);
@@ -311,6 +319,7 @@ impl App {
         }
         let toast = self.toast.as_ref().map(|(msg, _)| msg.clone());
         let selection = self.selection;
+        let mut selected_text = String::new();
         let recording = self.voice.view();
         // Disjoint borrows: components draw mutably while `Cx` reads the session.
         let Self {
@@ -433,8 +442,10 @@ impl App {
                 && sel.anchor != sel.focus
             {
                 paint_selection(canvas.buf, area, sel.anchor, sel.focus);
+                selected_text = term::extract_selection_from_buffer(canvas.buf, sel.anchor, sel.focus);
             }
         })?;
+        self.selected_text = selected_text;
         self.bottom_row = bottom_row;
         self.footer_cols = footer_cols;
         self.stash_row = stash_row;
@@ -579,8 +590,14 @@ impl App {
             }
             _ => {}
         }
-        self.root().apply(&ev);
-        self.dirty = true;
+        // A fragment still in the chunker only needs a status refresh at animation
+        // cadence. Don't draw it twice: a ready word has its own earlier deadline.
+        let now = Instant::now();
+        let prose = self.root().prose_rev();
+        self.root().apply_at(&ev, now);
+        self.dirty |= !matches!(ev, AgentEvent::TextDelta { .. })
+            || self.root().prose_rev() != prose
+            || now.duration_since(self.last_draw) >= TICK;
     }
 
     fn loaded(&mut self, msg: Loaded) {
@@ -835,10 +852,49 @@ impl App {
         });
     }
 
+    /// `/btw <question>`: ephemeral side question against the cached thread context.
+    fn btw_command(&mut self, args: &str) {
+        let q = args.trim();
+        if q.is_empty() {
+            self.note("Usage: /btw <question> · asks a side question without touching thread history", Tone::Muted);
+            return;
+        }
+        if let Some(prev) = self.btw_cancel.take() {
+            let _ = prev.send(true);
+        }
+        let state = Arc::new(Mutex::new(BtwState::new(q.to_owned())));
+        let (mut rx, cancel_tx) = self.handle.ask_btw(q.to_owned());
+        self.btw_cancel = Some(cancel_tx);
+        self.overlay = Some(Box::new(BtwPanel::new(state.clone())));
+        let wake_tx = self.usage_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                {
+                    let mut st = state.lock().unwrap();
+                    match ev {
+                        chicken_core::engine::BtwEvent::Delta(d) => st.answer.push_str(&d),
+                        chicken_core::engine::BtwEvent::Done => st.done = true,
+                        chicken_core::engine::BtwEvent::Error(e) => {
+                            st.done = true;
+                            st.error = Some(e);
+                        }
+                    }
+                }
+                let _ = wake_tx.send(());
+            }
+            {
+                let mut st = state.lock().unwrap();
+                st.done = true;
+            }
+            let _ = wake_tx.send(());
+        });
+    }
+
     /// A known slash command, at any time. `/compact` and `/new` need the engine between turns.
     fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
         let running = self.root().is_running();
         match name {
+            "/btw" => self.btw_command(args),
             "/fast" => self.fast_command(args),
             "/focus" => self.focus_command(args),
             "/yolo" => self.yolo_command(args),
@@ -1261,7 +1317,21 @@ impl App {
                 self.handle.answer_question(&id, response);
             }
             Action::RefreshUsage => self.refresh_account_usage(),
+            Action::CopyText(text) => {
+                let lines = text.trim_end().lines().count();
+                match term::copy_to_clipboard(&text) {
+                    Ok(()) => self.show_toast(if lines > 1 {
+                        format!("✓ Copied {lines} lines")
+                    } else {
+                        "✓ Copied".into()
+                    }),
+                    Err(e) => self.note(format!("! Copy: {e:#}"), Tone::Error),
+                }
+            }
             Action::Back => {
+                if let Some(cancel) = self.btw_cancel.take() {
+                    let _ = cancel.send(true);
+                }
                 if self.overlay.take().is_none() && self.stack.len() > 1 {
                     self.select_main();
                 }
@@ -1311,12 +1381,20 @@ impl App {
                 match m.kind {
                     MouseEventKind::ScrollUp => {
                         self.selection = None;
+                        if self.overlay.as_mut().is_some_and(|o| o.scroll(WHEEL_ROWS)) {
+                            self.dirty = true;
+                            return Next::Stay;
+                        }
                         self.pane().transcript.scroll_by(WHEEL_ROWS);
                         self.dirty = true;
                         return Next::Stay;
                     }
                     MouseEventKind::ScrollDown => {
                         self.selection = None;
+                        if self.overlay.as_mut().is_some_and(|o| o.scroll(-WHEEL_ROWS)) {
+                            self.dirty = true;
+                            return Next::Stay;
+                        }
                         self.pane().transcript.scroll_by(-WHEEL_ROWS);
                         self.dirty = true;
                         return Next::Stay;
@@ -1346,9 +1424,9 @@ impl App {
                         sel.dragging = false;
                         // Drag selection: keep highlight and copy to clipboard.
                         if sel.anchor != sel.focus {
-                            let text = self.term.extract_selection(sel.anchor, sel.focus);
+                            let text = &self.selected_text;
                             self.selection = Some(sel);
-                            if !text.is_empty() && term::copy_to_clipboard(&text).is_ok() {
+                            if !text.is_empty() && term::copy_to_clipboard(text).is_ok() {
                                 let n = text.lines().count();
                                 let msg = if n > 1 {
                                     format!("✓ Copied {n} lines")
@@ -1486,8 +1564,8 @@ impl App {
             && let Some(sel) = self.selection
             && sel.anchor != sel.focus
         {
-            let text = self.term.extract_selection(sel.anchor, sel.focus);
-            if !text.is_empty() && term::copy_to_clipboard(&text).is_ok() {
+            let text = &self.selected_text;
+            if !text.is_empty() && term::copy_to_clipboard(text).is_ok() {
                 let n = text.lines().count();
                 self.show_toast(if n > 1 {
                     format!("✓ Copied {n} lines")
@@ -1896,16 +1974,17 @@ pub async fn chat(
     let (initial_light, auto_follow_os) = term.detect_light_mode();
     crate::ui::theme::set_light(initial_light);
     let follow_os_theme = Arc::new(std::sync::atomic::AtomicBool::new(auto_follow_os));
-    let (theme_tx, mut theme_rx) = mpsc::unbounded_channel();
+    let (tx, mut theme_rx) = mpsc::unbounded_channel();
     {
         let follow = follow_os_theme.clone();
-        let tx = theme_tx.clone();
         tokio::spawn(async move {
             let mut last = initial_light;
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Startup already checked the OS; don't poll again until the first delay.
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = tx.closed() => break, // also stop polling on /new or /resume
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 if !follow.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
@@ -1937,7 +2016,9 @@ pub async fn chat(
         root.transcript.pose = 0;
     }
     let restored = root.session.restore(engine.history());
-    if !opts.demo {
+    // Loading usage discovers subagents by opening every local thread header.
+    // A fresh UUID cannot have prior calls or children.
+    if opts.resumed {
         let (prior_usage, prior_calls) = chicken_core::session::load_session_usage(&opts.home, &sid);
         if prior_calls > 0 {
             root.session.seed_usage(prior_usage, prior_calls);
@@ -1972,6 +2053,7 @@ pub async fn chat(
         followups: VecDeque::new(),
         intro: Instant::now(),
         dirty: true,
+        last_draw: Instant::now(),
         voice: Voice::default(),
         catalog: opts.catalog,
         fresh_catalog,
@@ -1984,6 +2066,7 @@ pub async fn chat(
         focused: true,
         overlay_rect: None,
         selection: None,
+        selected_text: String::new(),
         toast: None,
         stash: saved_stash,
         stash_row: None,
@@ -1993,6 +2076,7 @@ pub async fn chat(
         title_tx,
         account_usage,
         usage_tx,
+        btw_cancel: None,
         follow_os_theme,
     };
     crate::ui::highlight::preload();

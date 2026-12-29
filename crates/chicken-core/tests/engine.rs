@@ -1954,3 +1954,38 @@ async fn loop_tool_schedules_and_wakes_idle_engine() {
     let r2 = eng.run_wakeup_turn(&wake).await.unwrap();
     assert_eq!(r2.final_text, "Loss is 0.42 and dropping.");
 }
+
+#[tokio::test]
+async fn btw_uses_cached_history_without_polluting_thread() {
+    use chicken_core::engine::BtwEvent;
+
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::new(vec![
+        vec![text("Initial reply about emerald widgets.")],
+        vec![text("They are emerald because of the theme.")],
+    ]);
+    let (mut eng, handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    eng.run_turn("Explain emerald widgets", vec![]).await.unwrap();
+    let history_before = eng.history().len();
+
+    let (mut rx, _cancel) = handle.ask_btw("why emerald?".into());
+    let mut answer = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            BtwEvent::Delta(d) => answer.push_str(&d),
+            BtwEvent::Done => break,
+            BtwEvent::Error(e) => panic!("btw failed: {e}"),
+        }
+    }
+    assert_eq!(answer, "They are emerald because of the theme.");
+    assert_eq!(
+        eng.history().len(),
+        history_before,
+        "/btw must never append to the main thread history"
+    );
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    let btw_users = user_texts(&reqs[1]);
+    assert!(btw_users.iter().any(|t| t.contains("Explain emerald widgets")));
+    assert!(btw_users.iter().any(|t| t.contains("why emerald?")));
+}

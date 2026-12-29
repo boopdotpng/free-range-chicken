@@ -302,6 +302,14 @@ impl AgentEntry {
     }
 }
 
+/// Streaming updates from an ephemeral `/btw` side question.
+#[derive(Debug, Clone)]
+pub enum BtwEvent {
+    Delta(String),
+    Done,
+    Error(String),
+}
+
 /// Cheap, cloneable remote control for a running engine (for the frontend).
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -525,6 +533,72 @@ impl EngineHandle {
     /// Active recurring loops on this thread, ordered by next firing.
     pub fn list_loops(&self) -> Vec<LoopSnapshot> {
         self.shared.loops.list()
+    }
+
+    /// Ask an ephemeral side question (`/btw`) against the thread's committed KV-cached history
+    /// without touching `engine.history`, `events.jsonl`, or any running turn. Runs with no tools
+    /// and low effort for a fast, concise reply; cancel via the returned `watch::Sender<bool>`.
+    pub fn ask_btw(
+        &self,
+        question: String,
+    ) -> (mpsc::UnboundedReceiver<BtwEvent>, watch::Sender<bool>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let client = self.client.fork();
+        let model = self.model();
+        let settings = self.settings();
+        let session_id = self.session_id();
+        let mut history = self.shared.history_snapshot.lock().unwrap().clone();
+        history.push(HistoryItem::User {
+            source: UserSource::Human,
+            text: format!(
+                "[Quick side question (/btw) — not added to the main thread; no tools available. \
+Answer concisely and directly.]\n\n{}",
+                question.trim()
+            ),
+            images: Vec::new(),
+            audio: Vec::new(),
+        });
+        let cfg = RequestConfig {
+            model: model.slug.clone(),
+            effort: model.clamp_effort(ReasoningEffort::Low),
+            summary_mode: ReasoningSummaryMode::Off,
+            fast_tier: settings.fast,
+            session_id,
+            tools: Vec::new(),
+        };
+        tokio::spawn(async move {
+            let (wtx, mut wrx) = mpsc::unbounded_channel::<WireEvent>();
+            let tx_stream = tx.clone();
+            let forward = tokio::spawn(async move {
+                let mut saw_delta = false;
+                while let Some(ev) = wrx.recv().await {
+                    match ev {
+                        WireEvent::TextDelta { delta, .. } => {
+                            saw_delta = true;
+                            if tx_stream.send(BtwEvent::Delta(delta)).is_err() {
+                                break;
+                            }
+                        }
+                        WireEvent::TextDone { full, .. } if !saw_delta && !full.is_empty() => {
+                            let _ = tx_stream.send(BtwEvent::Delta(full));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let res = client.stream_turn(&cfg, &history, wtx, cancel_rx).await;
+            let _ = forward.await;
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(BtwEvent::Done);
+                }
+                Err(e) => {
+                    let _ = tx.send(BtwEvent::Error(format!("{e:#}")));
+                }
+            }
+        });
+        (rx, cancel_tx)
     }
 }
 
@@ -1059,6 +1133,7 @@ impl Engine {
         if matches!(&res, Ok((_, false, false))) {
             self.maybe_compact(true).await;
         }
+        *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
         self.shared.input.lock().unwrap().running = false;
         if let Err(e) = &res {
             self.emit(AgentEvent::Error {
@@ -1477,7 +1552,13 @@ impl Engine {
 
         let estimate = self.estimated_next_input();
         let swap_at = if idle { at.idle_swap } else { at.swap };
-        if estimate >= swap_at && self.compactions_this_turn < 3 {
+        let ready_now = matches!(self.compactor, Some(Compactor::Ready { .. }));
+        // Swap immediately once a background summary is ready (keeps the carried tail tiny and
+        // avoids paying high input tokens while sitting on a finished summary), or force-swap
+        // when crossing `swap_at`.
+        let should_swap =
+            self.compactions_this_turn < 3 && (estimate >= swap_at || (ready_now && estimate >= at.start));
+        if should_swap {
             if idle && !matches!(self.compactor, Some(Compactor::Ready { .. })) {
                 // Never make an idle user wait; just make sure a summary is on its way.
                 if self.compactor.is_none() {

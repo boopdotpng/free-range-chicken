@@ -499,13 +499,21 @@ impl Session {
         self.rev
     }
 
+    /// Revision of the visible streaming block. Held deltas only affect the token estimate.
+    pub fn prose_rev(&self) -> Option<u64> {
+        self.text.map(|i| self.items[i].rev)
+    }
+
     pub fn is_running(&self) -> bool {
         self.turn.is_some()
     }
 
-    /// The model can keep working during a background summary, or pause to wait for it.
+    /// True only while a turn is actually blocked waiting on compaction (silent background
+    /// compaction never puts a stuck `compacting…` badge beside `Working`).
     pub fn is_compacting(&self) -> bool {
-        self.compacting || self.turn.as_ref().is_some_and(|t| t.shown == Phase::Compacting)
+        self.turn
+            .as_ref()
+            .is_some_and(|t| t.shown == Phase::Compacting)
     }
 
     /// The stretch calls are joining right now, if any.
@@ -1325,7 +1333,7 @@ impl Session {
             .find_map(|a| a.session.find_agent_mut(activity_id))
     }
 
-    /// Commit held prose on a stall and advance held phase labels. True if anything here or
+    /// Commit any prose due this frame and advance held phase labels. True if anything here or
     /// in a subagent changed.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;

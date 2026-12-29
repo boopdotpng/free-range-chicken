@@ -167,6 +167,9 @@ pub fn layout(
             prefixed("", "", &[Span::styled(text.clone(), color)], width)
         }
         Block::Divider { text, detail } => {
+            if cx.focus && !cx.details {
+                return laid;
+            }
             let dim = Style::new().fg(super::theme::dim());
             let mut lines = prefixed("── ", "   ", &[Span::styled(text.clone(), dim)], width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {

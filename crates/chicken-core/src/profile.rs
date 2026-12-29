@@ -37,7 +37,7 @@ impl CompactAt {
 
 impl Default for CompactAt {
     fn default() -> Self {
-        Self { start: 220_000, swap: 250_000, idle_swap: 230_000, refresh_tail: 15_000 }
+        Self { start: 240_000, swap: 260_000, idle_swap: 245_000, refresh_tail: 15_000 }
     }
 }
 

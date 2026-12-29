@@ -75,10 +75,20 @@ mod tests {
         let start = Instant::now();
         session.begin_turn(start);
         let now = start + Duration::from_secs(40);
-        for background in [true, false] {
-            session.apply_at(&chicken_core::types::AgentEvent::CompactionStarted { background }, now);
-            assert_eq!(heading(&session, start, now, true, false).to_string(), "✦ Working 40s  compacting…");
-        }
+        // Background compaction stays quiet; blocking foreground compaction labels the clock.
+        session.apply_at(
+            &chicken_core::types::AgentEvent::CompactionStarted { background: true },
+            now,
+        );
+        assert_eq!(heading(&session, start, now, true, false).to_string(), "✦ Working 40s");
+        session.apply_at(
+            &chicken_core::types::AgentEvent::CompactionStarted { background: false },
+            now,
+        );
+        assert_eq!(
+            heading(&session, start, now, true, false).to_string(),
+            "✦ Working 40s  compacting…"
+        );
     }
 
     #[test]

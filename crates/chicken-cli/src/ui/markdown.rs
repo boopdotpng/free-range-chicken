@@ -1,6 +1,5 @@
-//! Assistant prose as styled, wrapped lines. The chunker only commits complete sentences, lines,
-//! table rows and fenced blocks, so re-rendering committed text never shows half-parsed
-//! Markdown; a table grows by whole rows while it streams.
+//! Assistant prose as styled, wrapped lines. The chunker streams whole words,
+//! holding unfinished spans and committing tables and fences by complete rows.
 use super::highlight;
 use super::theme::{code, dim, link, muted, row_rule, rule};
 use super::wrap::{self, wrap};
@@ -30,7 +29,6 @@ pub struct InlineImage {
 const MD_THUMB_COLS: u16 = 40;
 const MD_THUMB_ROWS: u16 = 9;
 
-#[cfg(test)]
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     render_inner(text, width, None, None, 24).0
 }
@@ -569,6 +567,15 @@ fn chop(line: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows = vec![Vec::new()];
     let mut cols = 0;
     for span in line {
+        // Most highlighted tokens already fit. Keep the original String instead
+        // of allocating and copying it one grapheme at a time.
+        if cols + span.content.len() <= width && span.content.is_ascii()
+            && !span.content.bytes().any(|b| b.is_ascii_control())
+        {
+            cols += span.content.len();
+            rows.last_mut().expect("row").push(span);
+            continue;
+        }
         let mut text = String::new();
         for g in span.content.graphemes(true) {
             let w = g.width();

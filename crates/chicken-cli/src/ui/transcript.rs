@@ -406,8 +406,12 @@ impl Component for TranscriptView {
         let has_inline = inline_turn.is_some() || waiting_job.is_some();
         let inline_gap = usize::from(has_inline && total > 0);
         let inline_rows = inline_gap + usize::from(has_inline);
+        // Always keep 1 consistent blank row between the transcript and the composer rule so
+        // `Working …` never touches the top border or jumps between 0 and 1 rows of breathing room.
+        let content_rows = total + banner + inline_rows;
+        let bottom_pad = usize::from(content_rows > 0);
         let rows = self.steady(
-            total + banner + inline_rows,
+            content_rows + bottom_pad,
             cx.session.items.len(),
             cx.session.is_running(),
         );

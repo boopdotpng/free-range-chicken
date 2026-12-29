@@ -18,6 +18,7 @@
 //! composer, then `App::global_key`.
 pub mod agents;
 pub mod blocks;
+pub mod btw;
 pub mod commands;
 pub mod composer;
 pub mod expanded;
@@ -180,6 +181,8 @@ pub enum Action {
     },
     /// Re-fetch Codex subscription usage bars while `/usage` is open.
     RefreshUsage,
+    /// Copy arbitrary text to the clipboard (e.g. `c` inside `/btw`).
+    CopyText(String),
     /// Close the overlay or pop the top pane.
     Back,
 }
@@ -214,5 +217,9 @@ pub trait Overlay: Component {
     /// Left click (without dragging) while this overlay is open. Default ignores it.
     fn click(&mut self, _col: u16, _row: u16) -> Outcome {
         Outcome::Ignored
+    }
+    /// Mouse wheel scroll while this overlay is open (`delta > 0` scrolls up).
+    fn scroll(&mut self, _delta: i32) -> bool {
+        false
     }
 }

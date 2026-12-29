@@ -113,9 +113,9 @@ impl AccountUsage {
         let raw = self.plan_type.as_deref()?;
         let label = match raw.to_ascii_lowercase().as_str() {
             "plus" => "Plus",
-            "pro" => "Pro",
-            "prolite" => "Pro Lite",
-            "promax" => "Pro Max",
+            "prolite" => "Pro 100",
+            "pro" => "Pro 200",
+            "promax" => "Pro 500",
             "team" => "Team",
             "enterprise" => "Enterprise",
             "edu" => "Edu",
@@ -399,7 +399,7 @@ mod tests {
             ]
         }"#;
         let u = parse_account_usage(json).unwrap();
-        assert_eq!(u.plan_label().as_deref(), Some("Pro"));
+        assert_eq!(u.plan_label().as_deref(), Some("Pro 200"));
         assert!(u.allowed && !u.limit_reached);
         let p = u.primary.as_ref().unwrap();
         assert_eq!(p.label(), "5h limit");
