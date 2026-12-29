@@ -346,7 +346,6 @@ pub fn developer_prompt(
     mcp_manifest: &str,
     system_override: Option<&str>,
     company: bool,
-    fence: crate::security::FenceMode,
 ) -> String {
     let mut out = String::new();
     if let Some(sys) = system_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -359,7 +358,6 @@ pub fn developer_prompt(
         out.push_str("\n\n");
     }
 
-    let fence_label = if fence.is_yolo() { "yolo" } else { "standard" };
     let tools = available_cli_tools();
     let tools_line = if tools.is_empty() {
         String::new()
@@ -367,14 +365,13 @@ pub fn developer_prompt(
         format!("notable_tools: {tools}\n")
     };
     out.push_str(&format!(
-        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n{}credential_fence: {}\n</environment>\n",
+        "<environment>\ncwd: {}\nplatform: {} {}\ndate: {}\nshell: {}\n{}</environment>\n",
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         chrono::Local::now().format("%Y-%m-%d"),
         resolve_shell(),
         tools_line,
-        fence_label,
     ));
 
     for (path, text) in &workspace.instruction_files {

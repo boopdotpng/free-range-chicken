@@ -583,7 +583,6 @@ impl Engine {
                 &mcp,
                 opts.depth == 0,
                 opts.trust_workspace,
-                opts.fence,
             )
             .await
         };
@@ -1584,7 +1583,6 @@ impl Engine {
             &self.mcp,
             self.depth == 0,
             self.trust_workspace,
-            self.broker.fence_mode(),
         )
         .await
         {
@@ -1612,19 +1610,12 @@ async fn base_history(
     mcp: &McpManager,
     company: bool,
     trust_workspace: bool,
-    fence: crate::security::FenceMode,
 ) -> Vec<HistoryItem> {
     let workspace = discover_workspace_filtered(cwd, trust_workspace);
     let manifest = mcp.compact_manifest().await;
     let system_override = std::fs::read_to_string(home.join("system.md")).ok();
-    let prompt = profile::developer_prompt(
-        cwd,
-        &workspace,
-        &manifest,
-        system_override.as_deref(),
-        company,
-        fence,
-    );
+    let prompt =
+        profile::developer_prompt(cwd, &workspace, &manifest, system_override.as_deref(), company);
     vec![HistoryItem::Developer { text: prompt }]
 }
 

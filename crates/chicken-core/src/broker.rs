@@ -1350,18 +1350,28 @@ impl ToolBroker {
                 let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
-                let err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                let mut err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
                 let exit = status.code();
                 #[cfg(unix)]
                 let signal = std::os::unix::process::ExitStatusExt::signal(&status);
                 #[cfg(not(unix))]
                 let signal: Option<i32> = None;
+                let ok = exit == Some(0);
+                if !ok
+                    && let Some(hint) =
+                        security::bash_fence_hint(command, &err_str, &self.chicken_home, mode)
+                {
+                    if !err_str.is_empty() && !err_str.ends_with('\n') {
+                        err_str.push('\n');
+                    }
+                    err_str.push_str(hint);
+                    err_str.push('\n');
+                }
                 let combined = format!(
                     "$ {command}\n[exit={:?} signal={:?} | {duration_ms}ms]\n--- stdout ---\n{out_str}\n--- stderr ---\n{err_str}\n",
                     exit, signal
                 );
                 let log_path = self.session.lock().await.save_log("bash", &combined);
-                let ok = exit == Some(0);
                 let settled = if ok {
                     format!("Ran `{short_cmd}`")
                 } else if let Some(sig) = signal {

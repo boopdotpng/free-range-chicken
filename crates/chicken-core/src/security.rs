@@ -231,11 +231,58 @@ pub fn is_protected_path_with_home(path: &Path, home: &Path, chicken_home: &Path
 pub fn check_path(path: &Path, chicken_home: &Path, mode: FenceMode) -> Result<()> {
     if is_protected_path(path, chicken_home, mode) {
         bail!(
-            "Permission denied: {} is a protected credential path (use /yolo or --yolo to allow)",
+            "Permission denied: {} is blocked by Chicken's local credential fence \
+(protects SSH/cloud keys, keychains, browser profiles, and Chicken auth). \
+Ask the user to run /yolo if access is genuinely needed.",
             path.display()
         );
     }
     Ok(())
+}
+
+/// If a failed shell command looks like it hit Chicken's local credential fence (Seatbelt or
+/// `bwrap`), return a concise factual note so the model understands why the OS denied access.
+pub fn bash_fence_hint(
+    command: &str,
+    stderr: &str,
+    chicken_home: &Path,
+    mode: FenceMode,
+) -> Option<&'static str> {
+    if mode == FenceMode::Yolo {
+        return None;
+    }
+    let err_lower = stderr.to_ascii_lowercase();
+    let looks_denied = err_lower.contains("operation not permitted")
+        || err_lower.contains("permission denied")
+        || err_lower.contains("sandbox_apply");
+    if !looks_denied {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let haystack = format!("{command}\n{stderr}");
+    let touches_protected = protected_entries(&home, chicken_home).into_iter().any(|entry| {
+        if let Some(full) = entry.path.to_str()
+            && haystack.contains(full)
+        {
+            return true;
+        }
+        if let Ok(rel) = entry.path.strip_prefix(&home)
+            && let Some(rel_s) = rel.to_str()
+            && !rel_s.is_empty()
+            && haystack.contains(rel_s)
+        {
+            return true;
+        }
+        false
+    });
+    if touches_protected || err_lower.contains("sandbox_apply") {
+        Some(
+            "[Blocked by Chicken's local credential fence — protects SSH/cloud keys, keychains, \
+browser profiles, and Chicken auth. Ask the user to run /yolo if access is genuinely needed.]",
+        )
+    } else {
+        None
+    }
 }
 
 /// Escape a path string for inclusion in a macOS Seatbelt (SBPL) double-quoted literal.
