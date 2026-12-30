@@ -10,22 +10,18 @@
 use std::time::Instant;
 
 use chicken_core::auth::{load_credentials, ORIGINATOR};
-use chicken_core::types::{HistoryItem, ReasoningEffort, ReasoningSummaryMode};
-use chicken_core::wire::{CodexModel, RequestConfig, WireEvent, CODEX_SSE_URL};
+use chicken_core::types::{HistoryItem, ReasoningEffort};
+use chicken_core::wire::{CodexModel, CODEX_SSE_URL};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
+
+mod support;
 
 fn synthetic_history() -> Vec<HistoryItem> {
     let filler = "fn step(x: u32) -> u32 { x.wrapping_mul(2654435761) >> 7 }\n".repeat(150);
     vec![
         HistoryItem::Developer { text: "You are a coding agent working in /tmp/demo.".into() },
-        HistoryItem::User {
-            source: chicken_core::types::UserSource::Human,
-            text: "Port the strided row copy to v3. Constraint: keep the public API stable. The magic word is PERIWINKLE.".into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![],
-        },
+        support::user("Port the strided row copy to v3. Constraint: keep the public API stable. The magic word is PERIWINKLE.", vec![]),
         HistoryItem::AssistantMessage { id: None, phase: Some("commentary".into()), text: "Reading the kernel first.".into() },
         HistoryItem::ToolCall {
             id: "fc_probe_1".into(),
@@ -123,25 +119,11 @@ async fn main() -> anyhow::Result<()> {
     replay.extend(output.clone());
     replay.push(json!({"type":"message","role":"user","content":[{"type":"input_text",
         "text":"[tail] The build finished. Without using tools: what is the magic word, what constraint did I give, and what bit width bug did you find? One line."}]}));
-    let cfg = RequestConfig {
-        model: chicken_core::types::DEFAULT_MODEL.into(),
-        effort: ReasoningEffort::Low,
-        summary_mode: ReasoningSummaryMode::Off,
-        fast_tier: false,
-        session_id: uuid::Uuid::now_v7().to_string(),
-        tools: vec![],
-    };
+    let cfg = support::config(ReasoningEffort::Low);
     let model = CodexModel::new(http.clone());
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, printer) = support::text_stream(true);
     let (_c, cancel_rx) = watch::channel(false);
-    let printer = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if let WireEvent::TextDelta { delta, .. } = ev {
-                print!("{delta}");
-            }
-        }
-        println!();
-    });
+
     let started = Instant::now();
     let res = model.stream_raw(&cfg, replay, tx, cancel_rx).await;
     let _ = printer.await;

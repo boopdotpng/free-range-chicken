@@ -5,11 +5,11 @@ use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::usage::{AccountUsage, RateWindow, estimate_api_cost, format_usd};
 use chicken_view::format::tokens;
+use unicode_width::UnicodeWidthStr as _;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use std::sync::{Arc, Mutex};
 
 const BAR_CELLS: usize = 20;
@@ -34,11 +34,7 @@ impl UsagePanel {
 }
 
 fn fmt_toks(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else {
-        tokens(n)
-    }
+    tokens(n)
 }
 
 fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
@@ -46,19 +42,12 @@ fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
     let filled = ((rem / 100.0) * BAR_CELLS as f64).round() as usize;
     let filled = filled.min(BAR_CELLS);
     let empty = BAR_CELLS - filled;
-    let bar_color = if rem <= 10.0 {
-        failed()
+    let (bar_color, pct_color) = if rem <= 10.0 {
+        (failed(), failed())
     } else if rem <= 25.0 {
-        accent()
+        (accent(), accent())
     } else {
-        green()
-    };
-    let pct_color = if rem <= 10.0 {
-        failed()
-    } else if rem <= 25.0 {
-        accent()
-    } else {
-        ink()
+        (green(), ink())
     };
     let spans = vec![
         Span::styled(format!("{label:<LABEL_COL$}"), dim()),
@@ -72,24 +61,7 @@ fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
 
 impl Component for UsagePanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if area.width < 12 || area.height < 2 {
-            return;
-        }
-        if area.width < 34 || area.height < 8 {
-            let panel_h = 2u16.min(area.height);
-            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-            canvas.overlay_rect = Some(panel);
-            Clear.render(panel, canvas.buf);
-            Line::styled("Usage (widen)", accent()).render(
-                Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1),
-                canvas.buf,
-            );
-            if panel_h > 1 {
-                Line::styled("esc back", dim()).render(
-                    Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1),
-                    canvas.buf,
-                );
-            }
+        if !canvas.panel_fits(area, 34, 8, "Usage (widen)") {
             return;
         }
 
@@ -99,66 +71,35 @@ impl Component for UsagePanel {
         // Build subscription limit lines dynamically so extra buckets/credits never clip.
         let mut limit_lines: Vec<Line<'static>> = Vec::new();
         let mut plan_badge: Option<String> = None;
+        let info = |label: &str, text| {
+            let label = Span::styled(format!("{label:<LABEL_COL$}"), dim());
+            Line::from(truncate(vec![label, text], width))
+        };
         match &fetched {
-            UsageFetch::Loading => {
-                limit_lines.push(Line::from(truncate(
-                    vec![
-                        Span::styled(format!("{:<LABEL_COL$}", "Limits"), dim()),
-                        Span::styled("fetching Codex subscription usage…", muted()),
-                    ],
-                    width,
-                )));
-            }
-            UsageFetch::Demo => {
-                limit_lines.push(Line::from(truncate(
-                    vec![
-                        Span::styled(format!("{:<LABEL_COL$}", "Limits"), dim()),
-                        Span::styled("offline demo (no account probe)", dim()),
-                    ],
-                    width,
-                )));
-            }
-            UsageFetch::Failed(err) => {
-                limit_lines.push(Line::from(truncate(
-                    vec![
-                        Span::styled(format!("{:<LABEL_COL$}", "Limits"), dim()),
-                        Span::styled(format!("unavailable ({err})"), failed()),
-                    ],
-                    width,
-                )));
-            }
+            UsageFetch::Loading => limit_lines.push(info(
+                "Limits", Span::styled("fetching Codex subscription usage…", muted()),
+            )),
+            UsageFetch::Demo => limit_lines.push(info(
+                "Limits", Span::styled("offline demo (no account probe)", dim()),
+            )),
+            UsageFetch::Failed(err) => limit_lines.push(info(
+                "Limits", Span::styled(format!("unavailable ({err})"), failed()),
+            )),
             UsageFetch::Ready(acct) => {
                 plan_badge = acct.plan_label();
-                if let Some(p) = &acct.primary {
-                    limit_lines.push(rate_bar_line(&p.label(), p, width));
-                }
-                if let Some(s) = &acct.secondary {
-                    limit_lines.push(rate_bar_line(&s.label(), s, width));
+                for w in acct.primary.iter().chain(&acct.secondary) {
+                    limit_lines.push(rate_bar_line(&w.label(), w, width));
                 }
                 for extra in &acct.additional {
-                    let short_name = extra
-                        .name
-                        .split('-')
-                        .next_back()
-                        .unwrap_or(&extra.name);
                     if let Some(w) = extra.primary.as_ref().or(extra.secondary.as_ref()) {
-                        let lbl = if short_name.len() + 1 < LABEL_COL {
-                            short_name.to_owned()
-                        } else {
-                            "Extra".to_owned()
-                        };
-                        limit_lines.push(rate_bar_line(&lbl, w, width));
+                        let name = extra.name.rsplit('-').next().unwrap_or(&extra.name);
+                        let label = if name.width() + 1 < LABEL_COL { name } else { "Extra" };
+                        limit_lines.push(rate_bar_line(label, w, width));
                     }
                 }
                 if let Some(c) = &acct.credits {
                     if c.unlimited {
-                        limit_lines.push(Line::from(truncate(
-                            vec![
-                                Span::styled(format!("{:<LABEL_COL$}", "Credits"), dim()),
-                                Span::styled("unlimited", green()),
-                            ],
-                            width,
-                        )));
+                        limit_lines.push(info("Credits", Span::styled("unlimited", green())));
                     } else if c.has_credits
                         && let Some(bal) = &c.balance
                     {
@@ -166,63 +107,30 @@ impl Component for UsagePanel {
                             Ok(v) if v.is_finite() => format!("{v:.2}"),
                             _ => bal.trim().to_owned(),
                         };
-                        limit_lines.push(Line::from(truncate(
-                            vec![
-                                Span::styled(format!("{:<LABEL_COL$}", "Credits"), dim()),
-                                Span::styled(format!("{pretty} remaining"), ink()),
-                            ],
-                            width,
-                        )));
+                        let value = Span::styled(format!("{pretty} remaining"), ink());
+                        limit_lines.push(info("Credits", value));
                     }
                 }
                 if limit_lines.is_empty() {
-                    let msg = if acct.limit_reached || !acct.allowed {
-                        "limit reached"
+                    let message = if acct.limit_reached || !acct.allowed {
+                        Span::styled("limit reached", failed())
                     } else {
-                        "no rate-limit windows reported"
+                        Span::styled("no rate-limit windows reported", muted())
                     };
-                    let style = if acct.limit_reached || !acct.allowed {
-                        failed()
-                    } else {
-                        muted()
-                    };
-                    limit_lines.push(Line::from(truncate(
-                        vec![
-                            Span::styled(format!("{:<LABEL_COL$}", "Limits"), dim()),
-                            Span::styled(msg, style),
-                        ],
-                        width,
-                    )));
+                    limit_lines.push(info("Limits", message));
                 }
             }
         }
 
         // Rows: 0 top rule, 1 blank, 2..=4 chat/cache/cost, 5 blank, 6..6+limits, blank, hint.
-        let desired_h = (6 + limit_lines.len() + 2) as u16;
-        let panel_h = desired_h.min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
-
-        let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
-
-        // Top separator rule with inline title (+ optional right-aligned plan badge).
-        Span::styled("─".repeat(panel.width as usize), rule())
-            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
-        Line::from(vec![
-            Span::styled("─ ", rule()),
-            Span::styled("Usage ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
-        ])
-        .render(
-            Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1),
-            canvas.buf,
-        );
+        let panel = canvas.panel(area, (limit_lines.len() + 8) as u16, "Usage ", "");
+        let row = super::panel::rows(panel);
         if let Some(plan) = plan_badge {
             let badge = format!(" {plan} ");
-            let bw = badge.len() as u16;
+            let bw = badge.width() as u16;
             if panel.width > bw + 14 {
                 let bx = panel.right().saturating_sub(bw + 2);
-                Span::styled(badge, Style::new().fg(muted()))
+                Span::styled(badge, muted())
                     .render(Rect::new(bx, panel.y, bw, 1), canvas.buf);
             }
         }
@@ -260,9 +168,7 @@ impl Component for UsagePanel {
             }
             spans
         };
-        if panel_h > 2 {
-            Line::from(truncate(chat_line, width)).render(row(2), canvas.buf);
-        }
+        Line::from(truncate(chat_line, width)).render(row(2), canvas.buf);
 
         // Row 3: Cache breakdown.
         let cache_line = if tot.input_tokens > 0 {
@@ -293,9 +199,7 @@ impl Component for UsagePanel {
                 Span::styled("—", dim()),
             ]
         };
-        if panel_h > 3 {
-            Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
-        }
+        Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
 
         // Row 4: Estimated API cost.
         let mut cost_spans = vec![
@@ -306,9 +210,7 @@ impl Component for UsagePanel {
         if fast {
             cost_spans.push(Span::styled(" · 2× fast", accent()));
         }
-        if panel_h > 4 {
-            Line::from(truncate(cost_spans, width)).render(row(4), canvas.buf);
-        }
+        Line::from(truncate(cost_spans, width)).render(row(4), canvas.buf);
 
         // Row 6+: Subscription rate-limit bars.
         let hint_y = panel.height.saturating_sub(1);

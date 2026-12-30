@@ -1,9 +1,9 @@
 use crate::auth::{AuthCredentials, ORIGINATOR, chicken_home};
-use crate::types::{HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage, WireToolCall};
+use crate::types::{HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage, WireToolCall, clamp_id};
 use anyhow::{Context, Result, anyhow, bail};
 use eventsource_stream::Eventsource;
 use futures_util::{SinkExt, Stream, StreamExt};
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -21,10 +21,43 @@ pub const CODEX_WS_URL: &str = "wss://chatgpt.com/backend-api/codex/responses";
 const WS_BETA_HEADER: &str = "responses_websockets=2026-02-06";
 /// How long to wait for the first event on a WebSocket before trying a fresh SSE request.
 const WS_FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
-/// A socket that doesn't answer a ping within this is replaced.
+/// Silence before telling the UI we are waiting on the model.
+const STREAM_WAIT_NOTICE: Duration = Duration::from_secs(20);
+/// Silence on an active WebSocket before probing liveness with a Ping.
+const WS_STREAM_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// How long an active WebSocket has to answer a mid-stream Ping before we drop it.
+const WS_STREAM_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on silence between model events (even if TCP/Pong stays alive).
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum wait for SSE HTTP response headers.
+const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A socket that doesn't answer an idle warm-up ping within this is replaced.
 const PONG_TIMEOUT: Duration = Duration::from_millis(1500);
 const WARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_MAX_AGE: Duration = Duration::from_secs(45 * 60); // rotate before 60m server hard-close
+
+#[derive(Debug, Clone, Copy)]
+struct StreamTimeouts {
+    ws_first_event: Duration,
+    wait_notice: Duration,
+    ws_ping_interval: Duration,
+    ws_pong: Duration,
+    stream_idle: Duration,
+    sse_connect: Duration,
+}
+
+impl Default for StreamTimeouts {
+    fn default() -> Self {
+        Self {
+            ws_first_event: WS_FIRST_EVENT_TIMEOUT,
+            wait_notice: STREAM_WAIT_NOTICE,
+            ws_ping_interval: WS_STREAM_PING_INTERVAL,
+            ws_pong: WS_STREAM_PONG_TIMEOUT,
+            stream_idle: STREAM_IDLE_TIMEOUT,
+            sse_connect: SSE_CONNECT_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RequestConfig {
@@ -39,6 +72,10 @@ pub struct RequestConfig {
 /// Streaming events emitted by the wire layer during a single model call.
 #[derive(Debug, Clone)]
 pub enum WireEvent {
+    /// The wire stream went quiet for `STREAM_WAIT_NOTICE` (`true`) or resumed (`false`).
+    ModelWaiting {
+        waiting: bool,
+    },
     /// A reasoning item began streaming. Astra often reasons for under a second, and usually
     /// sends no summary, so this is the only sign it thought at all.
     ReasoningStarted {
@@ -140,9 +177,7 @@ impl CodexModel {
             http,
         }
     }
-}
 
-impl CodexModel {
     /// One SSE request with raw wire input items (for probes and opaque items such as
     /// `compaction` that have no `HistoryItem` form yet).
     pub async fn stream_raw(
@@ -188,13 +223,8 @@ impl ModelClient for CodexModel {
 
 /// Resolves once the cancel flag is true (never resolves if the sender is dropped while false).
 pub async fn wait_cancelled(mut rx: watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
+    if rx.wait_for(|&cancelled| cancelled).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -229,20 +259,22 @@ struct WsState {
 
 pub struct CodexWireClient {
     http: reqwest::Client,
-    ws: Arc<Mutex<Option<WsState>>>,
+    ws: Mutex<Option<WsState>>,
     session_id: Mutex<Option<String>>,
-    last_input_tokens: Arc<Mutex<u64>>,
-    turn_state_token: Arc<Mutex<Option<String>>>,
+    last_input_tokens: Mutex<u64>,
+    turn_state_token: Mutex<Option<String>>,
+    timeouts: StreamTimeouts,
 }
 
 impl CodexWireClient {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             http,
-            ws: Arc::new(Mutex::new(None)),
+            ws: Mutex::new(None),
             session_id: Mutex::new(None),
-            last_input_tokens: Arc::new(Mutex::new(0)),
-            turn_state_token: Arc::new(Mutex::new(None)),
+            last_input_tokens: Mutex::new(0),
+            turn_state_token: Mutex::new(None),
+            timeouts: StreamTimeouts::default(),
         }
     }
 
@@ -263,43 +295,29 @@ impl CodexWireClient {
         input_values: Vec<Value>,
         previous_response_id: Option<&str>,
     ) -> Value {
-        let mut map = Map::new();
-        // Routing fields FIRST (gateway inspects prefix incrementally)
-        map.insert("model".into(), Value::String(cfg.model.clone()));
-        map.insert("stream".into(), Value::Bool(true));
+        let mut body = json!({"model": cfg.model, "stream": true});
         if cfg.fast_tier {
-            map.insert("service_tier".into(), Value::String("priority".into()));
+            body["service_tier"] = "priority".into();
         }
-        map.insert("store".into(), Value::Bool(false));
+        body["store"] = false.into();
         if let Some(prev) = previous_response_id {
-            map.insert(
-                "previous_response_id".into(),
-                Value::String(prev.to_string()),
-            );
+            body["previous_response_id"] = prev.into();
         }
-        map.insert("input".into(), Value::Array(input_values));
+        body["input"] = Value::Array(input_values);
         if !cfg.tools.is_empty() {
-            map.insert("tools".into(), Value::Array(cfg.tools.clone()));
-            map.insert("tool_choice".into(), Value::String("auto".into()));
-            map.insert("parallel_tool_calls".into(), Value::Bool(true));
+            body["tools"] = Value::Array(cfg.tools.clone());
+            body["tool_choice"] = "auto".into();
+            body["parallel_tool_calls"] = true.into();
         }
-
-        let mut reasoning = Map::new();
-        reasoning.insert("effort".into(), Value::String(cfg.effort.as_wire().into()));
-        if let Some(sum) = cfg.summary_mode.as_wire() {
-            reasoning.insert("summary".into(), Value::String(sum.into()));
+        let mut reasoning = json!({"effort": cfg.effort.as_wire()});
+        if let Some(summary) = cfg.summary_mode.as_wire() {
+            reasoning["summary"] = summary.into();
         }
-        map.insert("reasoning".into(), Value::Object(reasoning));
-
-        map.insert(
-            "include".into(),
-            serde_json::json!(["reasoning.encrypted_content"]),
-        );
-        let cache_key = clamp_64(&cfg.session_id);
-        map.insert("prompt_cache_key".into(), Value::String(cache_key));
-        map.insert("text".into(), serde_json::json!({ "verbosity": crate::profile::TEXT_VERBOSITY }));
-
-        Value::Object(map)
+        body["reasoning"] = reasoning;
+        body["include"] = json!(["reasoning.encrypted_content"]);
+        body["prompt_cache_key"] = clamp_id(&cfg.session_id).into();
+        body["text"] = json!({ "verbosity": crate::profile::TEXT_VERBOSITY });
+        body
     }
 
     fn static_fingerprint(cfg: &RequestConfig) -> String {
@@ -362,7 +380,7 @@ impl CodexWireClient {
         h.insert("chatgpt-account-id", header(&creds.account_id)?);
         h.insert("originator", HeaderValue::from_static(ORIGINATOR));
         h.insert("OpenAI-Beta", HeaderValue::from_static(WS_BETA_HEADER));
-        h.insert("session-id", header(&clamp_64(session_id))?);
+        h.insert("session-id", header(&clamp_id(session_id))?);
         h.insert("x-client-request-id", header(&Uuid::now_v7().to_string())?);
         let started = Instant::now();
         let (stream, _) = tokio::time::timeout(Duration::from_secs(12), connect_async(req))
@@ -413,10 +431,8 @@ impl CodexWireClient {
         let mut ws_guard = self.ws.lock().await;
 
         // Proactively rotate socket before 60-minute server close.
-        if let Some(st) = ws_guard.as_ref() {
-            if st.connected_at.elapsed() >= WS_MAX_AGE {
-                *ws_guard = None;
-            }
+        if ws_guard.as_ref().is_some_and(|st| st.connected_at.elapsed() >= WS_MAX_AGE) {
+            *ws_guard = None;
         }
 
         if ws_guard.is_none() {
@@ -445,12 +461,11 @@ impl CodexWireClient {
 
         let send_input = input.iter().map(HistoryItem::to_wire_value).collect();
         let mut body = Self::build_request_body(cfg, send_input, prev_id);
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("type".into(), Value::String("response.create".into()));
-        }
+        body["type"] = "response.create".into();
         let payload = serde_json::to_string(&body)
             .map_err(|e| WsAttemptError::FallbackToSse(e.to_string()))?;
 
+        let request_started = Instant::now();
         tokio::select! {
             _ = wait_cancelled(cancel_rx.clone()) => {
                 *ws_guard = None;
@@ -461,86 +476,27 @@ impl CodexWireClient {
             }
         }
 
-        let mut acc = StreamAccumulator::new(event_tx.clone());
-        let mut saw_any_event = false;
-        // A healthy socket sends `response.created` within a second or two. A reused socket
-        // that died quietly (idle NAT timeout, half-closed) sends nothing, ever.
-        let first_event_deadline = tokio::time::Instant::now() + WS_FIRST_EVENT_TIMEOUT;
-
-        loop {
-            tokio::select! {
-                _ = wait_cancelled(cancel_rx.clone()) => {
-                    *ws_guard = None;
-                    let (_, partial, _) = acc.finish();
-                    return Err(WsAttemptError::Cancelled(partial));
-                }
-                _ = tokio::time::sleep_until(first_event_deadline), if !saw_any_event => {
-                    *ws_guard = None;
-                    return Err(WsAttemptError::FallbackToSse("ws silent: no event after request".into()));
-                }
-                msg = state.stream.next() => {
-                    match msg {
-                        Some(Ok(WsMessage::Text(txt))) => {
-                            let val: Value = match serde_json::from_str(&txt) {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            if let Some(err) = extract_stream_error(&val) {
-                                if !saw_any_event && (err.contains("previous_response_not_found") || err.contains("websocket_connection_limit")) {
-                                    return Err(WsAttemptError::FallbackToSse(err));
-                                }
-                                *ws_guard = None;
-                                return Err(WsAttemptError::ApiError(anyhow!("Codex API error: {err}")));
-                            }
-                            saw_any_event = true;
-                            if acc.handle_event(&val) {
-                                break;
-                            }
-                        }
-                        Some(Ok(WsMessage::Ping(p))) => {
-                            let _ = state.stream.send(WsMessage::Pong(p)).await;
-                        }
-                        Some(Ok(WsMessage::Close(_))) | None => {
-                            if !saw_any_event {
-                                return Err(WsAttemptError::FallbackToSse("ws closed before start".into()));
-                            }
-                            *ws_guard = None;
-                            return Err(WsAttemptError::ApiError(anyhow!("WebSocket closed before response.completed")));
-                        }
-                        Some(Err(e)) => {
-                            if !saw_any_event {
-                                return Err(WsAttemptError::FallbackToSse(e.to_string()));
-                            }
-                            *ws_guard = None;
-                            return Err(WsAttemptError::ApiError(anyhow!("WebSocket stream error: {e}")));
-                        }
-                        _ => {}
-                    }
-                }
+        let acc = match read_ws_stream(
+            &mut state.stream,
+            event_tx,
+            cancel_rx,
+            self.timeouts,
+            request_started,
+        )
+        .await
+        {
+            Ok(acc) => acc,
+            Err(e) => {
+                *ws_guard = None;
+                return Err(e);
             }
-        }
+        };
 
-        let (resp_id, items, usage) = acc.finish();
-        let cache_warning = self.check_cache_anomaly(&usage).await;
-
-        state.last_response_id = resp_id.clone();
-        state.last_input_len = history.len() + items.len();
+        let out = self.complete(acc).await;
+        state.last_response_id = out.response_id.clone();
+        state.last_input_len = history.len() + out.items.len();
         state.last_static_fingerprint = fp;
-
-        let _ = event_tx.send(WireEvent::Completed {
-            response_id: resp_id.clone(),
-            items: items.clone(),
-            usage: usage.clone(),
-            cache_drop_warning: cache_warning.clone(),
-        });
-
-        Ok(TurnOutput {
-            response_id: resp_id,
-            items,
-            usage,
-            cache_drop_warning: cache_warning,
-            cancelled: false,
-        })
+        Ok(out)
     }
 
     async fn stream_sse(
@@ -564,7 +520,7 @@ impl CodexWireClient {
             .header("OpenAI-Beta", "responses=experimental")
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
-            .header("session-id", clamp_64(&cfg.session_id))
+            .header("session-id", clamp_id(&cfg.session_id))
             .header("x-client-request-id", Uuid::now_v7().to_string());
 
         if let Some(ts) = self.turn_state_token.lock().await.as_deref() {
@@ -577,11 +533,15 @@ impl CodexWireClient {
             req.body(body_json)
         };
 
+        let request_started = Instant::now();
         let resp = tokio::select! {
             _ = wait_cancelled(cancel_rx.clone()) => {
                 return Ok(TurnOutput::cancelled(Vec::new()));
             }
-            r = req.send() => r.context("Codex SSE request failed")?
+            r = tokio::time::timeout(self.timeouts.sse_connect, req.send()) => {
+                r.map_err(|_| anyhow!("Codex SSE request timed out after {}s", self.timeouts.sse_connect.as_secs()))?
+                    .context("Codex SSE request failed")?
+            }
         };
 
         if let Some(ts) = resp
@@ -598,7 +558,7 @@ impl CodexWireClient {
             bail!("Codex API error ({status}): {err_text}");
         }
 
-        self.read_sse(resp.bytes_stream(), event_tx, cancel_rx)
+        self.read_sse(resp.bytes_stream(), event_tx, cancel_rx, request_started)
             .await
     }
 
@@ -607,16 +567,34 @@ impl CodexWireClient {
         bytes: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin,
         event_tx: mpsc::UnboundedSender<WireEvent>,
         cancel_rx: watch::Receiver<bool>,
+        request_started: Instant,
     ) -> Result<TurnOutput> {
         let mut stream = bytes.eventsource();
-        let mut acc = StreamAccumulator::new(event_tx.clone());
+        let mut acc = StreamAccumulator::with_start(event_tx, request_started);
         let cancel = wait_cancelled(cancel_rx);
         tokio::pin!(cancel);
+        let mut last_event = tokio::time::Instant::now();
+        let mut waiting = false;
         loop {
+            let wait_deadline = last_event + self.timeouts.wait_notice;
+            let idle_deadline = last_event + self.timeouts.stream_idle;
             let event = tokio::select! {
-                _ = &mut cancel => return Ok(TurnOutput::cancelled(acc.finish().1)),
+                _ = &mut cancel => return Ok(TurnOutput::cancelled(acc.completed_items)),
+                _ = tokio::time::sleep_until(wait_deadline), if !waiting => {
+                    waiting = true;
+                    let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: true });
+                    continue;
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    bail!("SSE stream stalled (no events for {}s)", self.timeouts.stream_idle.as_secs());
+                }
                 event = stream.next() => event.context("SSE closed before response.completed")??,
             };
+            last_event = tokio::time::Instant::now();
+            if waiting {
+                waiting = false;
+                let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: false });
+            }
             if event.data.trim() == "[DONE]" {
                 bail!("SSE ended before response.completed");
             }
@@ -629,21 +607,19 @@ impl CodexWireClient {
             }
         }
 
-        let (resp_id, items, usage) = acc.finish();
-        let cache_warning = self.check_cache_anomaly(&usage).await;
-        let _ = event_tx.send(WireEvent::Completed {
-            response_id: resp_id.clone(),
+        Ok(self.complete(acc).await)
+    }
+
+    async fn complete(&self, acc: StreamAccumulator) -> TurnOutput {
+        let (tx, response_id, items, usage) = acc.finish();
+        let cache_drop_warning = self.check_cache_anomaly(&usage).await;
+        let _ = tx.send(WireEvent::Completed {
+            response_id: response_id.clone(),
             items: items.clone(),
             usage: usage.clone(),
-            cache_drop_warning: cache_warning.clone(),
+            cache_drop_warning: cache_drop_warning.clone(),
         });
-        Ok(TurnOutput {
-            response_id: resp_id,
-            items,
-            usage,
-            cache_drop_warning: cache_warning,
-            cancelled: false,
-        })
+        TurnOutput { response_id, items, usage, cache_drop_warning, cancelled: false }
     }
 
     async fn check_cache_anomaly(&self, usage: &TokenUsage) -> Option<String> {
@@ -670,63 +646,158 @@ impl CodexWireClient {
     }
 }
 
+/// Read one response from a WebSocket with active Ping/Pong liveness probing and
+/// silence/idle watchdogs so a dead half-open socket or stuck server never hangs forever.
+async fn read_ws_stream<S>(
+    stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    event_tx: mpsc::UnboundedSender<WireEvent>,
+    cancel_rx: watch::Receiver<bool>,
+    timeouts: StreamTimeouts,
+    request_started: Instant,
+) -> std::result::Result<StreamAccumulator, WsAttemptError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut acc = StreamAccumulator::with_start(event_tx, request_started);
+    let mut saw_any_event = false;
+    let mut waiting = false;
+    let started = tokio::time::Instant::now();
+    // A healthy socket sends `response.created` within a second or two. A reused socket
+    // that died quietly (idle NAT timeout, half-closed) sends nothing, ever.
+    let first_event_deadline = started + timeouts.ws_first_event;
+    let mut last_event = started;
+    let mut last_frame = started;
+    let mut pong_deadline: Option<tokio::time::Instant> = None;
+    let cancel = wait_cancelled(cancel_rx);
+    tokio::pin!(cancel);
+
+    loop {
+        let wait_deadline = last_event + timeouts.wait_notice;
+        let ping_deadline = last_frame + timeouts.ws_ping_interval;
+        let idle_deadline = last_event + timeouts.stream_idle;
+        tokio::select! {
+            _ = &mut cancel => {
+                return Err(WsAttemptError::Cancelled(acc.completed_items));
+            }
+            _ = tokio::time::sleep_until(first_event_deadline), if !saw_any_event => {
+                return Err(WsAttemptError::FallbackToSse("ws silent: no event after request".into()));
+            }
+            _ = tokio::time::sleep_until(wait_deadline), if saw_any_event && !waiting => {
+                waiting = true;
+                let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: true });
+            }
+            _ = tokio::time::sleep_until(ping_deadline), if saw_any_event && pong_deadline.is_none() => {
+                stream
+                    .send(WsMessage::Ping(Vec::new().into()))
+                    .await
+                    .map_err(|e| WsAttemptError::ApiError(anyhow!("WebSocket ping failed: {e}")))?;
+                pong_deadline = Some(tokio::time::Instant::now() + timeouts.ws_pong);
+            }
+            _ = async {
+                if let Some(d) = pong_deadline {
+                    tokio::time::sleep_until(d).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if pong_deadline.is_some() => {
+                return Err(WsAttemptError::ApiError(anyhow!(
+                    "WebSocket stalled (no pong after {}s)",
+                    timeouts.ws_pong.as_secs()
+                )));
+            }
+            _ = tokio::time::sleep_until(idle_deadline), if saw_any_event => {
+                return Err(WsAttemptError::ApiError(anyhow!(
+                    "WebSocket stream stalled (no events for {}s)",
+                    timeouts.stream_idle.as_secs()
+                )));
+            }
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(WsMessage::Text(txt))) => {
+                        let now = tokio::time::Instant::now();
+                        last_frame = now;
+                        pong_deadline = None;
+                        let val: Value = match serde_json::from_str(&txt) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        if let Some(err) = extract_stream_error(&val) {
+                            if !saw_any_event
+                                && (err.contains("previous_response_not_found")
+                                    || err.contains("websocket_connection_limit"))
+                            {
+                                return Err(WsAttemptError::FallbackToSse(err));
+                            }
+                            return Err(WsAttemptError::ApiError(anyhow!("Codex API error: {err}")));
+                        }
+                        saw_any_event = true;
+                        last_event = now;
+                        if waiting {
+                            waiting = false;
+                            let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: false });
+                        }
+                        if acc.handle_event(&val) {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        last_frame = tokio::time::Instant::now();
+                        pong_deadline = None;
+                        let _ = stream.send(WsMessage::Pong(p)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {
+                        last_frame = tokio::time::Instant::now();
+                        pong_deadline = None;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        if !saw_any_event {
+                            return Err(WsAttemptError::FallbackToSse("ws closed before start".into()));
+                        }
+                        return Err(WsAttemptError::ApiError(anyhow!(
+                            "WebSocket closed before response.completed"
+                        )));
+                    }
+                    Some(Err(e)) => {
+                        if !saw_any_event {
+                            return Err(WsAttemptError::FallbackToSse(e.to_string()));
+                        }
+                        return Err(WsAttemptError::ApiError(anyhow!("WebSocket stream error: {e}")));
+                    }
+                    _ => {
+                        last_frame = tokio::time::Instant::now();
+                        pong_deadline = None;
+                    }
+                }
+            }
+        }
+    }
+    Ok(acc)
+}
+
 enum WsAttemptError {
     Cancelled(Vec<HistoryItem>),
     FallbackToSse(String),
     ApiError(anyhow::Error),
 }
 
-fn clamp_64(s: &str) -> String {
-    if s.len() <= 64 {
-        s.to_string()
-    } else {
-        s[..64].to_string()
-    }
-}
-
 fn extract_stream_error(val: &Value) -> Option<String> {
-    let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if typ == "error" {
-        let msg = val
-            .get("message")
-            .or_else(|| val.get("error").and_then(|e| e.get("message")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        let code = val
-            .get("code")
-            .or_else(|| val.get("error").and_then(|e| e.get("code")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Some(if code.is_empty() {
-            msg.to_string()
-        } else {
-            format!("{code}: {msg}")
-        });
-    }
-    if typ == "response.incomplete" {
-        let reason = val
-            .pointer("/response/incomplete_details/reason")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown reason");
-        return Some(format!("response incomplete: {reason}"));
-    }
-    if typ == "response.failed" {
-        let err = val.get("response").and_then(|r| r.get("error"));
-        let msg = err
-            .and_then(|e| e.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("response failed");
-        let code = err
-            .and_then(|e| e.get("code"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Some(if code.is_empty() {
-            msg.to_string()
-        } else {
-            format!("{code}: {msg}")
-        });
-    }
-    None
+    let (outer, error, default) = match val["type"].as_str()? {
+        "error" => (Some(val), &val["error"], "unknown error"),
+        "response.failed" => (None, &val["response"]["error"], "response failed"),
+        "response.incomplete" => {
+            let reason = val["response"]["incomplete_details"]["reason"].as_str().unwrap_or("unknown reason");
+            return Some(format!("response incomplete: {reason}"));
+        }
+        _ => return None,
+    };
+    let field = |key: &str| outer.and_then(|s| s.get(key))
+        .or_else(|| error.get(key))
+        .and_then(Value::as_str);
+    let msg = field("message").unwrap_or(default);
+    Some(match field("code") {
+        None | Some("") => msg.to_owned(),
+        Some(code) => format!("{code}: {msg}"),
+    })
 }
 
 struct StreamAccumulator {
@@ -738,15 +809,19 @@ struct StreamAccumulator {
     item_phases: HashMap<String, Option<String>>,
     item_texts: HashMap<String, String>,
     item_summaries: HashMap<String, String>,
-    tool_partials: HashMap<String, (String, String, bool, String)>, // item_id -> (call_id, name, is_custom, args)
-    /// When the request went out (over SSE, when its headers came back).
+    tool_partials: HashMap<String, String>, // item_id -> arguments
+    /// When the request went out.
     started: Instant,
+    response_created: Option<Instant>,
     first_output: Option<Instant>,
-    completed: Option<Instant>,
+    /// Start timestamp for each in-flight `reasoning` item so we can tell whether reasoning
+    /// actually streamed over `[first_output .. done]` vs was buffered before `output_item.added`.
+    reasoning_starts: HashMap<String, Instant>,
+    reasoning_ms: u64,
 }
 
 impl StreamAccumulator {
-    fn new(tx: mpsc::UnboundedSender<WireEvent>) -> Self {
+    fn with_start(tx: mpsc::UnboundedSender<WireEvent>, started: Instant) -> Self {
         Self {
             tx,
             response_id: None,
@@ -757,182 +832,130 @@ impl StreamAccumulator {
             item_texts: HashMap::new(),
             item_summaries: HashMap::new(),
             tool_partials: HashMap::new(),
-            started: Instant::now(),
+            started,
+            response_created: None,
             first_output: None,
-            completed: None,
+            reasoning_starts: HashMap::new(),
+            reasoning_ms: 0,
         }
     }
 
+    // Drop buffered text and tool arguments before cloning the completed items for the UI.
+    fn finish(self) -> (mpsc::UnboundedSender<WireEvent>, Option<String>, Vec<HistoryItem>, TokenUsage) {
+        (self.tx, self.response_id, self.completed_items, self.usage)
+    }
+
     fn handle_event(&mut self, val: &Value) -> bool {
-        let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        match typ {
+        let kind = val["type"].as_str().unwrap_or_default();
+        let item_id = || val["item_id"].as_str().unwrap_or_default().to_owned();
+        match kind {
             "response.created" => {
-                if let Some(id) = val
-                    .get("response")
-                    .and_then(|r| r.get("id"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.response_id = Some(id.to_string());
+                self.response_created.get_or_insert_with(Instant::now);
+                if let Some(id) = val["response"]["id"].as_str() {
+                    self.response_id = Some(id.to_owned());
                 }
             }
             "response.output_item.added" => {
-                self.first_output.get_or_insert_with(Instant::now);
-                if let Some(item) = val.get("item") {
-                    let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let id = item
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    match itype {
-                        "message" => {
-                            let phase = item
-                                .get("phase")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                            self.item_phases.insert(id, phase);
-                        }
-                        "reasoning" => {
-                            let _ = self.tx.send(WireEvent::ReasoningStarted { item_id: id });
-                        }
-                        "function_call" | "custom_tool_call" => {
-                            let is_custom = itype == "custom_tool_call";
-                            let call_id = item
-                                .get("call_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&id)
-                                .to_string();
-                            let name = item
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            self.tool_partials.insert(
-                                id.clone(),
-                                (call_id.clone(), name.clone(), is_custom, String::new()),
-                            );
-                            let _ = self.tx.send(WireEvent::ToolCallStarted {
-                                id,
-                                call_id,
-                                name,
-                                is_custom,
-                            });
-                        }
-                        _ => {}
+                let now = Instant::now();
+                self.first_output.get_or_insert(now);
+                let item = &val["item"];
+                let id = item["id"].as_str().unwrap_or_default().to_owned();
+                match item["type"].as_str().unwrap_or_default() {
+                    "message" => {
+                        self.item_phases.insert(id, item["phase"].as_str().map(str::to_owned));
                     }
+                    "reasoning" => {
+                        self.reasoning_starts.insert(id.clone(), now);
+                        let _ = self.tx.send(WireEvent::ReasoningStarted { item_id: id });
+                    }
+                    "function_call" | "custom_tool_call" => {
+                        self.tool_partials.insert(id.clone(), String::new());
+                        let _ = self.tx.send(WireEvent::ToolCallStarted {
+                            call_id: item["call_id"].as_str().unwrap_or(&id).to_owned(),
+                            name: item["name"].as_str().unwrap_or_default().to_owned(),
+                            is_custom: item["type"] == "custom_tool_call",
+                            id,
+                        });
+                    }
+                    _ => {}
                 }
             }
-            "response.reasoning_summary_text.delta" => {
-                let item_id = val
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
-                    self.item_summaries
-                        .entry(item_id.clone())
-                        .or_default()
-                        .push_str(delta);
-                    let _ = self.tx.send(WireEvent::ReasoningSummaryDelta {
-                        item_id,
-                        delta: delta.to_string(),
-                    });
-                }
-            }
-            "response.reasoning_summary_text.done" => {
-                let item_id = val
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let full = val
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| self.item_summaries.get(&item_id).cloned())
-                    .unwrap_or_default();
-                let _ = self
-                    .tx
-                    .send(WireEvent::ReasoningSummaryDone { item_id, full });
-            }
-            "response.output_text.delta" => {
-                let item_id = val
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let phase = self.item_phases.get(&item_id).cloned().flatten();
-                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
-                    self.item_texts
-                        .entry(item_id.clone())
-                        .or_default()
-                        .push_str(delta);
-                    let _ = self.tx.send(WireEvent::TextDelta {
-                        item_id,
-                        phase,
-                        delta: delta.to_string(),
-                    });
-                }
-            }
-            "response.output_text.done" => {
-                let item_id = val
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let phase = self.item_phases.get(&item_id).cloned().flatten();
-                let full = val
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| self.item_texts.get(&item_id).cloned())
-                    .unwrap_or_default();
-                let _ = self.tx.send(WireEvent::TextDone {
-                    item_id,
-                    phase,
-                    full,
+            "response.reasoning_summary_text.delta" | "response.output_text.delta" => {
+                let Some(delta) = val["delta"].as_str() else { return false };
+                let item_id = item_id();
+                let summary = kind == "response.reasoning_summary_text.delta";
+                let texts = if summary { &mut self.item_summaries } else { &mut self.item_texts };
+                texts.entry(item_id.clone()).or_default().push_str(delta);
+                let delta = delta.to_owned();
+                let _ = self.tx.send(if summary {
+                    WireEvent::ReasoningSummaryDelta { item_id, delta }
+                } else {
+                    let phase = self.item_phases.get(&item_id).cloned().flatten();
+                    WireEvent::TextDelta { item_id, phase, delta }
                 });
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                let item_id = val
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
-                    if let Some(entry) = self.tool_partials.get_mut(&item_id) {
-                        entry.3.push_str(delta);
-                    }
-                    let _ = self.tx.send(WireEvent::ToolCallArgsDelta {
-                        item_id,
-                        delta: delta.to_string(),
-                    });
+                let Some(delta) = val["delta"].as_str() else { return false };
+                let item_id = item_id();
+                if let Some(args) = self.tool_partials.get_mut(&item_id) {
+                    args.push_str(delta);
                 }
+                let _ = self.tx.send(WireEvent::ToolCallArgsDelta { item_id, delta: delta.to_owned() });
+            }
+            "response.reasoning_summary_text.done" | "response.output_text.done" => {
+                let item_id = item_id();
+                let summary = kind == "response.reasoning_summary_text.done";
+                let texts = if summary { &self.item_summaries } else { &self.item_texts };
+                let full = val["text"].as_str().map(str::to_owned)
+                    .or_else(|| texts.get(&item_id).cloned()).unwrap_or_default();
+                let _ = self.tx.send(if summary {
+                    WireEvent::ReasoningSummaryDone { item_id, full }
+                } else {
+                    let phase = self.item_phases.get(&item_id).cloned().flatten();
+                    WireEvent::TextDone { item_id, phase, full }
+                });
             }
             "response.output_item.done" => {
-                if let Some(item) = val.get("item") {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
-                        let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let _ = self.tx.send(WireEvent::ReasoningDone {
-                            item_id: item_id.to_string(),
-                        });
+                let item = &val["item"];
+                if item["type"] == "reasoning" {
+                    let id = item["id"].as_str().unwrap_or_default().to_owned();
+                    if let Some(t) = self.reasoning_starts.remove(&id) {
+                        self.reasoning_ms = self
+                            .reasoning_ms
+                            .saturating_add(t.elapsed().as_millis() as u64);
                     }
-                    self.ingest_done_item(item);
+                    let _ = self.tx.send(WireEvent::ReasoningDone { item_id: id });
                 }
+                self.ingest_done_item(item);
             }
             "response.completed" | "response.done" => {
-                self.completed = Some(Instant::now());
-                if let Some(resp) = val.get("response") {
-                    if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                        self.response_id = Some(id.to_string());
+                let done = Instant::now();
+                let resp = &val["response"];
+                if let Some(id) = resp["id"].as_str() {
+                    self.response_id = Some(id.to_owned());
+                }
+                self.usage = parse_usage(&resp["usage"]);
+                if let Some(first) = self.first_output {
+                    self.usage.first_output_ms = first.duration_since(self.started).as_millis() as u64;
+                    let mut gen_ms = done.duration_since(first).as_millis() as u64;
+                    // On the Responses API, `output_tokens` includes `reasoning_output_tokens`.
+                    // With hidden reasoning (`summary: Off`), the server generates reasoning
+                    // tokens before emitting `output_item.added` (or emits reasoning `added`
+                    // and `done` back-to-back right before the visible output). If reasoning
+                    // wasn't timed inside `[first_output .. done]`, time generation from
+                    // `response.created` (or request send) so tok/s isn't inflated 5–20×.
+                    let unstreamed_reasoning = self.usage.reasoning_output_tokens >= 20
+                        && (self.reasoning_ms < 100
+                            || self.usage.reasoning_output_tokens > self.reasoning_ms);
+                    if unstreamed_reasoning {
+                        let origin = self.response_created.unwrap_or(self.started);
+                        gen_ms = gen_ms.max(done.duration_since(origin).as_millis() as u64);
                     }
-                    if let Some(u) = resp.get("usage") {
-                        self.usage = parse_usage(u);
-                    }
-                    if let Some(arr) = resp.get("output").and_then(Value::as_array) {
-                        for item in arr {
-                            self.ingest_done_item(item);
-                        }
+                    self.usage.generation_ms = gen_ms;
+                }
+                if let Some(items) = resp["output"].as_array() {
+                    for item in items {
+                        self.ingest_done_item(item);
                     }
                 }
                 return true;
@@ -952,145 +975,57 @@ impl StreamAccumulator {
         {
             return;
         }
-        let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        match itype {
-            "compaction" => {
-                let field = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                self.completed_items.push(HistoryItem::Compaction {
-                    id: field("id"),
-                    encrypted_content: field("encrypted_content"),
-                });
-            }
-            "reasoning" => {
-                let id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let summary: Vec<String> = item
-                    .get("summary")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|s| s.get("text").and_then(|t| t.as_str()))
-                            .map(|s| s.to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let encrypted_content = item
-                    .get("encrypted_content")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                self.completed_items.push(HistoryItem::Reasoning {
-                    id,
-                    summary,
-                    encrypted_content,
-                });
-            }
-            "message" => {
-                let id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let phase = item
-                    .get("phase")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let text = item
-                    .get("content")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("")
-                    })
-                    .unwrap_or_default();
-                self.completed_items
-                    .push(HistoryItem::AssistantMessage { id, phase, text });
-            }
+        let field = |key: &str| item[key].as_str().map(str::to_owned);
+        let texts = |key: &str| item[key].as_array().into_iter().flatten()
+            .filter_map(|block| block["text"].as_str());
+        let completed = match item["type"].as_str().unwrap_or_default() {
+            "compaction" => HistoryItem::Compaction {
+                id: field("id").unwrap_or_default(),
+                encrypted_content: field("encrypted_content").unwrap_or_default(),
+            },
+            "reasoning" => HistoryItem::Reasoning {
+                id: field("id").unwrap_or_default(),
+                summary: texts("summary").map(str::to_owned).collect(),
+                encrypted_content: field("encrypted_content"),
+            },
+            "message" => HistoryItem::AssistantMessage {
+                id: field("id"),
+                phase: field("phase"),
+                text: texts("content").collect(),
+            },
             "function_call" | "custom_tool_call" => {
-                let is_custom = itype == "custom_tool_call";
-                let id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let call_id = item
-                    .get("call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&id)
-                    .to_string();
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let arguments = if is_custom {
-                    item.get("input")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    item.get("arguments")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                }
-                .or_else(|| self.tool_partials.get(&id).map(|t| t.3.clone()))
-                .unwrap_or_default();
-
-                let tc = WireToolCall {
+                let id = field("id").unwrap_or_default();
+                let call_id = field("call_id").unwrap_or_else(|| id.clone());
+                let name = field("name").unwrap_or_default();
+                let is_custom = item["type"] == "custom_tool_call";
+                let arguments = field(if is_custom { "input" } else { "arguments" })
+                    .or_else(|| self.tool_partials.get(&id).cloned())
+                    .unwrap_or_default();
+                // Fire immediately for overlapping tool execution!
+                let _ = self.tx.send(WireEvent::ToolCallReady(WireToolCall {
                     id: id.clone(),
                     call_id: call_id.clone(),
                     name: name.clone(),
                     is_custom,
                     arguments: arguments.clone(),
-                };
-                self.completed_items.push(HistoryItem::ToolCall {
-                    id,
-                    call_id,
-                    name,
-                    is_custom,
-                    arguments,
-                });
-                // Fire immediately for overlapping tool execution!
-                let _ = self.tx.send(WireEvent::ToolCallReady(tc));
+                }));
+                HistoryItem::ToolCall { id, call_id, name, is_custom, arguments }
             }
-            _ => {}
-        }
-    }
-
-    fn finish(mut self) -> (Option<String>, Vec<HistoryItem>, TokenUsage) {
-        if let (Some(first), Some(done)) = (self.first_output, self.completed) {
-            self.usage.first_output_ms = first.duration_since(self.started).as_millis() as u64;
-            self.usage.generation_ms = done.duration_since(first).as_millis() as u64;
-        }
-        (self.response_id, self.completed_items, self.usage)
+            _ => return,
+        };
+        self.completed_items.push(completed);
     }
 }
 
 fn parse_usage(u: &Value) -> TokenUsage {
-    let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let cached_input_tokens = u
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let reasoning_output_tokens = u
-        .get("output_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let total_tokens = u
-        .get("total_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(input_tokens + output_tokens);
+    let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+    let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
     TokenUsage {
         input_tokens,
-        cached_input_tokens,
+        cached_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
         output_tokens,
-        reasoning_output_tokens,
-        total_tokens,
+        reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
+        total_tokens: u["total_tokens"].as_u64().unwrap_or(input_tokens + output_tokens),
         ..Default::default()
     }
 }
@@ -1112,23 +1047,13 @@ pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Resu
         session_id: uuid::Uuid::now_v7().to_string(),
         tools: Vec::new(),
     };
+    let message = |role: &str, text: &str| json!({
+        "type": "message", "role": role,
+        "content": [{"type": "input_text", "text": text}]
+    });
     let input = vec![
-        serde_json::json!({
-            "type": "message",
-            "role": "developer",
-            "content": [{
-                "type": "input_text",
-                "text": "Write a concise 3-5 word title for this coding session based on the user's opening message. Output ONLY the plain title: no quotes, no markdown, no trailing period."
-            }]
-        }),
-        serde_json::json!({
-            "type": "message",
-            "role": "user",
-            "content": [{
-                "type": "input_text",
-                "text": snippet
-            }]
-        }),
+        message("developer", "Write a concise 3-5 word title for this coding session based on the user's opening message. Output ONLY the plain title: no quotes, no markdown, no trailing period."),
+        message("user", &snippet),
     ];
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -1162,7 +1087,6 @@ pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[tokio::test]
     async fn an_idle_socket_is_kept_only_if_it_answers() {
@@ -1187,6 +1111,15 @@ mod tests {
         assert!(!answers_ping(&mut client).await);
     }
 
+    async fn read_events(
+        chunks: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin,
+    ) -> (Result<TurnOutput>, mpsc::UnboundedReceiver<WireEvent>) {
+        let (tx, events) = mpsc::unbounded_channel();
+        let (_cancel, rx) = watch::channel(false);
+        let client = CodexWireClient::new(reqwest::Client::new());
+        (client.read_sse(chunks, tx, rx, Instant::now()).await, events)
+    }
+
     #[tokio::test]
     async fn fragmented_sse_preserves_text_and_dispatches_each_tool_once() {
         let call = json!({"type":"function_call", "id":"fc_1", "call_id":"call_1",
@@ -1197,12 +1130,9 @@ mod tests {
         let body = format!("data: {done}\r\n\r\ndata: {done}\n\ndata: {completed}\n\n");
         let chunks =
             futures_util::stream::iter(body.bytes().map(|b| Ok(bytes::Bytes::from(vec![b]))));
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (_cancel, rx) = watch::channel(false);
-        let client = CodexWireClient::new(reqwest::Client::new());
-        let result = client.read_sse(chunks, tx, rx).await.unwrap();
+        let (result, mut events) = read_events(chunks).await;
         assert!(
-            matches!(result.items.as_slice(), [HistoryItem::ToolCall { .. },
+            matches!(result.unwrap().items.as_slice(), [HistoryItem::ToolCall { .. },
             HistoryItem::AssistantMessage { text, .. }] if text == "🐓")
         );
         assert!(matches!(events.try_recv(), Ok(WireEvent::ToolCallReady(_))));
@@ -1218,10 +1148,8 @@ mod tests {
         let completed = json!({"type":"response.completed", "response":{"output":[item]}});
         let body = format!("data: {added}\n\ndata: {done}\n\ndata: {completed}\n\n");
         let chunks = futures_util::stream::iter([Ok(bytes::Bytes::from(body))]);
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (_cancel, rx) = watch::channel(false);
-        let client = CodexWireClient::new(reqwest::Client::new());
-        client.read_sse(chunks, tx, rx).await.unwrap();
+        let (result, mut events) = read_events(chunks).await;
+        result.unwrap();
         assert!(matches!(events.try_recv(), Ok(WireEvent::ReasoningStarted { item_id }) if item_id == "rs_1"));
         assert!(matches!(events.try_recv(), Ok(WireEvent::ReasoningDone { item_id }) if item_id == "rs_1"));
     }
@@ -1231,12 +1159,132 @@ mod tests {
         let chunks = futures_util::stream::iter([Ok(bytes::Bytes::from_static(
             b"data: {\"type\":\"response.created\"}\n\n",
         ))]);
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (_cancel, rx) = watch::channel(false);
-        let client = CodexWireClient::new(reqwest::Client::new());
-        let err = client.read_sse(chunks, tx, rx).await.unwrap_err();
-        assert!(err.to_string().contains("before response.completed"));
+        let (result, mut events) = read_events(chunks).await;
+        assert!(result.unwrap_err().to_string().contains("before response.completed"));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_websocket_emits_waiting_and_drops_when_unresponsive() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        // Send response.created, then go completely silent (doesn't read Pings either).
+        server
+            .send(WsMessage::Text(r#"{"type":"response.created","response":{"id":"r1"}}"#.into()))
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let timeouts = StreamTimeouts {
+            ws_first_event: Duration::from_secs(5),
+            wait_notice: Duration::from_millis(25),
+            ws_ping_interval: Duration::from_millis(35),
+            ws_pong: Duration::from_millis(40),
+            stream_idle: Duration::from_secs(5),
+            sse_connect: Duration::from_secs(5),
+        };
+        let err = match read_ws_stream(&mut client, tx, cancel_rx, timeouts, Instant::now()).await {
+            Err(WsAttemptError::ApiError(e)) => e.to_string(),
+            _ => panic!("expected ApiError on stalled websocket"),
+        };
+        assert!(err.contains("no pong"), "unexpected error: {err}");
+        assert!(matches!(rx.try_recv(), Ok(WireEvent::ModelWaiting { waiting: true })));
+    }
+
+    #[tokio::test]
+    async fn live_websocket_survives_ping_and_clears_waiting_on_resume() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (a, b) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let peer = tokio::spawn(async move {
+            server
+                .send(WsMessage::Text(r#"{"type":"response.created","response":{"id":"r1"}}"#.into()))
+                .await
+                .unwrap();
+            // Answer client's Ping while thinking silently.
+            if let Some(Ok(WsMessage::Ping(p))) = server.next().await {
+                server.send(WsMessage::Pong(p)).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let done = json!({"type":"response.completed","response":{"id":"r1","output":[]}});
+            server.send(WsMessage::Text(done.to_string().into())).await.unwrap();
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let timeouts = StreamTimeouts {
+            ws_first_event: Duration::from_secs(5),
+            wait_notice: Duration::from_millis(20),
+            ws_ping_interval: Duration::from_millis(30),
+            ws_pong: Duration::from_millis(100),
+            stream_idle: Duration::from_secs(5),
+            sse_connect: Duration::from_secs(5),
+        };
+        let acc = read_ws_stream(&mut client, tx, cancel_rx, timeouts, Instant::now())
+            .await
+            .ok()
+            .expect("live websocket should recover after pong");
+        assert_eq!(acc.response_id.as_deref(), Some("r1"));
+        peer.await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let WireEvent::ModelWaiting { waiting } = ev {
+                seen.push(waiting);
+            }
+        }
+        assert_eq!(seen, vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn silent_sse_emits_waiting_and_times_out() {
+        let mut client = CodexWireClient::new(reqwest::Client::new());
+        client.timeouts = StreamTimeouts {
+            wait_notice: Duration::from_millis(20),
+            stream_idle: Duration::from_millis(60),
+            ..StreamTimeouts::default()
+        };
+        let first = futures_util::stream::iter([Ok(bytes::Bytes::from_static(
+            b"data: {\"type\":\"response.created\"}\n\n",
+        ))]);
+        let stalled = first.chain(futures_util::stream::pending());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let err = client.read_sse(stalled, tx, cancel_rx, Instant::now()).await.unwrap_err();
+        assert!(err.to_string().contains("SSE stream stalled"));
+        assert!(matches!(rx.try_recv(), Ok(WireEvent::ModelWaiting { waiting: true })));
+    }
+
+    #[test]
+    fn unstreamed_reasoning_does_not_inflate_generation_speed() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let t0 = Instant::now() - Duration::from_millis(2500);
+        let mut acc = StreamAccumulator::with_start(tx, t0);
+        acc.response_created = Some(t0 + Duration::from_millis(100));
+        // Reasoning item added & done back-to-back right before completion (hidden reasoning).
+        let rs = json!({"type":"reasoning", "id":"rs_1", "summary":[], "encrypted_content":"x"});
+        acc.handle_event(&json!({"type":"response.output_item.added", "item":rs}));
+        acc.handle_event(&json!({"type":"response.output_item.done", "item":rs}));
+        acc.handle_event(&json!({
+            "type": "response.completed",
+            "response": {
+                "id": "r1",
+                "output": [rs],
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 1200,
+                    "output_tokens_details": {"reasoning_tokens": 1150},
+                    "total_tokens": 2200
+                }
+            }
+        }));
+        let (_, _, _, usage) = acc.finish();
+        assert!(
+            usage.generation_ms >= 2000,
+            "expected generation_ms to include hidden reasoning window, got {}ms",
+            usage.generation_ms
+        );
     }
 }
 

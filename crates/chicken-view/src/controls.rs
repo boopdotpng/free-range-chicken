@@ -54,33 +54,35 @@ impl Queue {
     /// the front and return each delivered steer with its images so the timeline keeps separate
     /// steers distinct. A steer queued after the engine took the batch stays.
     pub fn apply(&mut self, ev: &AgentEvent) -> Vec<(String, Vec<crate::ImageRef>)> {
-        let mut delivered = Vec::new();
-        if let AgentEvent::SteerInjected { text } = ev {
-            let mut rest = text.as_str();
-            let mut sent = Vec::new();
-            for (i, q) in self.items.iter().enumerate() {
+        let AgentEvent::SteerInjected { text } = ev else { return Vec::new() };
+        // Remove only a matching prefix of the steers, skipping interleaved next-turn items.
+        let mut remaining = Some(text.as_str());
+        let mut delivered: Vec<_> = self
+            .items
+            .extract_if(.., |q| {
                 if q.kind != QueueKind::Steer {
-                    continue;
+                    return false;
                 }
-                let Some(after) = rest.strip_prefix(q.text.as_str()) else {
-                    break;
+                let Some(s) = remaining else {
+                    return false;
                 };
-                sent.push(i);
-                match after.strip_prefix("\n\n") {
-                    Some(next) => rest = next,
-                    None => {
-                        rest = after;
-                        break;
-                    }
+                let Some(after) = s.strip_prefix(q.text.as_str()) else {
+                    return false;
+                };
+                if after.is_empty() {
+                    remaining = None;
+                    true
+                } else if let Some(rest) = after.strip_prefix("\n\n") {
+                    remaining = Some(rest);
+                    true
+                } else {
+                    false
                 }
-            }
-            for (removed, i) in sent.into_iter().enumerate() {
-                let q = self.items.remove(i - removed);
-                delivered.push((q.text, q.images));
-            }
-            if !rest.is_empty() && delivered.is_empty() {
-                delivered.push((rest.to_owned(), Vec::new()));
-            }
+            })
+            .map(|q| (q.text, q.images))
+            .collect();
+        if let Some(leftover) = remaining.filter(|s| !s.is_empty()) {
+            delivered.push((leftover.to_owned(), Vec::new()));
         }
         delivered
     }
@@ -289,16 +291,12 @@ mod tests {
         assert_eq!(EFFORTS.len(), 5);
     }
 
-    fn steer() -> QueueKind {
-        QueueKind::Steer
-    }
-
     #[test]
     fn injected_steers_leave_the_queue() {
         let mut s = Session::new();
-        s.queue.push(steer(), "use rg");
+        s.queue.push(QueueKind::Steer, "use rg");
         s.queue.push(QueueKind::NextTurn, "then write docs");
-        s.queue.push(steer(), "skip tests\n\nfor now");
+        s.queue.push(QueueKind::Steer, "skip tests\n\nfor now");
         s.apply(&AgentEvent::SteerInjected {
             text: "use rg\n\nskip tests\n\nfor now".into(),
         });
@@ -318,11 +316,26 @@ mod tests {
     #[test]
     fn a_steer_queued_after_the_batch_stays() {
         let mut s = Session::new();
-        s.queue.push(steer(), "a");
-        s.queue.push(steer(), "b");
+        s.queue.push(QueueKind::Steer, "a");
+        s.queue.push(QueueKind::Steer, "b");
         s.apply(&AgentEvent::SteerInjected { text: "a".into() });
         assert_eq!(s.queue.items.len(), 1);
         assert_eq!(s.queue.items[0].text, "b");
+    }
+
+    #[test]
+    fn steer_prefix_requires_boundary_and_keeps_unmatched_tail() {
+        let mut q = Queue::default();
+        q.push(QueueKind::Steer, "check");
+        // `"check foo"` does not match queued `"check"` (no `\n\n` boundary).
+        let out = q.apply(&AgentEvent::SteerInjected { text: "check foo".into() });
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "check foo");
+        // Matching `"check"` plus an extra unmatched steer preserves both.
+        let out = q.apply(&AgentEvent::SteerInjected { text: "check\n\nextra".into() });
+        assert!(q.is_empty());
+        assert_eq!(out.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["check", "extra"]);
     }
 
     #[test]
@@ -359,9 +372,9 @@ mod tests {
     #[test]
     fn taken_back_and_finished_turns_clear_steers() {
         let mut q = Queue::default();
-        q.push(steer(), "a");
+        q.push(QueueKind::Steer, "a");
         q.push(QueueKind::NextTurn, "later");
-        q.push(steer(), "b");
+        q.push(QueueKind::Steer, "b");
         q.remove_steers(&["b".into()]);
         assert_eq!(q.items.len(), 2);
         q.clear_steers();

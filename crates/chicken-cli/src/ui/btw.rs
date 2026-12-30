@@ -2,15 +2,16 @@
 //! against the thread's cached context without touching conversation history or interrupting
 //! a running turn.
 use super::markdown;
-use super::theme::{accent, dim, failed, ink, muted, paper, rule};
+use super::theme::{accent, dim, failed, muted, paper};
 use super::wrap::{truncate, wrap};
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct BtwState {
@@ -33,6 +34,7 @@ impl BtwState {
 
 pub struct BtwPanel {
     pub state: Arc<Mutex<BtwState>>,
+    started: Instant,
     /// Lines scrolled down from the top of the rendered card body.
     scroll: usize,
     /// Last computed max scroll offset, updated during `render`.
@@ -45,6 +47,7 @@ impl BtwPanel {
     pub fn new(state: Arc<Mutex<BtwState>>) -> Self {
         Self {
             state,
+            started: Instant::now(),
             scroll: 0,
             max_scroll: 0,
             pinned: false,
@@ -67,18 +70,12 @@ impl Component for BtwPanel {
             return;
         }
         let st = self.state.lock().unwrap().clone();
-        let inner_w = area.width.saturating_sub(4) as usize;
-        if inner_w < 8 {
-            return;
-        }
+        let inner_w = (area.width - 4) as usize;
 
         // Build body rows: question header, blank gap, then live Markdown answer.
         let mut body: Vec<Line<'static>> = Vec::new();
         let q_spans = [Span::styled(st.question.trim().to_owned(), muted())];
-        for (i, row) in wrap(&q_spans, inner_w.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
+        for (i, row) in wrap(&q_spans, inner_w - 2).into_iter().enumerate() {
             let mut spans = vec![Span::styled(if i == 0 { "❯ " } else { "  " }, dim())];
             spans.extend(row);
             body.push(Line::from(spans).style(Style::new().bg(paper())));
@@ -86,8 +83,7 @@ impl Component for BtwPanel {
         body.push(Line::default());
 
         if let Some(err) = &st.error {
-            for row in wrap(&[Span::styled(err.clone(), failed())], inner_w.saturating_sub(2).max(1))
-            {
+            for row in wrap(&[Span::styled(err.clone(), failed())], inner_w - 2) {
                 let mut spans = vec![Span::styled("! ", failed())];
                 spans.extend(row);
                 body.push(Line::from(spans));
@@ -96,15 +92,15 @@ impl Component for BtwPanel {
             let glyph = if cx.reduced_motion {
                 "✦".to_owned()
             } else {
-                let ms = cx.now.elapsed().as_millis();
-                chicken_view::tuning::spinner(std::time::Duration::from_millis(ms as u64)).to_string()
+                chicken_view::tuning::spinner(cx.now.saturating_duration_since(self.started))
+                    .to_string()
             };
             body.push(Line::from(vec![
                 Span::styled(format!("{glyph} "), accent()),
                 Span::styled("thinking…", muted()),
             ]));
         } else {
-            let md = markdown::render(&st.answer, inner_w.saturating_sub(2).max(4));
+            let md = markdown::render(&st.answer, inner_w - 2);
             for (i, line) in md.into_iter().enumerate() {
                 let mut spans = vec![Span::styled(
                     if i == 0 { "● " } else { "  " },
@@ -122,9 +118,8 @@ impl Component for BtwPanel {
         // Chrome: row 0 top rule, row 1 blank, body rows, blank, last row hint.
         let desired_h = (body.len() as u16).saturating_add(4);
         let panel_h = desired_h.min(max_panel_h).max(6).min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
+        let detail = if !st.done && st.error.is_none() { "· answering… " } else { "" };
+        let panel = canvas.panel(area, panel_h, "btw ", detail);
 
         let body_top = panel.y + 2;
         let hint_y = panel.bottom() - 1;
@@ -136,20 +131,6 @@ impl Component for BtwPanel {
             self.scroll = self.scroll.min(self.max_scroll);
         }
 
-        // Top separator rule with inline `btw` title + scroll or streaming badge.
-        Span::styled("─".repeat(panel.width as usize), rule())
-            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
-        let mut head = vec![
-            Span::styled("─ ", rule()),
-            Span::styled("btw ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
-        ];
-        if !st.done && st.error.is_none() {
-            head.push(Span::styled("· answering… ", dim()));
-        }
-        Line::from(head).render(
-            Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1),
-            canvas.buf,
-        );
         if self.max_scroll > 0 {
             let tag = format!(
                 " {}-{} of {} ",
@@ -167,22 +148,13 @@ impl Component for BtwPanel {
         }
 
         // Render visible body slice.
-        for (i, line) in body
-            .iter()
-            .skip(self.scroll)
-            .take(visible_rows)
-            .enumerate()
-        {
-            let sy = body_top + i as u16;
+        let row = super::panel::rows(panel);
+        for (i, line) in body.into_iter().skip(self.scroll).take(visible_rows).enumerate() {
+            let rect = row(2 + i as u16);
             if line.style.bg.is_some() {
-                canvas
-                    .buf
-                    .set_style(Rect::new(panel.x + 2, sy, inner_w as u16, 1), line.style);
+                canvas.buf.set_style(rect, line.style);
             }
-            line.clone().render(
-                Rect::new(panel.x + 2, sy, inner_w as u16, 1),
-                canvas.buf,
-            );
+            line.render(rect, canvas.buf);
         }
 
         // Bottom hint row.
@@ -199,9 +171,6 @@ impl Component for BtwPanel {
             inner_w,
         ))
         .render(Rect::new(panel.x + 2, hint_y, inner_w as u16, 1), canvas.buf);
-
-        // Keep `ink` used cleanly if needed in future styling.
-        let _ = ink();
     }
 
     fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
@@ -209,44 +178,29 @@ impl Component for BtwPanel {
             return Outcome::Ignored;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Outcome::Act(Action::Back),
-            KeyCode::Enter if self.max_scroll == 0 => Outcome::Act(Action::Back),
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll_by(-1);
-                Outcome::Handled
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll_by(1);
-                Outcome::Handled
-            }
-            KeyCode::PageUp => {
-                self.scroll_by(-8);
-                Outcome::Handled
-            }
-            KeyCode::PageDown => {
-                self.scroll_by(8);
-                Outcome::Handled
-            }
+            KeyCode::Esc | KeyCode::Char('q') => return Outcome::Act(Action::Back),
+            KeyCode::Enter if self.max_scroll == 0 => return Outcome::Act(Action::Back),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
+            KeyCode::PageUp => self.scroll_by(-8),
+            KeyCode::PageDown => self.scroll_by(8),
             KeyCode::Home | KeyCode::Char('g') => {
                 self.scroll = 0;
                 self.pinned = self.max_scroll > 0;
-                Outcome::Handled
             }
             KeyCode::End | KeyCode::Char('G') => {
                 self.scroll = self.max_scroll;
                 self.pinned = false;
-                Outcome::Handled
             }
             KeyCode::Char('c') => {
                 let text = self.state.lock().unwrap().answer.trim().to_owned();
-                if text.is_empty() {
-                    Outcome::Handled
-                } else {
-                    Outcome::Act(Action::CopyText(text))
+                if !text.is_empty() {
+                    return Outcome::Act(Action::CopyText(text));
                 }
             }
-            _ => Outcome::Handled,
+            _ => {}
         }
+        Outcome::Handled
     }
 }
 

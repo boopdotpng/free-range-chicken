@@ -2,7 +2,7 @@
 //! and any chick chat (caching each chick's pane so drafts & scroll stay intact), steering
 //! chicks from their composer, and continuing a closed one as its own thread.
 use super::{App, Next, Pane};
-use crate::ui::{Action, Cx};
+use crate::ui::Action;
 use chicken_view::{AgentStatus, AgentView, Session, Tone};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::time::Instant;
@@ -38,6 +38,9 @@ impl App {
         self.dirty = true;
         match action {
             Action::FocusDock | Action::OpenAgents => {
+                if self.overlay.is_some() || !self.questions.is_empty() {
+                    return Next::Stay;
+                }
                 self.reconcile_agents();
                 if self.stack[0].session.all_agents().is_empty() {
                     self.show_toast("No subagents yet");
@@ -54,7 +57,7 @@ impl App {
                 self.handle.cancel();
             }
             Action::OpenAgent(id) => {
-                self.overlay = None;
+                self.set_overlay(None);
                 self.dock.unfocus();
                 self.open_agent(id);
             }
@@ -63,11 +66,12 @@ impl App {
             }
             Action::CloseAgent(id) => {
                 self.handle.close_agent(&id);
-                if self.stack.last().and_then(|p| p.agent.as_deref()) == Some(id.as_str()) {
+                self.stack[0].session.remove_agent(&id);
+                if self.stack.len() > 1 && self.focused_agent().is_none() {
                     self.select_main();
                 }
-                self.agent_panes.remove(&id);
-                self.stack[0].session.remove_agent(&id);
+                self.agent_panes
+                    .retain(|k, _| self.stack[0].session.find_agent(k).is_some());
                 if self.stack[0].session.all_agents().is_empty() {
                     self.dock.unfocus();
                 }
@@ -76,6 +80,11 @@ impl App {
                 if self.stack[0].session.is_running() {
                     self.note(
                         "↳ This thread is working · stop or finish its turn first",
+                        Tone::Muted,
+                    );
+                } else if self.background_task_count() > 0 {
+                    self.note(
+                        "↳ Background tasks are running · /kill first before switching threads",
                         Tone::Muted,
                     );
                 } else {
@@ -89,32 +98,10 @@ impl App {
 
     /// Focus the persistent subagent dock under the prompt.
     fn focus_dock(&mut self) {
-        let settings = self.handle.settings();
         let model = self.handle.model();
-        let (pane, root_session) = focus(&mut self.stack);
-        let (session, root, agent) = shown(&pane.session, pane.agent.as_deref(), root_session);
-        let cx = Cx {
-            now: Instant::now(),
-            session,
-            settings,
-            model: &model,
-            gallery: &self.gallery,
-            graphics: self.term.graphics(),
-            details: self.details,
-            yolo: self.handle.yolo(),
-            dock_focused: true,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: self.stash.as_slice(),
-            reduced_motion: self.reduced_motion,
-            screen_height: self.screen_height,
-            scrolled: pane.transcript.scroll > 0,
-            mouse: self.mouse,
-            root,
-            agent,
-        };
-        self.dock.focus(&cx);
+        let mut ui = self.components(Instant::now(), &model);
+        ui.cx.dock_focused = true;
+        ui.dock.focus(&ui.cx);
     }
 
     /// Return to `main`, caching any currently open chick pane so its draft and scroll survive.
@@ -178,6 +165,7 @@ impl App {
         if key.code != KeyCode::Enter
             || !key.modifiers.is_empty()
             || self.overlay.is_some()
+            || !self.questions.is_empty()
             || self.dock.focused
             || !self.stack.last()?.composer.model.draft.text.trim().is_empty()
         {

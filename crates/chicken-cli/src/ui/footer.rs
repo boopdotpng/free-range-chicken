@@ -33,7 +33,7 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         return vec![Span::styled(label, accent())];
     }
     let mut spans = Vec::new();
-    if let Some((added, removed)) = cx.root.session_diffstat() {
+    if let Some((added, removed)) = cx.diffstat {
         spans.push(Span::styled(format!("+{added}"), green()));
         spans.push(Span::raw(" "));
         let del_color = if removed > 0 { failed() } else { dim() };

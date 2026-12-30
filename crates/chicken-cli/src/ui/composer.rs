@@ -3,6 +3,7 @@
 //! is left for the footer to label.
 use super::theme::{chip, chip_selected, dim, failed, muted, rule};
 use super::{Action, Canvas, Component, Cx, Outcome};
+use crate::images::Gallery;
 use chicken_view::draft::{Chip, Composer, chip_index, sanitize};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -24,6 +25,8 @@ pub struct ComposerView {
     history: Vec<String>,
     history_idx: Option<usize>,
     history_saved: String,
+    /// Enter during a clipboard read applies only to this exact draft.
+    pending_submit: Option<(String, bool)>,
 }
 
 /// What the top rule shows while recording.
@@ -55,6 +58,24 @@ impl RecordingView {
 }
 
 impl ComposerView {
+    pub(crate) fn submit(&mut self, gallery: &Gallery, later: bool) -> Option<Action> {
+        if gallery.pasting(&self.model) {
+            self.pending_submit = Some((self.model.draft.text.clone(), later));
+            return None;
+        }
+        let raw = self.model.take();
+        self.record_history(&raw);
+        Some(Action::Submit { raw, later })
+    }
+
+    pub fn resume_submit(&mut self, gallery: &Gallery) -> Option<Action> {
+        let (raw, later) = self.pending_submit.take()?;
+        if raw != self.model.draft.text {
+            return None;
+        }
+        self.submit(gallery, later)
+    }
+
     fn content_width(width: u16) -> usize {
         (width as usize).saturating_sub(3).max(1)
     }
@@ -214,6 +235,7 @@ impl Component for ComposerView {
     }
 
     fn key(&mut self, key: &KeyEvent, cx: &Cx) -> Outcome {
+        self.pending_submit = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -319,9 +341,7 @@ impl Component for ComposerView {
                 edited = true;
             }
             KeyCode::Enter if !draft.text.trim().is_empty() => {
-                let raw = self.model.take();
-                self.record_history(&raw);
-                return Outcome::Act(Action::Submit { raw, later: alt });
+                return self.submit(cx.gallery, alt).map_or(Outcome::Handled, Outcome::Act);
             }
             KeyCode::Enter => {}
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -66,61 +66,27 @@ pub fn extract_jwt_claims(jwt: &str) -> Result<(String, Option<i64>, Option<Stri
         .decode(parts[1])
         .context("failed to base64url-decode JWT payload")?;
     let payload: Value = serde_json::from_slice(&payload_bytes)?;
-    let auth_obj = payload
-        .get(JWT_AUTH_CLAIM)
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| anyhow!("JWT missing '{JWT_AUTH_CLAIM}' claim"))?;
-    let account_id = auth_obj
-        .get("chatgpt_account_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("JWT missing chatgpt_account_id"))?
-        .to_string();
-    let plan_type = auth_obj
-        .get("chatgpt_plan_type")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let exp = payload.get("exp").and_then(|v| v.as_i64());
-    Ok((account_id, exp, plan_type))
+    let auth = payload[JWT_AUTH_CLAIM].as_object()
+        .with_context(|| format!("JWT missing '{JWT_AUTH_CLAIM}' claim"))?;
+    let account_id = auth.get("chatgpt_account_id").and_then(Value::as_str)
+        .context("JWT missing chatgpt_account_id")?.to_owned();
+    let plan = auth.get("chatgpt_plan_type").and_then(Value::as_str).map(str::to_owned);
+    Ok((account_id, payload["exp"].as_i64(), plan))
 }
 
 fn is_expired_soon(expires_at: Option<i64>) -> bool {
-    let Some(exp) = expires_at else {
-        return false;
-    };
-    let now = Utc::now().timestamp();
-    now + 120 >= exp
+    expires_at.is_some_and(|exp| Utc::now().timestamp() + 120 >= exp)
 }
 
-fn read_codex_fallback() -> Option<StoredAuth> {
-    let path = dirs::home_dir()?.join(".codex").join("auth.json");
+fn read_codex_fallback() -> Option<(AuthCredentials, Option<i64>)> {
+    let path = dirs::home_dir()?.join(".codex/auth.json");
     let raw = fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    let tokens = val.get("tokens")?;
-    let access_token = tokens.get("access_token")?.as_str()?.to_string();
-    let refresh_token = tokens
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let id_token = tokens
-        .get("id_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let (jwt_acct, exp, _) = extract_jwt_claims(&access_token).ok()?;
-    let account_id = tokens
-        .get("account_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or(jwt_acct);
-    Some(StoredAuth {
-        access_token,
-        refresh_token,
-        id_token,
-        account_id,
-        expires_at: exp,
-        updated_at: None,
-        borrowed_from_codex: true,
-    })
+    let tokens = &val["tokens"];
+    let access_token = tokens["access_token"].as_str()?.to_owned();
+    let (jwt_acct, exp, plan_type) = extract_jwt_claims(&access_token).ok()?;
+    let account_id = tokens["account_id"].as_str().map(str::to_owned).unwrap_or(jwt_acct);
+    Some((AuthCredentials { access_token, account_id, plan_type }, exp))
 }
 
 fn write_auth_atomic(path: &Path, auth: &StoredAuth) -> Result<()> {
@@ -147,38 +113,24 @@ pub async fn load_credentials(http: &reqwest::Client) -> Result<AuthCredentials>
     if path.exists() {
         let raw = fs::read_to_string(&path).context("failed reading ~/.chicken/auth.json")?;
         let mut stored: StoredAuth = serde_json::from_str(&raw)?;
-        if stored.expires_at.is_none() {
-            if let Ok((acct, exp, _)) = extract_jwt_claims(&stored.access_token) {
-                stored.expires_at = exp;
-                if stored.account_id.is_empty() {
-                    stored.account_id = acct;
-                }
-            }
-        }
-        if is_expired_soon(stored.expires_at) {
+        let expires = stored.expires_at.or_else(|| extract_jwt_claims(&stored.access_token).ok()?.1);
+        if is_expired_soon(expires) {
             stored = refresh_chicken_auth_locked(http, &path).await?;
         }
-        let (acct, _, plan) = extract_jwt_claims(&stored.access_token)?;
-        let account_id = if stored.account_id.is_empty() {
-            acct
-        } else {
-            stored.account_id
-        };
+        let (acct, _, plan_type) = extract_jwt_claims(&stored.access_token)?;
+        if stored.account_id.is_empty() {
+            stored.account_id = acct;
+        }
         return Ok(AuthCredentials {
             access_token: stored.access_token,
-            account_id,
-            plan_type: plan,
+            account_id: stored.account_id,
+            plan_type,
         });
     }
 
-    if let Some(codex) = read_codex_fallback() {
-        if !is_expired_soon(codex.expires_at) {
-            let (_, _, plan) = extract_jwt_claims(&codex.access_token)?;
-            return Ok(AuthCredentials {
-                access_token: codex.access_token,
-                account_id: codex.account_id,
-                plan_type: plan,
-            });
+    if let Some((credentials, exp)) = read_codex_fallback() {
+        if !is_expired_soon(exp) {
+            return Ok(credentials);
         }
         bail!(
             "Your Codex sign-in (~/.codex/auth.json) has expired. Open Codex once to refresh it, or run `chicken login` (`--device` over SSH) to sign in to chicken directly. chicken never refreshes Codex's token, because that would sign Codex out."
@@ -213,7 +165,10 @@ async fn refresh_chicken_auth_locked(http: &reqwest::Client, path: &Path) -> Res
     // Re-read after acquiring lock: another process may have already refreshed.
     let raw = fs::read_to_string(path)?;
     let current: StoredAuth = serde_json::from_str(&raw)?;
-    if !is_expired_soon(current.expires_at) {
+    let expires = current
+        .expires_at
+        .or_else(|| extract_jwt_claims(&current.access_token).ok()?.1);
+    if !is_expired_soon(expires) {
         drop(lock_file);
         return Ok(current);
     }
@@ -238,7 +193,24 @@ async fn refresh_chicken_auth_locked(http: &reqwest::Client, path: &Path) -> Res
         );
     }
 
-    let parsed: TokenResponse = serde_json::from_str(&body)?;
+    let updated = store_tokens(&body, path, current.refresh_token, current.id_token);
+    drop(lock_file);
+    updated
+}
+
+fn store_tokens(
+    body: &str,
+    path: &Path,
+    fallback_refresh: String,
+    fallback_id: Option<String>,
+) -> Result<StoredAuth> {
+    #[derive(Deserialize)]
+    struct TokenResponse {
+        access_token: String,
+        refresh_token: Option<String>,
+        id_token: Option<String>,
+    }
+    let parsed: TokenResponse = serde_json::from_str(body)?;
     let (access_account, expires_at, _) = extract_jwt_claims(&parsed.access_token)?;
     // Prefer the id_token's account claim (same order as autolith / codex-rs).
     let account_id = parsed
@@ -250,25 +222,15 @@ async fn refresh_chicken_auth_locked(http: &reqwest::Client, path: &Path) -> Res
         .unwrap_or(access_account);
     let updated = StoredAuth {
         access_token: parsed.access_token,
-        refresh_token: parsed.refresh_token.unwrap_or(current.refresh_token),
-        id_token: parsed.id_token.or(current.id_token),
+        refresh_token: parsed.refresh_token.unwrap_or(fallback_refresh),
+        id_token: parsed.id_token.or(fallback_id),
         account_id,
         expires_at,
         updated_at: Some(Utc::now()),
         borrowed_from_codex: false,
     };
     write_auth_atomic(path, &updated)?;
-    drop(lock_file);
     Ok(updated)
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    id_token: Option<String>,
 }
 
 fn generate_pkce() -> (String, String, String) {
@@ -329,53 +291,68 @@ pub async fn login_pkce(http: &reqwest::Client) -> Result<StoredAuth> {
 }
 
 async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Result<String> {
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(300), listener.accept())
-        .await
-        .context("timed out waiting for OAuth callback")??;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let (mut socket, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .context("timed out waiting for OAuth callback")??;
 
-    let mut buf = [0u8; 4096];
-    let n = socket.read(&mut buf).await?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
-    let full = format!("http://localhost:1455{path_and_query}");
-    let res = extract_code_from_input(&full, expected_state);
+        let mut buf = [0u8; 4096];
+        let n = socket.read(&mut buf).await?;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or("");
+        let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
+        let path_only = path_and_query.split('?').next().unwrap_or("");
+        if path_only != "/auth/callback" {
+            let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.shutdown().await;
+            continue;
+        }
+        let full = format!("http://localhost:1455{path_and_query}");
+        let res = extract_code_from_input(&full, expected_state);
 
-    let html = match &res {
-        Ok(_) => {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>chicken signed in. You can close this tab.</h2></body></html>"
-        }
-        Err(e) => {
-            let _ = e;
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOAuth state/code error."
-        }
-    };
-    let _ = socket.write_all(html.as_bytes()).await;
-    let _ = socket.shutdown().await;
-    res
+        let html = match &res {
+            Ok(_) => {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>chicken signed in. You can close this tab.</h2></body></html>"
+            }
+            Err(_) => {
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOAuth state/code error."
+            }
+        };
+        let _ = socket.write_all(html.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        return res;
+    }
 }
 
 fn extract_code_from_input(input: &str, expected_state: &str) -> Result<String> {
     if let Ok(u) = url::Url::parse(input) {
         let mut code = None;
         let mut state = None;
+        let mut error = None;
         for (k, v) in u.query_pairs() {
             if k == "code" {
                 code = Some(v.to_string());
             } else if k == "state" {
                 state = Some(v.to_string());
+            } else if k == "error" {
+                error = Some(v.to_string());
             }
         }
-        if let Some(st) = state {
-            if st != expected_state {
-                bail!("OAuth state mismatch");
-            }
+        if let Some(err) = error {
+            bail!("OAuth authorization failed: {err}");
         }
-        if let Some(c) = code {
+        if state.as_deref() != Some(expected_state) {
+            bail!("OAuth state mismatch");
+        }
+        if let Some(c) = code.filter(|c| !c.is_empty()) {
             return Ok(c);
         }
+        bail!("callback URL is missing authorization code");
     }
-    if !input.is_empty() && !input.contains(' ') {
+    if !input.is_empty() && !input.contains(' ') && !input.contains('/') {
         return Ok(input.to_string());
     }
     bail!("could not extract authorization code from callback")
@@ -395,14 +372,8 @@ pub async fn login_device(http: &reqwest::Client) -> Result<StoredAuth> {
         bail!("deviceauth usercode failed ({status}): {body}");
     }
     let val: Value = serde_json::from_str(&body)?;
-    let device_auth_id = val["device_auth_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing device_auth_id"))?
-        .to_string();
-    let user_code = val["user_code"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing user_code"))?
-        .to_string();
+    let device_auth_id = val["device_auth_id"].as_str().context("missing device_auth_id")?;
+    let user_code = val["user_code"].as_str().context("missing user_code")?;
     let interval = val["interval"].as_u64().unwrap_or(5).max(2);
 
     eprintln!(
@@ -432,12 +403,8 @@ pub async fn login_device(http: &reqwest::Client) -> Result<StoredAuth> {
             bail!("deviceauth poll failed ({st}): {text}");
         }
         let tok: Value = serde_json::from_str(&text)?;
-        let auth_code = tok["authorization_code"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing authorization_code"))?;
-        let verifier = tok["code_verifier"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing code_verifier"))?;
+        let auth_code = tok["authorization_code"].as_str().context("missing authorization_code")?;
+        let verifier = tok["code_verifier"].as_str().context("missing code_verifier")?;
         return exchange_code(http, auth_code, verifier, DEVICE_REDIRECT_URI).await;
     }
 }
@@ -465,25 +432,39 @@ async fn exchange_code(
     if !status.is_success() {
         bail!("OAuth code exchange failed ({status}): {body}");
     }
-    let parsed: TokenResponse = serde_json::from_str(&body)?;
-    let (access_account, expires_at, _) = extract_jwt_claims(&parsed.access_token)?;
-    // Prefer the id_token's account claim (same order as autolith / codex-rs).
-    let account_id = parsed
-        .id_token
-        .as_deref()
-        .and_then(|t| extract_jwt_claims(t).ok())
-        .map(|(a, _, _)| a)
-        .filter(|a| !a.is_empty())
-        .unwrap_or(access_account);
-    let stored = StoredAuth {
-        access_token: parsed.access_token,
-        refresh_token: parsed.refresh_token.unwrap_or_default(),
-        id_token: parsed.id_token,
-        account_id,
-        expires_at,
-        updated_at: Some(Utc::now()),
-        borrowed_from_codex: false,
-    };
-    write_auth_atomic(&auth_file_path(), &stored)?;
-    Ok(stored)
+    store_tokens(&body, &auth_file_path(), String::new(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_callback_enforces_state_and_rejects_favicon_or_errors() {
+        assert_eq!(
+            extract_code_from_input(
+                "http://localhost:1455/auth/callback?code=abc123&state=s1",
+                "s1"
+            )
+            .unwrap(),
+            "abc123"
+        );
+        // Missing state must be rejected on URL callbacks.
+        assert!(
+            extract_code_from_input("http://localhost:1455/auth/callback?code=abc123", "s1")
+                .is_err()
+        );
+        // Favicon / non-code URL must never be returned as an authorization code.
+        assert!(extract_code_from_input("http://localhost:1455/favicon.ico", "s1").is_err());
+        // OAuth error redirect must surface the error.
+        let err = extract_code_from_input(
+            "http://localhost:1455/auth/callback?error=access_denied&state=s1",
+            "s1",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("access_denied"), "got: {err}");
+        // Raw code paste fallback still works.
+        assert_eq!(extract_code_from_input("raw_code_xyz", "s1").unwrap(), "raw_code_xyz");
+    }
 }

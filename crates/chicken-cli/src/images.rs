@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chicken_view::draft::{Chip, Composer};
 use image::{RgbaImage, imageops::FilterType};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -188,9 +189,22 @@ pub fn framed_with(
             boxed(inner, cols, indent)
         }
         None => {
-            let cols = (unicode_width::UnicodeWidthStr::width(note) as u16 + 2).min(max_cols);
-            let text: String = note.chars().take(cols.saturating_sub(2) as usize).collect();
-            let fill = cols as usize - 1 - unicode_width::UnicodeWidthStr::width(text.as_str());
+            if max_cols < 2 {
+                return Vec::new();
+            }
+            let max_text = max_cols.saturating_sub(2) as usize;
+            let mut text = String::new();
+            let mut text_w = 0usize;
+            for ch in note.chars() {
+                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if text_w + w > max_text {
+                    break;
+                }
+                text.push(ch);
+                text_w += w;
+            }
+            let cols = ((text_w as u16) + 2).min(max_cols).max(2);
+            let fill = (cols as usize).saturating_sub(1 + text_w);
             boxed(
                 vec![Line::from(Span::styled(
                     format!(" {text}{}", " ".repeat(fill)),
@@ -205,6 +219,8 @@ pub fn framed_with(
 
 #[derive(Clone)]
 pub enum Slot {
+    /// The chip is visible but the OS/SSH transfer hasn't finished yet.
+    Pasting,
     Loading,
     Ready(Arc<Thumb>),
     Failed(String),
@@ -212,8 +228,8 @@ pub enum Slot {
 
 pub enum Loaded {
     Thumb(PathBuf, Result<Arc<Thumb>, String>),
-    /// A clipboard image saved to this path, or why there was none.
-    Clipboard(Result<PathBuf, String>),
+    /// Index in the root composer's chip registry, then the completed local copy.
+    Clipboard(usize, Result<PathBuf, String>),
 }
 
 /// Decoded thumbnails by path. Decoding runs on the blocking pool; results come back as
@@ -251,13 +267,7 @@ impl Gallery {
     }
 
     pub fn finish(&self, path: PathBuf, result: Result<Arc<Thumb>, String>) {
-        self.slots.borrow_mut().insert(
-            path,
-            match result {
-                Ok(t) => Slot::Ready(t),
-                Err(e) => Slot::Failed(e),
-            },
-        );
+        self.slots.borrow_mut().insert(path, result.map_or_else(Slot::Failed, Slot::Ready));
     }
 
     pub fn get(&self, path: &Path) -> Option<Slot> {
@@ -268,9 +278,10 @@ impl Gallery {
     pub fn tag(&self, path: &Path) -> u8 {
         match self.slots.borrow().get(path) {
             None => 0,
-            Some(Slot::Loading) => 1,
-            Some(Slot::Ready(_)) => 2,
-            Some(Slot::Failed(_)) => 3,
+            Some(Slot::Pasting) => 1,
+            Some(Slot::Loading) => 2,
+            Some(Slot::Ready(_)) => 3,
+            Some(Slot::Failed(_)) => 4,
         }
     }
 
@@ -281,89 +292,121 @@ impl Gallery {
         }
     }
 
-    pub fn read_clipboard(&self, dest: PathBuf) {
+    /// Reserve a real chip at the cursor now, not wherever focus ends up after the
+    /// clipboard read. Pasting more, typing around it and deleting it all work.
+    fn reserve(&self, composer: &mut Composer, dest: &Path) -> usize {
+        self.slots.borrow_mut().insert(dest.to_owned(), Slot::Pasting);
+        let i = composer.add_image(dest.to_owned(), dest.to_owned(), "image/png");
+        composer.draft.insert_chip(i);
+        i
+    }
+
+    pub fn read_clipboard(&self, composer: &mut Composer, dir: &Path) {
+        let dest = attachment_path(dir, composer.next_image_number(), "png");
+        let i = self.reserve(composer, &dest);
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let result = clipboard_image(&dest).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Loaded::Clipboard(result));
+            let _ = tx.send(Loaded::Clipboard(i, result));
         });
+    }
+
+    pub fn pasting(&self, composer: &Composer) -> bool {
+        composer.images_in(&composer.draft.text).iter()
+            .any(|img| matches!(self.get(&img.src), Some(Slot::Pasting)))
+    }
+
+    pub fn finish_clipboard(
+        &self,
+        composer: &mut Composer,
+        i: usize,
+        result: Result<PathBuf, String>,
+    ) -> Result<(), String> {
+        let Some(Chip::Image(chip)) = composer.chips.get_mut(i) else {
+            return Ok(());
+        };
+        self.slots.borrow_mut().remove(&chip.src);
+        let path = result.inspect_err(|_| composer.draft.remove_chip(i))?;
+        chip.mime = mime_for(&path).unwrap_or("image/png");
+        chip.saved = path.clone();
+        chip.src = path;
+        self.request(&chip.src, None);
+        Ok(())
     }
 }
 
 /// Save the clipboard's image to `dest`, using the SSH bridge (`chicken ssh`) when connected
 /// remotely, else the local OS clipboard.
 fn clipboard_image(dest: &Path) -> Result<PathBuf> {
-    if crate::bridge::has_bridge() {
-        return crate::bridge::fetch_clipboard_image(dest);
+    let path = if crate::bridge::has_bridge() {
+        crate::bridge::fetch_clipboard_image(dest)?
+    } else {
+        read_local_clipboard_image(dest)?
+    };
+    if mime_for(&path).is_none() {
+        bail!("unsupported clipboard image type");
     }
-    read_local_clipboard_image(dest)
+    // Finder returns the original path. Snapshot it like the SSH bridge, keeping
+    // its extension (and hence MIME) rather than assuming every paste is a PNG.
+    let saved = dest.with_extension(path.extension().unwrap());
+    if path != saved {
+        std::fs::copy(path, &saved)?;
+    }
+    Ok(saved)
 }
 
-/// Save this machine's local clipboard image to `dest`, or return the image file copied in Finder.
+/// Read the pasteboard directly on the worker. Shelling out to AppleScript added
+/// a process launch and format coercion to every screenshot paste.
+#[cfg(target_os = "macos")]
+pub fn read_local_clipboard_image(dest: &Path) -> Result<PathBuf> {
+    objc2::rc::autoreleasepool(|_| {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        read_pasteboard(&board, dest)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_pasteboard(board: &objc2_app_kit::NSPasteboard, dest: &Path) -> Result<PathBuf> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::{NSDictionary, NSURL, ns_string};
+    if let Some(file) = board.stringForType(ns_string!("public.file-url"))
+        && let Some(url) = NSURL::URLWithString(&file)
+        && url.isFileURL()
+        && let Some(s) = url.path()
+    {
+        let path = PathBuf::from(s.to_string());
+        if mime_for(&path).is_some() && path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Some(jpeg) = board.dataForType(ns_string!("public.jpeg")) {
+        let path = dest.with_extension("jpg");
+        std::fs::write(&path, jpeg.to_vec())?;
+        return Ok(path);
+    }
+    let png = board.dataForType(ns_string!("public.png")).or_else(|| {
+        let tiff = board.dataForType(ns_string!("public.tiff"))?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        // SAFETY: an empty properties dictionary contains no incorrectly typed values.
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }
+    }).context("no image in the clipboard")?;
+    std::fs::write(dest, png.to_vec())?;
+    Ok(dest.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn read_local_clipboard_image(dest: &Path) -> Result<PathBuf> {
     use std::process::{Command, Stdio};
-    if cfg!(target_os = "macos") {
-        // One osascript call checks for a Finder-copied file URL first, else writes clipboard PNG
-        // straight to `dest` (avoids paying osascript startup twice).
-        let escaped = dest
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let script = format!(
-            "try\n\
-               return \"FILE:\" & (POSIX path of (the clipboard as «class furl»))\n\
-             end try\n\
-             set f to open for access (POSIX file \"{escaped}\") with write permission\n\
-             try\n\
-               write (the clipboard as «class PNGf») to f\n\
-               close access f\n\
-               return \"PNG\"\n\
-             on error e\n\
-               close access f\n\
-               error e\n\
-             end try"
-        );
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .stderr(Stdio::null())
-            .output()?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stdout = stdout.trim();
-        if out.status.success()
-            && let Some(p) = stdout.strip_prefix("FILE:")
-        {
-            let path = PathBuf::from(p);
-            if mime_for(&path).is_some() && path.is_file() {
-                return Ok(path);
-            }
-        }
-        let ok = out.status.success()
-            && stdout == "PNG"
-            && std::fs::metadata(dest).is_ok_and(|m| m.len() > 8);
-        if !ok {
-            let _ = std::fs::remove_file(dest);
-            bail!("no image in the clipboard");
-        }
-        return Ok(dest.to_owned());
-    }
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let out = if wayland {
-        Command::new("wl-paste")
-            .args(["--no-newline", "--type", "image/png"])
-            .stderr(Stdio::null())
-            .output()
+    let (program, args): (_, &[_]) = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        ("wl-paste", &["--no-newline", "--type", "image/png"])
     } else {
-        Command::new("xclip")
-            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-            .stderr(Stdio::null())
-            .output()
-    }
-    .context(if wayland {
-        "wl-paste is not installed"
-    } else {
-        "xclip is not installed"
-    })?;
+        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"])
+    };
+    let out = Command::new(program)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .with_context(|| format!("{program} is not installed"))?;
     if !out.status.success() || !out.stdout.starts_with(b"\x89PNG") {
         bail!("no image in the clipboard");
     }
@@ -543,9 +586,10 @@ pub fn protocol_image(
     match kind {
         Graphics::Halfblocks => return None,
         Graphics::Kitty => {
-            let chunks: Vec<_> = data.as_bytes().chunks(4096).collect();
-            for (i, chunk) in chunks.iter().enumerate() {
-                let more = (i + 1 < chunks.len()) as u8;
+            let chunks = data.as_bytes().chunks(4096);
+            let count = chunks.len();
+            for (i, chunk) in chunks.enumerate() {
+                let more = (i + 1 < count) as u8;
                 let chunk = std::str::from_utf8(chunk).ok()?;
                 if i == 0 {
                     out.push_str(&format!(
@@ -674,5 +718,35 @@ mod tests {
             protocol_delete_all(Graphics::Kitty).as_deref(),
             Some("\x1b_Ga=d,d=A,q=2\x1b\\")
         );
+    }
+
+    #[tokio::test]
+    async fn pending_clipboard_paste_defers_submit_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gallery = Gallery::new(tx);
+        let mut view = crate::ui::composer::ComposerView::default();
+        let dest = dir.path().join("paste-1.png");
+        let idx = gallery.reserve(&mut view.model, &dest);
+        assert!(gallery.pasting(&view.model));
+        // Pressing Enter while pasting defers submission until the paste lands.
+        assert_eq!(view.submit(&gallery, false), None);
+
+        // Once the file finishes copying, resume_submit fires the queued Action::Submit.
+        let real = dir.path().join("paste-1-final.png");
+        std::fs::write(&real, b"\x89PNG\r\n\x1a\n").unwrap();
+        gallery.finish_clipboard(&mut view.model, idx, Ok(real)).unwrap();
+        assert!(!gallery.pasting(&view.model));
+        assert!(matches!(
+            view.resume_submit(&gallery),
+            Some(crate::ui::Action::Submit { later: false, .. })
+        ));
+
+        // A failed paste removes its placeholder chip without touching surrounding text.
+        view.model.draft.insert("hello ");
+        let bad = gallery.reserve(&mut view.model, &dir.path().join("paste-2.png"));
+        view.model.draft.insert(" world");
+        assert!(gallery.finish_clipboard(&mut view.model, bad, Err("empty".into())).is_err());
+        assert_eq!(view.model.draft.text, "hello  world");
     }
 }

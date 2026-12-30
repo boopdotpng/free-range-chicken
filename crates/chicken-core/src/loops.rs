@@ -16,36 +16,21 @@ const MAX_INTERVAL_SECS: u64 = 7 * 86_400;
 
 /// Parse a human interval such as `30s`, `5m`, `1h`, `1h20m`, `1h 20m`, `2d`, `90m`.
 pub fn parse_interval(raw: &str) -> Result<Duration> {
-    let s = raw.trim();
+    let mut s = raw.trim();
     if s.is_empty() {
         bail!("interval is empty (try e.g. 5m, 1h, 1h20m, 30s)");
     }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
     let mut total_secs: u64 = 0;
-    let mut parsed_any = false;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let num_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == num_start {
+    while !s.is_empty() {
+        let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == s.len() {
             bail!("invalid interval {raw:?} (expected e.g. 5m, 1h, 1h20m, 30s)");
         }
-        let value: u64 = s[num_start..i]
+        let value: u64 = s[..s.len() - rest.len()]
             .parse()
             .map_err(|_| anyhow::anyhow!("interval number too large in {raw:?}"))?;
-        let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let unit = s[unit_start..i].to_ascii_lowercase();
+        s = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let unit = rest[..rest.len() - s.len()].to_ascii_lowercase();
         let mult: u64 = match unit.as_str() {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             "m" | "min" | "mins" | "minute" | "minutes" => 60,
@@ -54,15 +39,13 @@ pub fn parse_interval(raw: &str) -> Result<Duration> {
             "" => bail!("missing unit in interval {raw:?} (add s, m, h, or d — e.g. 5m, 1h20m)"),
             other => bail!("unknown interval unit {other:?} in {raw:?} (use s, m, h, or d)"),
         };
-        let add = value
+        total_secs = value
             .checked_mul(mult)
+            .and_then(|add| total_secs.checked_add(add))
             .ok_or_else(|| anyhow::anyhow!("interval overflow in {raw:?}"))?;
-        total_secs = total_secs
-            .checked_add(add)
-            .ok_or_else(|| anyhow::anyhow!("interval overflow in {raw:?}"))?;
-        parsed_any = true;
+        s = s.trim_ascii_start();
     }
-    if !parsed_any || total_secs == 0 {
+    if total_secs == 0 {
         bail!("interval must be at least 1s (got {raw:?})");
     }
     if total_secs > MAX_INTERVAL_SECS {
@@ -72,28 +55,17 @@ pub fn parse_interval(raw: &str) -> Result<Duration> {
 }
 
 /// Format an interval in compact human form (`30s`, `5m`, `1h`, `1h 20m`, `2d`).
-pub fn format_interval(secs: u64) -> String {
+pub fn format_interval(mut secs: u64) -> String {
     if secs == 0 {
         return "0s".to_owned();
     }
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hours = rem / 3_600;
-    let rem = rem % 3_600;
-    let mins = rem / 60;
-    let s = rem % 60;
     let mut parts = Vec::new();
-    if days > 0 {
-        parts.push(format!("{days}d"));
-    }
-    if hours > 0 {
-        parts.push(format!("{hours}h"));
-    }
-    if mins > 0 {
-        parts.push(format!("{mins}m"));
-    }
-    if s > 0 {
-        parts.push(format!("{s}s"));
+    for (scale, suffix) in [(86_400, 'd'), (3_600, 'h'), (60, 'm'), (1, 's')] {
+        let value = secs / scale;
+        secs %= scale;
+        if value > 0 {
+            parts.push(format!("{value}{suffix}"));
+        }
     }
     parts.join(" ")
 }
@@ -106,21 +78,16 @@ pub fn format_countdown(secs: u64) -> String {
     if secs < 60 {
         return format!("{secs}s");
     }
-    if secs < 3_600 {
-        let m = secs / 60;
-        let s = secs % 60;
-        return if s == 0 {
-            format!("{m}m")
-        } else {
-            format!("{m}m {s:02}s")
-        };
-    }
-    let h = secs / 3_600;
-    let m = (secs % 3_600) / 60;
-    if m == 0 {
-        format!("{h}h")
+    let (total, major, minor) = if secs < 3_600 {
+        (secs, 'm', 's')
     } else {
-        format!("{h}h {m:02}m")
+        (secs / 60, 'h', 'm')
+    };
+    let (n, remainder) = (total / 60, total % 60);
+    if remainder == 0 {
+        format!("{n}{major}")
+    } else {
+        format!("{n}{major} {remainder:02}{minor}")
     }
 }
 
@@ -172,26 +139,9 @@ impl LoopFired {
 }
 
 struct LiveLoop {
-    id: String,
+    snapshot: LoopSnapshot,
     interval: Duration,
-    prompt: String,
-    fired: u64,
-    remaining: Option<u64>,
     next_fire: Instant,
-    next_fire_ms: i64,
-}
-
-impl LiveLoop {
-    fn snapshot(&self) -> LoopSnapshot {
-        LoopSnapshot {
-            id: self.id.clone(),
-            interval_secs: self.interval.as_secs().max(1),
-            prompt: self.prompt.clone(),
-            fired: self.fired,
-            remaining: self.remaining,
-            next_fire_ms: self.next_fire_ms,
-        }
-    }
 }
 
 /// Thread-safe registry of active recurring loops on an engine.
@@ -222,16 +172,19 @@ impl LoopTable {
         let id = format!("loop_{}", self.seq.fetch_add(1, Ordering::SeqCst));
         let next_fire = Instant::now() + interval;
         let next_fire_ms = Utc::now().timestamp_millis() + interval.as_millis() as i64;
-        let entry = LiveLoop {
+        let snap = LoopSnapshot {
             id,
-            interval,
+            interval_secs: interval.as_secs().max(1),
             prompt,
             fired: 0,
             remaining: max_runs.filter(|&n| n > 0),
-            next_fire,
             next_fire_ms,
         };
-        let snap = entry.snapshot();
+        let entry = LiveLoop {
+            snapshot: snap.clone(),
+            interval,
+            next_fire,
+        };
         self.entries.lock().unwrap().push(entry);
         self.notify.notify_waiters();
         snap
@@ -244,8 +197,8 @@ impl LoopTable {
         let all = matches!(id, None | Some("") | Some("all") | Some("*"));
         let mut removed = Vec::new();
         entries.retain(|e| {
-            if all || id == Some(e.id.as_str()) {
-                removed.push(e.id.clone());
+            if all || id == Some(e.snapshot.id.as_str()) {
+                removed.push(e.snapshot.id.clone());
                 false
             } else {
                 true
@@ -265,7 +218,7 @@ impl LoopTable {
             .lock()
             .unwrap()
             .iter()
-            .map(LiveLoop::snapshot)
+            .map(|e| e.snapshot.clone())
             .collect();
         snaps.sort_by_key(|s| s.next_fire_ms);
         snaps
@@ -281,21 +234,22 @@ impl LoopTable {
             if e.next_fire > now {
                 return true;
             }
-            e.fired += 1;
-            if let Some(rem) = &mut e.remaining {
+            let s = &mut e.snapshot;
+            s.fired += 1;
+            if let Some(rem) = &mut s.remaining {
                 *rem = rem.saturating_sub(1);
             }
-            let keep = e.remaining != Some(0);
+            let keep = s.remaining != Some(0);
             fired.push(LoopFired {
-                id: e.id.clone(),
-                interval_secs: e.interval.as_secs().max(1),
-                prompt: e.prompt.clone(),
-                run_number: e.fired,
-                remaining: e.remaining,
+                id: s.id.clone(),
+                interval_secs: s.interval_secs,
+                prompt: s.prompt.clone(),
+                run_number: s.fired,
+                remaining: s.remaining,
             });
             if keep {
                 e.next_fire = now + e.interval;
-                e.next_fire_ms = now_ms + e.interval.as_millis() as i64;
+                s.next_fire_ms = now_ms + e.interval.as_millis() as i64;
             }
             keep
         });

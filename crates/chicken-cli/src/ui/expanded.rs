@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr as _;
 
 /// Kitty image id for the expanded view.
 pub const EXPANDED_ID: u32 = 0xC41D;
@@ -69,12 +70,14 @@ impl Component for ExpandedImage {
             Rect::new(panel.x + 2, panel.y + 1, panel.width.saturating_sub(4), 1),
             canvas.buf,
         );
-        canvas.links.push(Link {
-            x: panel.x + 2,
-            y: panel.y + 1,
-            text: self.label.clone(),
-            url: format!("file://{}", self.path.display()),
-        });
+        if self.label.width() <= header_w {
+            canvas.links.push(Link {
+                x: panel.x + 2,
+                y: panel.y + 1,
+                text: self.label.clone(),
+                url: format!("file://{}", self.path.display()),
+            });
+        }
 
         let img_x = panel.x + 2;
         let img_y = panel.y + 2;

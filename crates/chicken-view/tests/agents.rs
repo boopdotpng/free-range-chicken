@@ -25,6 +25,14 @@ fn spawn(s: &mut Session, call: &str, aid: &str, name: &str, now: Instant) {
     }
 }
 
+fn with_agent() -> (Session, Instant) {
+    let t0 = Instant::now();
+    let mut s = Session::new();
+    s.begin_turn(t0);
+    spawn(&mut s, "c1", "ag1", "agent-1", t0);
+    (s, t0)
+}
+
 fn turn_started() -> Value {
     json!({"type": "turn_started", "turn_id": 1})
 }
@@ -33,11 +41,11 @@ fn turn_done(cancelled: bool) -> Value {
     json!({"type": "turn_finished", "elapsed_ms": 900, "summary": "x", "cancelled": cancelled})
 }
 
-fn messages(s: &Session) -> Vec<(String, String)> {
+fn messages(s: &Session) -> Vec<(String, bool, String)> {
     s.items
         .iter()
         .filter_map(|i| match &i.block {
-            Block::Message { from, text } => Some((from.clone(), text.clone())),
+            Block::Message { peer, outgoing, text } => Some((peer.clone(), *outgoing, text.clone())),
             _ => None,
         })
         .collect()
@@ -45,10 +53,7 @@ fn messages(s: &Session) -> Vec<(String, String)> {
 
 #[test]
 fn status_and_elapsed_follow_turns() {
-    let t0 = Instant::now();
-    let mut s = Session::new();
-    s.begin_turn(t0);
-    spawn(&mut s, "c1", "ag1", "agent-1", t0);
+    let (mut s, t0) = with_agent();
     let agent = &s.agents["ag1"];
     assert_eq!(agent.status(), AgentStatus::Idle);
     assert_eq!(agent.elapsed(t0), None, "nothing heard from it yet");
@@ -57,7 +62,7 @@ fn status_and_elapsed_follow_turns() {
     let t1 = t0 + Duration::from_secs(5);
     let agent = &s.agents["ag1"];
     assert_eq!(agent.status(), AgentStatus::Running);
-    assert_eq!(agent.status().label(), "working");
+    assert_eq!(agent.status().label(), "running");
     assert_eq!(agent.elapsed(t1), Some(Duration::from_secs(5)));
 
     s.apply_at(&ev(sub("ag1", turn_done(true))), t1);
@@ -78,10 +83,7 @@ fn status_and_elapsed_follow_turns() {
 
 #[test]
 fn closing_an_agent_closes_its_subagents() {
-    let t0 = Instant::now();
-    let mut s = Session::new();
-    s.begin_turn(t0);
-    spawn(&mut s, "c1", "ag1", "agent-1", t0);
+    let (mut s, t0) = with_agent();
     spawn(&mut s, "c2", "ag3", "agent-3", t0);
     for e in [
         json!({"type": "tool_call_started", "call_id": "k1", "name": "agent"}),
@@ -110,10 +112,7 @@ fn closing_an_agent_closes_its_subagents() {
 
 #[test]
 fn a_parent_message_shows_once_in_the_child() {
-    let t0 = Instant::now();
-    let mut s = Session::new();
-    s.begin_turn(t0);
-    spawn(&mut s, "c1", "ag1", "agent-1", t0);
+    let (mut s, t0) = with_agent();
     s.apply_at(&ev(sub("ag1", turn_started())), t0);
     // The child picks the message up mid-turn before the parent's call reports.
     s.apply_at(
@@ -144,7 +143,11 @@ fn a_parent_message_shows_once_in_the_child() {
     let child = &s.agents["ag1"].session;
     assert_eq!(
         messages(child),
-        [("parent".to_owned(), "also run tests".to_owned())]
+        [("parent".to_owned(), false, "also run tests".to_owned())]
+    );
+    assert_eq!(
+        messages(&s),
+        [("agent-1".to_owned(), true, "also run tests".to_owned())]
     );
     assert!(
         child
@@ -155,12 +158,51 @@ fn a_parent_message_shows_once_in_the_child() {
 }
 
 #[test]
+fn bidirectional_message_sent_shows_both_sides_once_including_code_mode() {
+    let (mut s, t0) = with_agent();
+    s.apply_at(&ev(sub("ag1", turn_started())), t0);
+    // Parent sends to child via code() (no direct message tool args, only MessageSent).
+    s.apply_at(
+        &ev(json!({"type": "message_sent", "to": "agent-1", "text": "leave live.rs to me"})),
+        t0,
+    );
+    // Child replies to parent via code().
+    s.apply_at(
+        &ev(sub(
+            "ag1",
+            json!({"type": "message_sent", "to": "parent", "text": "copy that, skipping live.rs"}),
+        )),
+        t0,
+    );
+    // Duplicate wakeup delivery does not repeat the child->parent message.
+    s.apply_wakeup(&chicken_core::engine::Wakeup {
+        jobs: vec![],
+        loops: vec![],
+        inbox: vec![chicken_core::engine::InboxItem::Message {
+            from: "agent-1".into(),
+            text: "copy that, skipping live.rs".into(),
+        }],
+    });
+    assert_eq!(
+        messages(&s),
+        [
+            ("agent-1".into(), true, "leave live.rs to me".into()),
+            ("agent-1".into(), false, "copy that, skipping live.rs".into()),
+        ]
+    );
+    assert_eq!(
+        messages(&s.agents["ag1"].session),
+        [
+            ("parent".into(), false, "leave live.rs to me".into()),
+            ("parent".into(), true, "copy that, skipping live.rs".into()),
+        ]
+    );
+}
+
+#[test]
 fn a_user_stop_is_not_a_failure() {
     use chicken_core::engine::{InboxItem, Wakeup};
-    let t0 = Instant::now();
-    let mut s = Session::new();
-    s.begin_turn(t0);
-    spawn(&mut s, "c1", "ag1", "agent-1", t0);
+    let (mut s, t0) = with_agent();
     s.apply_at(&ev(sub("ag1", turn_started())), t0);
     s.apply_at(&ev(sub("ag1", turn_done(true))), t0);
     s.end_turn(None);

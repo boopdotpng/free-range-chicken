@@ -53,25 +53,10 @@ fn fade_in(buf: &mut Buffer, rows: &[Rect], cx: &Cx) {
     }
 }
 
-/// True when item `i` is an intermediate `Voice::Aside` progress update that has been
-/// superseded by a final `Voice::Answer` in the same turn, so the settled default view reads
-/// cleanly as `(prompt)` → `(final response)`. Always visible live while working and under `Ctrl+O`.
-fn superseded_aside(items: &[chicken_view::Item], i: usize) -> bool {
-    if !matches!(items[i].block, Block::Assistant(_, chicken_view::Voice::Aside)) {
-        return false;
-    }
-    for it in &items[i + 1..] {
-        match it.block {
-            Block::Assistant(_, chicken_view::Voice::Answer) => return true,
-            Block::User(_) => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
 struct Cached {
     rev: u64,
+    /// Separate so inline image and Markdown coordinates stay relative to the answer.
+    summary: Option<Line<'static>>,
     /// Gallery state for image items, so a finished decode re-lays them out.
     tag: u8,
     expanded: bool,
@@ -79,6 +64,12 @@ struct Cached {
     /// Generation of `expanded_images` when this item was laid out.
     img_gen: u64,
     laid: Laid,
+}
+
+impl Cached {
+    fn height(&self) -> usize {
+        self.laid.lines.len() + if self.summary.is_some() { 2 } else { 0 }
+    }
 }
 
 pub struct TranscriptView {
@@ -239,11 +230,8 @@ impl TranscriptView {
         let items = &cx.session.items;
         self.cache.resize_with(items.len(), || None);
         let mut total = 0;
+        let mut prev_was_message = false;
         for (i, item) in items.iter().enumerate() {
-            if !cx.details && superseded_aside(items, i) {
-                self.cache[i] = None;
-                continue;
-            }
             let tag = match &item.block {
                 Block::Image(img) => cx.gallery.tag(&img.path),
                 _ => 0,
@@ -285,8 +273,16 @@ impl TranscriptView {
                     Block::Image(img) => cx.gallery.tag(&img.path),
                     _ => 0,
                 };
+                let summary = if !cx.details
+                    && matches!(item.block, Block::Assistant(_, chicken_view::Voice::Answer))
+                {
+                    super::stretch::focus_summary(&items[..i], self.width)
+                } else {
+                    None
+                };
                 self.cache[i] = Some(Cached {
                     rev,
+                    summary,
                     tag,
                     expanded,
                     streaming,
@@ -294,9 +290,12 @@ impl TranscriptView {
                     laid,
                 });
             }
-            let lines = self.cache[i].as_ref().map_or(0, |c| c.laid.lines.len());
+            let lines = self.cache[i].as_ref().map_or(0, Cached::height);
             if lines > 0 {
-                total += lines + usize::from(item.gap && total > 0);
+                let is_msg = matches!(item.block, Block::Message { .. });
+                let compact_msg_run = !cx.details && is_msg && prev_was_message;
+                total += lines + usize::from(item.gap && total > 0 && !compact_msg_run);
+                prev_was_message = is_msg;
             }
         }
         total
@@ -424,16 +423,26 @@ impl Component for TranscriptView {
             }
         });
         let inline_turn = cx.session.turn.as_ref();
+        let frontier_lines = if inline_turn.is_some() {
+            live::frontier(
+                cx.session,
+                open_stretch,
+                cx.details,
+                width,
+                cx.now,
+                cx.reduced_motion,
+            )
+        } else {
+            Vec::new()
+        };
         let waiting_job = if inline_turn.is_none() {
             cx.session.jobs.first()
         } else {
             None
         };
-        let has_inline = inline_turn.is_some() || waiting_job.is_some();
-        let inline_gap = usize::from(has_inline && total > 0);
-        let inline_rows = inline_gap + usize::from(has_inline);
-        // Always keep 1 consistent blank row between the transcript and the composer rule so
-        // the bottom frontier never touches the top border or jumps.
+        let inline_body = frontier_lines.len().max(usize::from(waiting_job.is_some()));
+        let inline_gap = usize::from(inline_body > 0 && total > 0);
+        let inline_rows = inline_gap + inline_body;
         let content_rows = total + banner + inline_rows;
         let bottom_pad = usize::from(content_rows > 0);
         let rows = self.steady(
@@ -467,23 +476,36 @@ impl Component for TranscriptView {
             .then(|| cx.session.items.len().checked_sub(1))
             .flatten();
         let mut any_visible_before = false;
+        let mut prev_was_message = false;
         for (i, item) in cx.session.items.iter().enumerate() {
             if y >= bottom {
                 break;
             }
             let Some(cached) = &self.cache[i] else { continue };
-            if cached.laid.lines.is_empty() {
+            if cached.height() == 0 {
                 continue;
             }
-            let has_gap = item.gap && any_visible_before;
+            let is_msg = matches!(item.block, Block::Message { .. });
+            let compact_msg_run = !cx.details && is_msg && prev_was_message;
+            let has_gap = item.gap && any_visible_before && !compact_msg_run;
             any_visible_before = true;
-            let n = cached.laid.lines.len() + usize::from(has_gap);
+            prev_was_message = is_msg;
+            let n = cached.height() + usize::from(has_gap);
             // Skip whole items above the screen.
             if v + n <= top {
                 v += n;
                 continue;
             }
             if has_gap {
+                put(&mut v, &mut y);
+            }
+            if let Some(summary) = &cached.summary {
+                if let Some(sy) = put(&mut v, &mut y) {
+                    summary.render(
+                        Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
+                        canvas.buf,
+                    );
+                }
                 put(&mut v, &mut y);
             }
             let mut prose_rows: Vec<Rect> = Vec::new();
@@ -584,24 +606,17 @@ impl Component for TranscriptView {
                 }
             }
         }
-        if inline_turn.is_some() {
+        if !frontier_lines.is_empty() {
             if inline_gap > 0 {
                 put(&mut v, &mut y);
             }
-            if let Some(sy) = put(&mut v, &mut y) {
-                let trouble = open_stretch.is_some_and(chicken_view::Stretch::trouble);
-                live::frontier(
-                    cx.session,
-                    open_stretch,
-                    trouble,
-                    width,
-                    cx.now,
-                    cx.reduced_motion,
-                )
-                .render(
-                    Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
-                    canvas.buf,
-                );
+            for line in frontier_lines {
+                if let Some(sy) = put(&mut v, &mut y) {
+                    line.render(
+                        Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
+                        canvas.buf,
+                    );
+                }
             }
         } else if let Some(job) = waiting_job {
             if inline_gap > 0 {
@@ -624,27 +639,17 @@ impl Component for TranscriptView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn scrolling_never_paints_over_the_last_letter_of_prose() {
+    fn with_context(session: &chicken_view::Session, area: Rect, run: impl FnOnce(&mut Cx)) {
         use chicken_core::engine::Settings;
         use chicken_core::models::ModelInfo;
         use chicken_core::profile::ToolMode;
-        use chicken_core::types::{HistoryItem, ReasoningSummaryMode};
+        use chicken_core::types::ReasoningSummaryMode;
 
-        // With the bullet and indent, the last `t` in `context` lands in column 92.
-        let message = HistoryItem::AssistantMessage {
-            id: None,
-            phase: Some("final_answer".into()),
-            text: "Yes. The footer already tracks context but hides it until 75%. I’d put a quiet `18% context` on the left.".into(),
-        };
-        let mut session = chicken_view::Session::new();
-        session.restore(&vec![message; 5]);
         let model = ModelInfo::default_model();
         let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
-        let area = Rect::new(0, 0, 92, 6);
         let mut cx = Cx {
             now: Instant::now(),
-            session: &session,
+            session,
             settings: Settings {
                 effort: model.default_effort,
                 summary_mode: ReasoningSummaryMode::Off,
@@ -665,24 +670,98 @@ mod tests {
             screen_height: area.height,
             scrolled: false,
             mouse: true,
-            root: &session,
+            root: session,
+            diffstat: session.session_diffstat(),
             agent: None,
         };
-        let mut view = TranscriptView::new(None);
-        for delta in [0, 100, -100] {
-            view.scroll_by(delta);
-            cx.scrolled = view.scroll > 0;
-            let mut buf = Buffer::empty(area);
-            view.render(area, &mut Canvas::new(&mut buf), &cx);
-            assert_eq!(view.scroll > 0, delta > 0);
-            let rows: Vec<String> = buf
-                .content
-                .chunks(area.width as usize)
-                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-                .collect();
-            assert_eq!(rows.iter().filter(|r| r.ends_with("18% context")).count(), 2);
-            assert!(rows.iter().all(|r| !r.contains(['┃', '│'])));
+        run(&mut cx);
+    }
+
+    #[test]
+    fn progress_stays_in_place_and_one_summary_precedes_the_answer() {
+        use chicken_core::types::AgentEvent;
+        use chicken_view::{Outcome, Step, Stretch};
+        let now = Instant::now();
+        let mut session = chicken_view::Session::new();
+        session.push_user("Fix the bug", vec![]);
+        session.begin_turn(now);
+        for (phase, text) in [("commentary", "Checking files."), ("final_answer", "All fixed.")] {
+            let mut st = Stretch::new(now);
+            for name in ["read", if phase == "commentary" { "edit" } else { "bash" }] {
+                let mut step = Step::new(None, name, now);
+                if name == "bash" {
+                    step.command = Some("cargo test".into());
+                } else {
+                    step.paths.push("src/main.rs".into());
+                }
+                if name == "edit" {
+                    step.diffstat = Some((2, 1));
+                }
+                step.finish(Outcome::Ok, now);
+                st.steps.push(step);
+            }
+            st.ended = Some(now);
+            session.items.push(chicken_view::Item {
+                block: Block::Stretch(st),
+                gap: true,
+                rev: 1,
+            });
+            session.apply_at(&AgentEvent::TextDone {
+                phase: Some(phase.into()),
+                full: text.into(),
+            }, now);
         }
+        session.end_turn(None);
+        let area = Rect::new(0, 0, 80, 24);
+        with_context(&session, area, |cx| {
+            let mut view = TranscriptView::new(None);
+            let summary = "Edited 1 file +2 −1, read 1 file, ran 1 shell command";
+            for details in [false, true, false] {
+                cx.details = details;
+                let mut buf = Buffer::empty(area);
+                view.render(area, &mut Canvas::new(&mut buf), cx);
+                let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+                let progress = text.find("● Checking files.").unwrap();
+                let answer = text.find("● All fixed.").unwrap();
+                assert_eq!(text.contains("cargo test"), details);
+                assert_eq!(text.matches(summary).count(), usize::from(!details));
+                if !details {
+                    assert!(text[progress..answer].contains(summary));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn scrolling_never_paints_over_the_last_letter_of_prose() {
+        use chicken_core::types::HistoryItem;
+
+        // With the bullet and indent, the last `t` in `context` lands in column 92.
+        let message = HistoryItem::AssistantMessage {
+            id: None,
+            phase: Some("final_answer".into()),
+            text: "Yes. The footer already tracks context but hides it until 75%. I’d put a quiet `18% context` on the left.".into(),
+        };
+        let mut session = chicken_view::Session::new();
+        session.restore(&vec![message; 5]);
+        let area = Rect::new(0, 0, 92, 6);
+        with_context(&session, area, |cx| {
+            let mut view = TranscriptView::new(None);
+            for delta in [0, 100, -100] {
+                view.scroll_by(delta);
+                cx.scrolled = view.scroll > 0;
+                let mut buf = Buffer::empty(area);
+                view.render(area, &mut Canvas::new(&mut buf), cx);
+                assert_eq!(view.scroll > 0, delta > 0);
+                let rows: Vec<String> = buf
+                    .content
+                    .chunks(area.width as usize)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                    .collect();
+                assert_eq!(rows.iter().filter(|r| r.ends_with("18% context")).count(), 2);
+                assert!(rows.iter().all(|r| !r.contains(['┃', '│'])));
+            }
+        });
     }
 
     #[test]
@@ -715,71 +794,5 @@ mod tests {
         t.folded = true;
         let rows = t.steady(95, 5, true);
         assert_eq!(top(rows, &t), before);
-    }
-
-    #[test]
-    fn intermediate_progress_updates_collapse_once_final_answer_arrives() {
-        use chicken_core::types::AgentEvent;
-        let now = Instant::now();
-        let mut s = chicken_view::Session::new();
-        s.push_user("Fix the bug", vec![]);
-        s.begin_turn(now);
-        s.apply_at(
-            &AgentEvent::TextDone {
-                phase: Some("commentary".into()),
-                full: "Checking files.".into(),
-            },
-            now,
-        );
-        s.apply_at(
-            &AgentEvent::ToolCallStarted {
-                call_id: "c1".into(),
-                name: "read".into(),
-            },
-            now,
-        );
-        // While working (no final answer yet), progress updates remain visible.
-        assert!(!superseded_aside(&s.items, 1));
-
-        // Once the final answer arrives, earlier progress updates collapse in default view.
-        s.apply_at(
-            &AgentEvent::TextDone {
-                phase: Some("final_answer".into()),
-                full: "All fixed.".into(),
-            },
-            now,
-        );
-        assert!(superseded_aside(&s.items, 1));
-        assert!(!superseded_aside(&s.items, 3));
-
-        // An interrupted turn with no final answer keeps its progress update even after a later turn.
-        let mut s2 = chicken_view::Session::new();
-        s2.push_user("First", vec![]);
-        s2.begin_turn(now);
-        s2.apply_at(
-            &AgentEvent::TextDone {
-                phase: Some("commentary".into()),
-                full: "Halfway there.".into(),
-            },
-            now,
-        );
-        s2.apply_at(
-            &AgentEvent::TurnFinished {
-                elapsed_ms: 1000,
-                summary: String::new(),
-                cancelled: true,
-            },
-            now,
-        );
-        s2.push_user("Second", vec![]);
-        s2.begin_turn(now);
-        s2.apply_at(
-            &AgentEvent::TextDone {
-                phase: Some("final_answer".into()),
-                full: "Done.".into(),
-            },
-            now,
-        );
-        assert!(!superseded_aside(&s2.items, 1));
     }
 }

@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod bridge;
 mod demo;
+mod diff;
 mod images;
 mod mascot;
 mod settings;
@@ -275,14 +276,18 @@ async fn main() -> Result<ExitCode> {
         check_workspace_trust(&cwd, &home, interactive, fence.is_yolo())?
     };
     let (catalog, model_info, effort) = starting_model(&cli, &http, &home).await?;
-    let mut opts = EngineOptions::new(cwd.clone(), model.clone());
-    opts.http = http.clone();
-    opts.effort = effort;
-    opts.model_info = model_info.clone();
-    opts.fence = fence;
-    opts.trust_workspace = trust_workspace;
-    opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
-    opts.resume_session = cli.resume.clone();
+    let options = |cwd, model_info, effort, fence, resume_session| {
+        let mut opts = EngineOptions::new(cwd, model.clone());
+        opts.http = http.clone();
+        opts.effort = effort;
+        opts.model_info = model_info;
+        opts.fence = fence;
+        opts.trust_workspace = trust_workspace;
+        opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
+        opts.resume_session = resume_session;
+        opts
+    };
+    let opts = options(cwd, model_info.clone(), effort, fence, cli.resume.clone());
     let (mut engine, handle, mut events) = Engine::new(opts).await?;
     let Some(prompt) = prompt else {
         ensure!(
@@ -300,9 +305,14 @@ async fn main() -> Result<ExitCode> {
                 resumed: is_resumed,
                 verbose: cli.verbose,
             };
-            // Carried into a new or resumed thread.
-            let (model_now, effort_now, yolo_now) = (handle.model(), handle.settings().effort, handle.yolo());
+            // Keep a clone so live `/model`, effort, and `/yolo` changes carry into `/new` or `/resume`.
+            let handle_ref = handle.clone();
             let result = app::chat(&mut engine, handle, events, chat_opts).await?;
+            let (model_now, effort_now, yolo_now) = (
+                handle_ref.model(),
+                handle_ref.settings().effort,
+                handle_ref.yolo(),
+            );
             let resume_session = match result {
                 app::Exit::Quit => {
                     if engine.has_messages() && !cli.demo {
@@ -323,14 +333,8 @@ async fn main() -> Result<ExitCode> {
                 let _ = std::fs::remove_dir_all(dir);
             }
             is_resumed = resume_session.is_some();
-            let mut opts = EngineOptions::new(std::env::current_dir()?, model.clone());
-            opts.http = http.clone();
-            opts.effort = effort_now;
-            opts.model_info = model_now;
-            opts.fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
-            opts.trust_workspace = trust_workspace;
-            opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
-            opts.resume_session = resume_session;
+            let fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
+            let opts = options(std::env::current_dir()?, model_now, effort_now, fence, resume_session);
             (engine, handle, events) = Engine::new(opts).await?;
         }
     };
@@ -350,31 +354,32 @@ async fn main() -> Result<ExitCode> {
         cli.verbose,
     )
     .await;
-    if let Ok(report) = &result {
-        eprintln!("{}", receipt(report));
-    }
+    let mut cancelled_in_wait = false;
     // Background commands and subagents wake the model when they finish, as in the fullscreen
     // client: don't leave while either is still working or its report is undelivered.
     while result.as_ref().is_ok_and(|r| !r.cancelled) {
-        let Some(wake) = next_one_shot_wakeup(&mut engine, &handle).await else {
-            break;
-        };
-        result = drive(
-            engine.run_wakeup_turn(&wake),
-            &mut events,
-            &handle,
-            cli.verbose,
-        )
-        .await;
-        if let Ok(report) = &result {
-            eprintln!("{}", receipt(report));
+        match next_one_shot_wakeup(&mut engine, &handle).await {
+            OneShotWake::Wake(wake) => {
+                result = drive(
+                    engine.run_wakeup_turn(&wake),
+                    &mut events,
+                    &handle,
+                    cli.verbose,
+                )
+                .await;
+            }
+            OneShotWake::Idle => break,
+            OneShotWake::Cancelled => {
+                cancelled_in_wait = true;
+                break;
+            }
         }
     }
     if !cli.demo {
         eprintln!("chicken resume {}", engine.session_id().await);
     }
     let report = result?;
-    Ok(if report.cancelled {
+    Ok(if report.cancelled || cancelled_in_wait {
         ExitCode::from(130)
     } else {
         ExitCode::SUCCESS
@@ -447,20 +452,29 @@ fn working_agents(handle: &chicken_core::engine::EngineHandle) -> usize {
     handle.agents().iter().filter(|id| handle.agent_running(id)).count()
 }
 
-/// One-shot mode, between turns: what wakes the model next, or `None` when nothing is left
-/// that could (no running jobs, no working subagents, no undelivered reports). Ctrl+C stops
-/// the jobs and gives up.
+enum OneShotWake {
+    Wake(chicken_core::engine::Wakeup),
+    Idle,
+    Cancelled,
+}
+
+/// One-shot mode, between turns: what wakes the model next, `Idle` when nothing is left
+/// that could (no running jobs, no working subagents, no undelivered reports), or `Cancelled`
+/// on Ctrl+C (stopping jobs and subagents).
 async fn next_one_shot_wakeup(
     engine: &mut Engine,
     handle: &chicken_core::engine::EngineHandle,
-) -> Option<chicken_core::engine::Wakeup> {
+) -> OneShotWake {
     let mut said = String::new();
     loop {
         let jobs = engine.running_jobs().await;
         let agents = working_agents(handle);
         if jobs == 0 && agents == 0 {
             // Idle: only a report already on its way can still arrive.
-            return tokio::time::timeout(REPORT_GRACE, engine.next_wakeup()).await.ok();
+            return match tokio::time::timeout(REPORT_GRACE, engine.next_wakeup()).await {
+                Ok(wake) => OneShotWake::Wake(wake),
+                Err(_) => OneShotWake::Idle,
+            };
         }
         let mut waiting = Vec::new();
         if jobs > 0 {
@@ -475,12 +489,17 @@ async fn next_one_shot_wakeup(
             said = line;
         }
         tokio::select! {
-            wake = engine.next_wakeup() => return Some(wake),
+            wake = engine.next_wakeup() => return OneShotWake::Wake(wake),
             // Re-check: a subagent may go idle without reporting (it already did once).
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = tokio::signal::ctrl_c() => {
                 handle.kill_background_jobs().await;
-                return None;
+                for id in handle.agents() {
+                    if handle.agent_running(&id) {
+                        handle.close_agent(&id);
+                    }
+                }
+                return OneShotWake::Cancelled;
             }
         }
     }
@@ -503,6 +522,9 @@ async fn drive(
     };
     while let Ok(event) = events.try_recv() {
         print_event(event, verbose)?;
+    }
+    if let Ok(report) = &result {
+        eprintln!("{}", receipt(report));
     }
     result
 }

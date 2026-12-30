@@ -13,8 +13,6 @@ use std::path::PathBuf;
 /// Transcript thumbnails: about this wide, never taller.
 const THUMB_COLS: u16 = 36;
 const THUMB_ROWS: u16 = 8;
-/// Rows of a message between threads before it is cut short (Ctrl+O shows all).
-const MESSAGE_ROWS: usize = 3;
 
 /// Interior cell box of an inline image frame, relative to the block's first line.
 #[derive(Clone, Debug)]
@@ -105,6 +103,7 @@ pub fn layout(
         Block::Stretch(st) => {
             let s = stretch::layout(st, cx.session, width, expanded);
             laid.trouble = s.trouble;
+            laid.volatile = !s.jobs.is_empty();
             laid.agents = s.agents;
             laid.jobs = s.jobs;
             laid.image_rows = s.image_rows;
@@ -132,24 +131,40 @@ pub fn layout(
                 })
                 .collect()
         }
-        Block::Message { from, text } => {
-            let sender = chick_name(from);
-            let spans = [
-                Span::styled(format!("{sender}: "), Style::new().fg(chip())),
-                Span::styled(text.trim_end().to_owned(), ink()),
-            ];
-            let mut lines = prefixed("✉ ", "  ", &spans, width);
-            if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                first.style = Style::new().fg(chip());
-            }
-            // A compact row; Ctrl+O shows the whole message.
-            if !cx.details && lines.len() > MESSAGE_ROWS {
-                lines.truncate(MESSAGE_ROWS);
-                if let Some(last) = lines.last_mut() {
-                    last.spans.push(Span::styled(" …", Style::new().fg(muted())));
+        Block::Message { peer, outgoing, text } => {
+            let peer_name = chick_name(peer);
+            if !cx.details {
+                let self_name = cx
+                    .agent
+                    .map_or_else(|| "main".to_owned(), chicken_view::AgentView::chick_title);
+                let (from, to, from_color, to_color) = if *outgoing {
+                    (self_name, peer_name, muted(), chip())
+                } else {
+                    (peer_name, self_name, chip(), muted())
+                };
+                let spans = vec![
+                    Span::raw("  "),
+                    Span::styled(from, from_color),
+                    Span::styled(" → ", dim()),
+                    Span::styled(to, to_color),
+                ];
+                vec![Line::from(super::wrap::truncate(spans, width))]
+            } else {
+                let (arrow, arrow_color, name_color) = if *outgoing {
+                    ("→ ", dim(), muted())
+                } else {
+                    ("← ", chip(), chip())
+                };
+                let spans = [
+                    Span::styled(format!("{peer_name}: "), Style::new().fg(name_color)),
+                    Span::styled(text.trim_end().to_owned(), ink()),
+                ];
+                let mut lines = prefixed(arrow, "  ", &spans, width);
+                if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
+                    first.style = Style::new().fg(arrow_color);
                 }
+                lines
             }
-            lines
         }
         Block::Note(text, tone) => {
             let color = match tone {
@@ -294,7 +309,9 @@ fn paper(marker: &str, text: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 fn prefixed(first: &str, rest: &str, spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
-    let avail = width.saturating_sub(first.chars().count()).max(1);
+    let avail = width
+        .saturating_sub(unicode_width::UnicodeWidthStr::width(first))
+        .max(1);
     wrap(spans, avail)
         .into_iter()
         .enumerate()
@@ -308,7 +325,7 @@ fn prefixed(first: &str, rest: &str, spans: &[Span<'static>], width: usize) -> V
 
 /// Already-wrapped lines under a marker, indented to match it.
 fn hanging(marker: &str, style: Style, lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
-    let indent = " ".repeat(marker.chars().count());
+    let indent = " ".repeat(unicode_width::UnicodeWidthStr::width(marker));
     lines
         .into_iter()
         .enumerate()
@@ -386,4 +403,60 @@ fn image(
         });
     }
     (lines, img_box)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn agent_messages_are_compact_one_liners_in_focus_and_expand_with_details() {
+        let session = chicken_view::Session::new();
+        let model = chicken_core::models::ModelInfo::default_model();
+        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
+        let mut cx = Cx {
+            now: std::time::Instant::now(),
+            session: &session,
+            settings: chicken_core::engine::Settings {
+                effort: model.default_effort,
+                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
+                fast: false,
+                tool_mode: chicken_core::profile::ToolMode::Hybrid,
+            },
+            model: &model,
+            gallery: &gallery,
+            graphics: crate::images::Graphics::Halfblocks,
+            details: false,
+            yolo: false,
+            dock_focused: false,
+            quit_armed: None,
+            quit_confirm: None,
+            toast: None,
+            stash: &[],
+            reduced_motion: true,
+            screen_height: 24,
+            scrolled: false,
+            mouse: true,
+            root: &session,
+            diffstat: None,
+            agent: None,
+        };
+        let long = "My edits are complete across auth, session, wire, and MCP. All 52 tests passed and no further edits are planned.";
+        let incoming = Block::Message { peer: "agent-1".into(), outgoing: false, text: long.into() };
+        let outgoing = Block::Message { peer: "agent-1".into(), outgoing: true, text: long.into() };
+
+        let compact_in = layout(&incoming, false, 48, false, &HashSet::new(), &cx);
+        assert_eq!(compact_in.lines.len(), 1);
+        assert_eq!(compact_in.lines[0].to_string(), "  Pip → main");
+
+        let compact_out = layout(&outgoing, false, 48, false, &HashSet::new(), &cx);
+        assert_eq!(compact_out.lines.len(), 1);
+        assert_eq!(compact_out.lines[0].to_string(), "  main → Pip");
+
+        cx.details = true;
+        let full_in = layout(&incoming, false, 48, true, &HashSet::new(), &cx);
+        assert!(full_in.lines.len() >= 3);
+        assert!(full_in.lines[0].to_string().starts_with("← Pip: "));
+    }
 }

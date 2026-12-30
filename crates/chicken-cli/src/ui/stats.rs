@@ -8,9 +8,8 @@ use chicken_view::format::tokens;
 use chicken_view::stretch::is_run;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 
 pub struct StatsPanel;
 
@@ -36,38 +35,12 @@ fn seconds(ms: u64) -> String {
 
 impl Component for StatsPanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if area.width < 12 || area.height < 2 {
+        if !canvas.panel_fits(area, 32, 8, "Stats (widen)") {
             return;
         }
-        if area.width < 32 || area.height < 8 {
-            let panel_h = 2u16.min(area.height);
-            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-            canvas.overlay_rect = Some(panel);
-            Clear.render(panel, canvas.buf);
-            Line::styled("Stats (widen)", accent())
-                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
-            if panel_h > 1 {
-                Line::styled("esc back", dim())
-                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
-            }
-            return;
-        }
-        let panel_h = 8u16.min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
-
-        let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
-        let width = panel.width.saturating_sub(4) as usize;
-
-        // Top separator rule with inline title.
-        Span::styled("─".repeat(panel.width as usize), rule())
-            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
-        Line::from(vec![
-            Span::styled("─ ", rule()),
-            Span::styled("Stats ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
-        ])
-        .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+        let panel = canvas.panel(area, 8, "Stats ", "");
+        let row = super::panel::rows(panel);
+        let width = (panel.width - 4) as usize;
 
         // Row 2: Context bar.
         let window = cx
@@ -194,29 +167,21 @@ impl Component for StatsPanel {
             }
         }
         let mut parts = Vec::new();
-        if reads > 0 {
-            parts.push(format!("{reads} read{}", if reads == 1 { "" } else { "s" }));
-        }
-        if searches > 0 {
-            parts.push(format!(
-                "{searches} search{}",
-                if searches == 1 { "" } else { "es" }
-            ));
-        }
-        if runs > 0 {
-            let base = format!("{runs} command{}", if runs == 1 { "" } else { "s" });
-            if run_fails > 0 {
-                parts.push(format!("{base} ({run_fails} failed)"));
-            } else {
-                parts.push(base);
+        for (n, label, plural, failures) in [
+            (reads, "read", "s", 0),
+            (searches, "search", "es", 0),
+            (runs, "command", "s", run_fails),
+            (edits, "edit", "s", 0),
+            (cx.root.all_agents().len(), "chick", "s", 0),
+        ] {
+            if n == 0 {
+                continue;
             }
-        }
-        if edits > 0 {
-            parts.push(format!("{edits} edit{}", if edits == 1 { "" } else { "s" }));
-        }
-        let chicks = cx.root.all_agents().len();
-        if chicks > 0 {
-            parts.push(format!("{chicks} chick{}", if chicks == 1 { "" } else { "s" }));
+            let mut part = format!("{n} {label}{}", if n == 1 { "" } else { plural });
+            if failures > 0 {
+                part.push_str(&format!(" ({failures} failed)"));
+            }
+            parts.push(part);
         }
         let session_text = if parts.is_empty() {
             "no activity yet".to_owned()

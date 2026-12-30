@@ -129,7 +129,7 @@ impl CodeRepl {
             .send(ReplCmd::Eval {
                 code,
                 generation,
-                call_id: crate::broker::CALL_ID.try_with(Clone::clone).ok(),
+                call_id: crate::broker::current_call_id(),
                 reply: tx,
             })
             .map_err(|_| anyhow!("QuickJS worker stopped"))?;
@@ -137,13 +137,22 @@ impl CodeRepl {
     }
 }
 
-/// Inside a JS binding: refuse to start a tool call if the user interrupted this script.
-macro_rules! guard {
-    ($b:expr, $eg:expr) => {
-        if $b.cancel_gen() != $eg.load(Ordering::SeqCst) {
-            return Ok::<String, rquickjs::Error>(INTERRUPTED.to_string());
-        }
-    };
+struct Bindings {
+    broker: Arc<ToolBroker>,
+    eval_gen: Arc<AtomicU64>,
+    images: Arc<Mutex<Vec<ImageAttachment>>>,
+}
+
+fn parse_json(s: &str) -> JsonValue {
+    serde_json::from_str(s).unwrap_or(JsonValue::Null)
+}
+
+fn encode(value: impl serde::Serialize, fallback: &str) -> String {
+    serde_json::to_string(&value).unwrap_or_else(|_| fallback.into())
+}
+
+fn nonempty(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
 }
 
 struct JsEnv {
@@ -165,513 +174,210 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
     let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let collected_images = Arc::new(Mutex::new(Vec::<ImageAttachment>::new()));
 
-    let logs_c = logs.clone();
-    let imgs_c = collected_images.clone();
-    let eg_c = eval_gen.clone();
+    let bindings = Arc::new(Bindings {
+        broker: broker.clone(),
+        eval_gen: eval_gen.clone(),
+        images: collected_images.clone(),
+    });
 
     context
         .with(|ctx| -> rquickjs::Result<()> {
             let globals = ctx.globals();
 
             // __log(text)
-            let l_ref = logs_c.clone();
+            let l_ref = logs.clone();
             let log_fn = Function::new(ctx.clone(), move |text: String| {
                 l_ref.lock().unwrap().push(text);
             })?;
             globals.set("__chicken_log", log_fn)?;
 
-            // __read(path, optsJson) -> text
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let ic = imgs_c.clone();
-            let read_fn = Function::new(
-                ctx.clone(),
-                Async(move |path: String, opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    let ic = ic.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let start = opts
-                            .get("start")
-                            .or_else(|| opts.get("start_line"))
-                            .and_then(|v| v.as_u64())
-                            .map(|n| n as usize);
-                        let end = opts
-                            .get("end")
-                            .or_else(|| opts.get("end_line"))
-                            .and_then(|v| v.as_u64())
-                            .map(|n| n as usize);
-                        let raw = opts.get("raw").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let force = opts.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
-                        match b.read_file(&path, start, end, raw, force, true).await {
-                            Ok(rr) => {
-                                if let Some(img) = rr.image {
-                                    ic.lock().await.push(img);
-                                }
-                                Ok::<String, rquickjs::Error>(rr.text)
+            // All broker bindings take string arguments. Preserve their native arity,
+            // reject calls after interruption, and share the JS __unwrap error convention.
+            macro_rules! bind {
+                ($name:literal, |$env:ident $(, $arg:ident)*| $body:block) => {{
+                    let shared = bindings.clone();
+                    let call = Async(move |$($arg: String),*| {
+                        let $env = shared.clone();
+                        async move {
+                            if $env.broker.cancel_gen() != $env.eval_gen.load(Ordering::SeqCst) {
+                                return Ok::<String, rquickjs::Error>(INTERRUPTED.into());
                             }
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+                            let result: Result<String> = async $body.await;
+                            Ok(result.unwrap_or_else(|e| format!("__CHICKEN_ERR__:{e}")))
                         }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_read", read_fn)?;
+                    });
+                    globals.set(concat!("__chicken_", $name), Function::new(ctx.clone(), call)?)?;
+                }};
+            }
 
-            // __write(path, content) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let write_fn = Function::new(
-                ctx.clone(),
-                Async(move |path: String, content: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        match b.write_file(&path, &content, true).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
+            bind!("read", |env, path, opts| {
+                let opts = parse_json(&opts);
+                let line = |key, alias| {
+                    opts.get(key)
+                        .or_else(|| opts.get(alias))
+                        .and_then(JsonValue::as_u64)
+                        .map(|n| n as usize)
+                };
+                let raw = opts["raw"].as_bool().unwrap_or(true);
+                let force = opts["force"].as_bool().unwrap_or(true);
+                let start = line("start", "start_line");
+                let end = line("end", "end_line");
+                let rr = env
+                    .broker
+                    .read_file(&path, start, end, raw, force, true)
+                    .await?;
+                if let Some(img) = rr.image {
+                    env.images.lock().await.push(img);
+                }
+                Ok(rr.text)
+            });
+            bind!("write", |env, path, content| {
+                Ok(env
+                    .broker
+                    .write_file(&path, &content, true)
+                    .await?
+                    .to_string())
+            });
+            bind!("edit", |env, patch| {
+                Ok(encode(env.broker.edit_patch(&patch, true).await?, "[]"))
+            });
+            bind!("glob", |env, pattern, root| {
+                let files = env
+                    .broker
+                    .glob_files(&pattern, nonempty(&root), true)
+                    .await?;
+                Ok(encode(files, "[]"))
+            });
+            bind!("grep", |env, pattern, opts| {
+                let opts = parse_json(&opts);
+                let path = opts["path"].as_str();
+                let glob = opts["glob"].as_str();
+                let limit = opts["limit"].as_u64().unwrap_or(500) as usize;
+                let hits = env
+                    .broker
+                    .grep_files(&pattern, path, glob, limit, true)
+                    .await?;
+                Ok(encode(hits, "[]"))
+            });
+            bind!("bash", |env, cmd, opts| {
+                let opts = parse_json(&opts);
+                let cwd = opts["cwd"].as_str();
+                let timeout = opts["timeout_ms"].as_u64();
+                let stdin = opts["stdin"].as_bool().unwrap_or(false);
+                let result = env.broker.bash_run(&cmd, cwd, timeout, stdin, true).await?;
+                Ok(encode(result, "{}"))
+            });
+            bind!("jobs", |env, action, id, input| {
+                let result = env
+                    .broker
+                    .jobs_control(&action, nonempty(&id), nonempty(&input), true)
+                    .await?;
+                Ok(result.to_string())
+            });
+            bind!("agent", |env, prompt, opts| {
+                let opts = parse_json(&opts);
+                let fork = opts["fork"].as_bool();
+                let effort = opts["effort"].as_str().map(String::from);
+                let background = opts["background"].as_bool().unwrap_or(false);
+                let r = env
+                    .broker
+                    .run_subagent(prompt, fork, effort, background, true)
+                    .await?;
+                Ok(if r.text.is_empty() { r.name } else { r.text })
+            });
+            bind!("message", |env, to, text| {
+                env.broker.send_message(&to, text, true).await
+            });
+            bind!("wait", |env, opts| {
+                let opts = parse_json(&opts);
+                let job = opts["job"].as_str().map(String::from);
+                let agent = opts["agent"].as_str().map(String::from);
+                let timeout = opts["timeout_ms"].as_u64();
+                Ok(env
+                    .broker
+                    .wait_for(job, agent, timeout, true)
+                    .await?
+                    .to_string())
+            });
+            bind!("ask", |env, questions| {
+                let qs = crate::types::parse_questions_value(&parse_json(&questions))?;
+                let id = env.broker.ask_user(qs).await?;
+                Ok(serde_json::json!({ "id": id, "status": "asked" }).to_string())
+            });
+            bind!("loop", |env, req| {
+                let val = parse_json(&req);
+                let req = crate::broker::LoopRequest {
+                    action: val["action"].as_str().unwrap_or("").to_owned(),
+                    interval: val["interval"].as_str().map(String::from),
+                    prompt: val["prompt"].as_str().map(String::from),
+                    max_runs: val["max_runs"].as_u64(),
+                    id: val["id"].as_str().map(String::from),
+                };
+                Ok(env.broker.loop_control(req).await?.to_string())
+            });
+            bind!("show", |env, path| {
+                let image = env.broker.show_image(&path).await?;
+                env.images.lock().await.push(image);
+                Ok("ok".into())
+            });
+            bind!("mcp_servers", |env| {
+                Ok(env.broker.mcp.servers_json().await.to_string())
+            });
+            bind!("mcp_diagnostics", |env| {
+                Ok(env.broker.mcp.diagnostics_json().await.to_string())
+            });
+            bind!("mcp_tools", |env, server| {
+                Ok(env.broker.mcp.tools_json(&server).await?.to_string())
+            });
+            bind!("mcp_describe", |env, server, tool, opts| {
+                let opts = parse_json(&opts);
+                let mcp = &env.broker.mcp;
+                let value = if tool.is_empty() {
+                    let full = opts["full"].as_bool().unwrap_or(false);
+                    mcp.describe_server_json(&server, full).await?
+                } else {
+                    let schema = opts["schema"].as_bool().unwrap_or(true);
+                    let annotations = opts["annotations"].as_bool().unwrap_or(true);
+                    let output = opts["outputSchema"].as_bool().unwrap_or(true);
+                    mcp.describe_tool_json(&server, &tool, schema, annotations, output)
+                        .await?
+                };
+                Ok(value.to_string())
+            });
+            // MCP errors use a structured envelope instead of __unwrap's string prefix.
+            bind!("mcp_call", |env, server, tool, args| {
+                let args = parse_json(&args);
+                let envelope = match env.broker.mcp_call(&server, &tool, args, true).await {
+                    Ok((out, imgs)) => {
+                        if !imgs.is_empty() {
+                            env.images.lock().await.extend(imgs);
                         }
+                        serde_json::json!({
+                            "ok": true,
+                            "server": server,
+                            "tool": tool,
+                            "isError": out.is_error,
+                            "content": out.content,
+                            "structuredContent": out.structured_content,
+                            "text": out.text,
+                        })
                     }
-                }),
-            )?;
-            globals.set("__chicken_write", write_fn)?;
-
-            // __edit(patch) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let edit_fn = Function::new(
-                ctx.clone(),
-                Async(move |patch: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        match b.edit_patch(&patch, true).await {
-                            Ok(d) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&d).unwrap_or_else(|_| "[]".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
+                    Err(e) => {
+                        let kind = e
+                            .downcast_ref::<chicken_mcp::McpError>()
+                            .map(|me| me.kind.as_str())
+                            .unwrap_or("transport");
+                        serde_json::json!({
+                            "ok": false,
+                            "server": server,
+                            "tool": tool,
+                            "kind": kind,
+                            "message": e.to_string(),
+                        })
                     }
-                }),
-            )?;
-            globals.set("__chicken_edit", edit_fn)?;
-
-            // __glob(pattern, root) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let glob_fn = Function::new(
-                ctx.clone(),
-                Async(move |pattern: String, root: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let r = if root.is_empty() { None } else { Some(root.as_str()) };
-                        match b.glob_files(&pattern, r, true).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_glob", glob_fn)?;
-
-            // __grep(pattern, optsJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let grep_fn = Function::new(
-                ctx.clone(),
-                Async(move |pattern: String, opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let path = opts.get("path").and_then(|v| v.as_str());
-                        let glob = opts.get("glob").and_then(|v| v.as_str());
-                        let limit = opts
-                            .get("limit")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(500) as usize;
-                        match b.grep_files(&pattern, path, glob, limit, true).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_grep", grep_fn)?;
-
-            // __bash(cmd, optsJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let bash_fn = Function::new(
-                ctx.clone(),
-                Async(move |cmd: String, opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let cwd = opts.get("cwd").and_then(|v| v.as_str());
-                        let timeout_ms = opts.get("timeout_ms").and_then(|v| v.as_u64());
-                        let stdin_pipe = opts.get("stdin").and_then(|v| v.as_bool()).unwrap_or(false);
-                        match b.bash_run(&cmd, cwd, timeout_ms, stdin_pipe, true).await {
-                            Ok(r) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_bash", bash_fn)?;
-
-            // __jobs(action, jobId, input) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let jobs_fn = Function::new(
-                ctx.clone(),
-                Async(move |action: String, job_id: String, input: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let j = if job_id.is_empty() { None } else { Some(job_id.as_str()) };
-                        let i = if input.is_empty() { None } else { Some(input.as_str()) };
-                        match b.jobs_control(&action, j, i, true).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_jobs", jobs_fn)?;
-
-            // __agent(prompt, optsJson) -> string
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let agent_fn = Function::new(
-                ctx.clone(),
-                Async(move |prompt: String, opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let fork = opts.get("fork").and_then(|v| v.as_bool());
-                        let effort = opts
-                            .get("effort")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        match b.run_subagent(prompt, fork, effort, opts.get("background").and_then(|v| v.as_bool()).unwrap_or(false), true).await {
-                            Ok(r) => Ok::<String, rquickjs::Error>(if r.text.is_empty() { r.name } else { r.text }),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_agent", agent_fn)?;
-
-            // __message(to, text) -> delivery note
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let message_fn = Function::new(
-                ctx.clone(),
-                Async(move |to: String, text: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        match b.send_message(&to, text, true).await {
-                            Ok(s) => Ok::<String, rquickjs::Error>(s),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_message", message_fn)?;
-
-            // __wait(optsJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let wait_fn = Function::new(
-                ctx.clone(),
-                Async(move |opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let job = opts.get("job").and_then(|v| v.as_str()).map(String::from);
-                        let agent = opts.get("agent").and_then(|v| v.as_str()).map(String::from);
-                        let timeout_ms = opts.get("timeout_ms").and_then(|v| v.as_u64());
-                        match b.wait_for(job, agent, timeout_ms, true).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_wait", wait_fn)?;
-
-            // __ask(questionsJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let ask_fn = Function::new(
-                ctx.clone(),
-                Async(move |questions_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let val: JsonValue =
-                            serde_json::from_str(&questions_json).unwrap_or(JsonValue::Null);
-                        let qs = match crate::types::parse_questions_value(&val) {
-                            Ok(q) => q,
-                            Err(e) => return Ok(format!("__CHICKEN_ERR__:{e}")),
-                        };
-                        match b.ask_user(qs).await {
-                            Ok(id) => Ok::<String, rquickjs::Error>(
-                                serde_json::json!({ "id": id, "status": "asked" }).to_string(),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_ask", ask_fn)?;
-
-            // __loop(reqJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let loop_fn = Function::new(
-                ctx.clone(),
-                Async(move |req_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let val: JsonValue =
-                            serde_json::from_str(&req_json).unwrap_or(JsonValue::Null);
-                        let req = crate::broker::LoopRequest {
-                            action: val
-                                .get("action")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            interval: val
-                                .get("interval")
-                                .and_then(JsonValue::as_str)
-                                .map(str::to_owned),
-                            prompt: val
-                                .get("prompt")
-                                .and_then(JsonValue::as_str)
-                                .map(str::to_owned),
-                            max_runs: val.get("max_runs").and_then(JsonValue::as_u64),
-                            id: val.get("id").and_then(JsonValue::as_str).map(str::to_owned),
-                        };
-                        match b.loop_control(req).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(v.to_string()),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_loop", loop_fn)?;
-
-            // __show(path) -> string
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let ic = imgs_c.clone();
-            let show_fn = Function::new(
-                ctx.clone(),
-                Async(move |path: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    let ic = ic.clone();
-                    async move {
-                        guard!(b, eg);
-                        match b.show_image(&path).await {
-                            Ok(att) => {
-                                ic.lock().await.push(att);
-                                Ok::<String, rquickjs::Error>("ok".into())
-                            }
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_show", show_fn)?;
-
-            // __mcp_servers() -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let mcp_servers_fn = Function::new(
-                ctx.clone(),
-                Async(move || {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let list = b.mcp.servers_json().await;
-                        Ok::<String, rquickjs::Error>(
-                            serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
-                        )
-                    }
-                }),
-            )?;
-            globals.set("__chicken_mcp_servers", mcp_servers_fn)?;
-
-            // __chicken_mcp_diagnostics() -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let mcp_diag_fn = Function::new(
-                ctx.clone(),
-                Async(move || {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let diag = b.mcp.diagnostics_json().await;
-                        Ok::<String, rquickjs::Error>(
-                            serde_json::to_string(&diag).unwrap_or_else(|_| "{}".into()),
-                        )
-                    }
-                }),
-            )?;
-            globals.set("__chicken_mcp_diagnostics", mcp_diag_fn)?;
-
-            // __chicken_mcp_tools(server) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let mcp_tools_fn = Function::new(
-                ctx.clone(),
-                Async(move |server: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        match b.mcp.tools_json(&server).await {
-                            Ok(v) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&v).unwrap_or_else(|_| "[]".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_mcp_tools", mcp_tools_fn)?;
-
-            // __chicken_mcp_describe(server, tool, optsJson) -> json
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let mcp_desc_fn = Function::new(
-                ctx.clone(),
-                Async(move |server: String, tool: String, opts_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    async move {
-                        guard!(b, eg);
-                        let opts: JsonValue =
-                            serde_json::from_str(&opts_json).unwrap_or(JsonValue::Null);
-                        let res = if tool.is_empty() {
-                            let full = opts
-                                .get("full")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            b.mcp.describe_server_json(&server, full).await
-                        } else {
-                            let schema = opts
-                                .get("schema")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-                            let annotations = opts
-                                .get("annotations")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-                            let output_schema = opts
-                                .get("outputSchema")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-                            b.mcp
-                                .describe_tool_json(&server, &tool, schema, annotations, output_schema)
-                                .await
-                        };
-                        match res {
-                            Ok(v) => Ok::<String, rquickjs::Error>(
-                                serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
-                            ),
-                            Err(e) => Ok(format!("__CHICKEN_ERR__:{e}")),
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_mcp_describe", mcp_desc_fn)?;
-
-            // __chicken_mcp_call(server, tool, argsJson) -> structured JSON envelope
-            let b = broker.clone();
-            let eg = eg_c.clone();
-            let ic = imgs_c.clone();
-            let mcp_call_fn = Function::new(
-                ctx.clone(),
-                Async(move |server: String, tool: String, args_json: String| {
-                    let b = b.clone();
-                    let eg = eg.clone();
-                    let ic = ic.clone();
-                    async move {
-                        guard!(b, eg);
-                        let args: JsonValue =
-                            serde_json::from_str(&args_json).unwrap_or(JsonValue::Null);
-                        match b.mcp_call(&server, &tool, args, true).await {
-                            Ok((out, imgs)) => {
-                                if !imgs.is_empty() {
-                                    ic.lock().await.extend(imgs);
-                                }
-                                let env = serde_json::json!({
-                                    "ok": true,
-                                    "server": server,
-                                    "tool": tool,
-                                    "isError": out.is_error,
-                                    "content": out.content,
-                                    "structuredContent": out.structured_content,
-                                    "text": out.text,
-                                });
-                                Ok::<String, rquickjs::Error>(
-                                    serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()),
-                                )
-                            }
-                            Err(e) => {
-                                let kind = e
-                                    .downcast_ref::<chicken_mcp::McpError>()
-                                    .map(|me| me.kind.as_str())
-                                    .unwrap_or("transport");
-                                let env = serde_json::json!({
-                                    "ok": false,
-                                    "server": server,
-                                    "tool": tool,
-                                    "kind": kind,
-                                    "message": e.to_string(),
-                                });
-                                Ok(serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()))
-                            }
-                        }
-                    }
-                }),
-            )?;
-            globals.set("__chicken_mcp_call", mcp_call_fn)?;
+                };
+                Ok(envelope.to_string())
+            });
 
             // __sleep(ms): timers for sleep()/setTimeout()
             let sleep_fn = Function::new(
@@ -1194,10 +900,6 @@ async fn eval_in_env(
 
 /// `None` for `undefined` (nothing to report); strings unquoted; everything else as JSON.
 fn format_js_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Option<String> {
-    format_js_value_inner(ctx, val)
-}
-
-fn format_js_value_inner<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Option<String> {
     if val.is_undefined() {
         return None;
     }
@@ -1210,18 +912,13 @@ fn format_js_value_inner<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Option<String>
     if val.is_function() {
         return Some("[function]".into());
     }
-    if let Ok(json_obj) = ctx.globals().get::<_, Object>("JSON") {
-        if let Ok(stringify) = json_obj.get::<_, Function>("stringify") {
-            if let Ok(res) =
-                stringify.call::<_, Value>((val.clone(), Value::new_null(ctx.clone()), 2))
-            {
-                if let Some(s) = res.as_string() {
-                    if let Ok(out) = s.to_string() {
-                        return Some(out);
-                    }
-                }
-            }
-        }
+    if let Ok(json) = ctx.globals().get::<_, Object>("JSON")
+        && let Ok(stringify) = json.get::<_, Function>("stringify")
+        && let Ok(res) = stringify.call::<_, Value>((val.clone(), Value::new_null(ctx.clone()), 2))
+        && let Some(s) = res.as_string()
+        && let Ok(out) = s.to_string()
+    {
+        return Some(out);
     }
     Some(format!("{val:?}"))
 }

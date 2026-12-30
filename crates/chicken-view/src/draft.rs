@@ -97,8 +97,22 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
-fn is_word(g: &str) -> bool {
-    g.chars().all(|c| c.is_alphanumeric() || c == '_')
+// Readline-style motion is symmetric: skip punctuation, then count one word or chip.
+fn word_len<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    let mut bytes = 0;
+    let mut in_word = false;
+    for g in graphemes {
+        if chip_index(g).is_some() {
+            return if in_word { bytes } else { bytes + g.len() };
+        }
+        if g.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            in_word = true;
+        } else if in_word {
+            break;
+        }
+        bytes += g.len();
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -121,6 +135,14 @@ impl Draft {
         self.insert(marker(index).encode_utf8(&mut [0; 4]));
     }
 
+    /// A pending attachment failed. Leave edits made since pasting, and the cursor, intact.
+    pub fn remove_chip(&mut self, index: usize) {
+        let chip = marker(index);
+        self.cursor -= self.text[..self.cursor].matches(chip).count() * chip.len_utf8();
+        self.text.retain(|c| c != chip);
+        self.invalidate(0);
+    }
+
     pub fn left(&self) -> usize {
         self.text[..self.cursor]
             .grapheme_indices(true)
@@ -136,76 +158,38 @@ impl Draft {
                 .map_or(0, str::len)
     }
 
-    pub fn backspace(&mut self) {
-        let start = self.left();
+    fn delete_range(&mut self, start: usize, end: usize) {
         self.invalidate(start);
-        self.text.drain(start..self.cursor);
+        self.text.drain(start..end);
         self.cursor = start;
     }
 
-    pub fn delete(&mut self) {
-        self.invalidate(self.cursor);
-        let end = self.right();
-        self.text.drain(self.cursor..end);
+    pub fn backspace(&mut self) {
+        self.delete_range(self.left(), self.cursor);
     }
 
-    /// Where the word before the cursor starts, readline style: skip whitespace and
-    /// punctuation, then a run of alphanumerics/underscore. A chip is one word.
+    pub fn delete(&mut self) {
+        self.delete_range(self.cursor, self.right());
+    }
+
+    /// Where the word before the cursor starts, skipping whitespace and punctuation.
     pub fn word_left(&self) -> usize {
-        let mut at = self.cursor;
-        let mut in_word = false;
-        for (i, g) in self.text[..self.cursor].grapheme_indices(true).rev() {
-            if chip_index(g).is_some() {
-                if in_word {
-                    break;
-                }
-                return i;
-            }
-            if is_word(g) {
-                in_word = true;
-            } else if in_word {
-                break;
-            }
-            at = i;
-        }
-        at
+        self.cursor - word_len(self.text[..self.cursor].graphemes(true).rev())
     }
 
     /// Where the word after the cursor ends (same rules, forward).
     pub fn word_right(&self) -> usize {
-        let mut at = self.cursor;
-        let mut in_word = false;
-        for (i, g) in self.text[self.cursor..].grapheme_indices(true) {
-            let i = self.cursor + i;
-            if chip_index(g).is_some() {
-                if in_word {
-                    break;
-                }
-                return i + g.len();
-            }
-            if is_word(g) {
-                in_word = true;
-            } else if in_word {
-                break;
-            }
-            at = i + g.len();
-        }
-        at
+        self.cursor + word_len(self.text[self.cursor..].graphemes(true))
     }
 
     /// Alt+Backspace / Ctrl+W.
     pub fn delete_word_back(&mut self) {
-        let start = self.word_left();
-        self.invalidate(start);
-        self.text.drain(start..self.cursor);
-        self.cursor = start;
+        self.delete_range(self.word_left(), self.cursor);
     }
 
     /// Alt+Delete / Alt+D.
     pub fn delete_word_forward(&mut self) {
-        let end = self.word_right();
-        self.invalidate(self.cursor);
-        self.text.drain(self.cursor..end);
+        self.delete_range(self.cursor, self.word_right());
     }
 
     pub fn invalidate(&mut self, at: usize) {
@@ -379,24 +363,25 @@ impl Composer {
     /// What the model sees on submit: image/audio markers become their labels, and folded
     /// paste chips expand back into their full text.
     pub fn expand(&self, raw: &str) -> String {
-        raw.graphemes(true)
-            .map(|g| match chip_index(g).and_then(|i| self.chips.get(i)) {
-                Some(Chip::Paste(p)) => p.text.clone(),
-                Some(chip) => chip.label(),
-                None => g.to_owned(),
-            })
-            .collect()
+        self.render(raw, true)
     }
 
     /// What Vim sees (Ctrl+G): every chip, including folded pastes, stays a compact label so
     /// `collapse()` can round-trip it back into a marker.
     pub fn expand_for_editor(&self, raw: &str) -> String {
-        raw.graphemes(true)
-            .map(|g| match chip_index(g).and_then(|i| self.chips.get(i)) {
-                Some(chip) => chip.label(),
-                None => g.to_owned(),
-            })
-            .collect()
+        self.render(raw, false)
+    }
+
+    fn render(&self, raw: &str, expand_pastes: bool) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for g in raw.graphemes(true) {
+            match chip_index(g).and_then(|i| self.chips.get(i)) {
+                Some(Chip::Paste(p)) if expand_pastes => out.push_str(&p.text),
+                Some(chip) => out.push_str(&chip.label()),
+                None => out.push_str(g),
+            }
+        }
+        out
     }
 
     /// Labels of known chips turned back into markers, e.g. after editing in Vim.

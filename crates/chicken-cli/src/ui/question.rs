@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
@@ -63,20 +64,23 @@ impl TabState {
         format!("Q{}", idx + 1)
     }
 
-    fn to_answer(&self) -> QuestionAnswer {
-        let mut selected = Vec::new();
-        for &i in &self.selected {
-            if let Some(opt) = self.spec.options.get(i) {
-                selected.push(opt.label.clone());
-            }
-        }
-        let other = (!self.other_text.trim().is_empty()).then(|| self.other_text.trim().to_owned());
-        QuestionAnswer {
+    fn to_answer(&self, cancelled: bool) -> QuestionAnswer {
+        let mut answer = QuestionAnswer {
             question: self.spec.question.clone(),
             header: self.spec.header.clone(),
-            selected,
-            other,
+            selected: Vec::new(),
+            other: None,
+        };
+        if !cancelled {
+            for &i in &self.selected {
+                if let Some(opt) = self.spec.options.get(i) {
+                    answer.selected.push(opt.label.clone());
+                }
+            }
+            let other = self.other_text.trim();
+            answer.other = (!other.is_empty()).then(|| other.to_owned());
         }
+        answer
     }
 }
 
@@ -86,6 +90,11 @@ pub struct QuestionPrompt {
     active: usize,
     /// True when typing inside the active tab's `"Other…"` inline input.
     editing_other: bool,
+    /// Follow the selection unless the user is paging through a long question.
+    viewport: Rect,
+    top: usize,
+    max_top: usize,
+    paging: bool,
     /// Click targets populated during `render`.
     tab_hits: Vec<(u16, u16, u16, usize)>,
     option_hits: Vec<(u16, u16, usize)>,
@@ -101,6 +110,10 @@ impl QuestionPrompt {
             tabs,
             active: 0,
             editing_other: false,
+            viewport: Rect::default(),
+            top: 0,
+            max_top: 0,
+            paging: false,
             tab_hits: Vec::new(),
             option_hits: Vec::new(),
             submit_hit: None,
@@ -117,25 +130,9 @@ impl QuestionPrompt {
     }
 
     fn build_response(&self, cancelled: bool) -> QuestionResponse {
-        if cancelled {
-            return QuestionResponse {
-                answers: self
-                    .tabs
-                    .iter()
-                    .map(|t| QuestionAnswer {
-                        question: t.spec.question.clone(),
-                        header: t.spec.header.clone(),
-                        selected: Vec::new(),
-                        other: None,
-                    })
-                    .collect(),
-                cancelled: true,
-                timed_out: false,
-            };
-        }
         QuestionResponse {
-            answers: self.tabs.iter().map(TabState::to_answer).collect(),
-            cancelled: false,
+            answers: self.tabs.iter().map(|t| t.to_answer(cancelled)).collect(),
+            cancelled,
             timed_out: false,
         }
     }
@@ -147,24 +144,16 @@ impl QuestionPrompt {
         })
     }
 
-    /// Advance to the next unanswered tab, or submit if every tab is answered (or we're on the last).
+    /// Advance to the next unanswered tab, wrapping around once.
     fn advance_or_submit(&mut self) -> Outcome {
         self.editing_other = false;
-        if self.tabs.len() == 1 {
-            return self.submit_action(false);
-        }
-        if let Some(next) = ((self.active + 1)..self.tabs.len()).find(|&i| !self.tabs[i].answered) {
+        let mut rest = (self.active + 1..self.tabs.len()).chain(0..self.active);
+        if let Some(next) = rest.find(|&i| !self.tabs[i].answered) {
             self.active = next;
-            return Outcome::Handled;
+            Outcome::Handled
+        } else {
+            self.submit_action(false)
         }
-        if self.tabs.iter().all(|t| t.answered) {
-            return self.submit_action(false);
-        }
-        if let Some(next) = (0..self.active).find(|&i| !self.tabs[i].answered) {
-            self.active = next;
-            return Outcome::Handled;
-        }
-        self.submit_action(false)
     }
 
     /// Pick or toggle option `idx` (`0..options.len()` or `other_index()`).
@@ -202,47 +191,38 @@ impl QuestionPrompt {
     }
 
     fn confirm_current(&mut self) -> Outcome {
-        let cursor = self.tab().cursor;
-        let other_idx = self.tab().other_index();
-        if self.editing_other {
-            let has_text = !self.tab().other_text.trim().is_empty();
-            let multi = self.tab().spec.multi_select;
-            if !multi && has_text {
-                self.tab_mut().selected.clear();
+        let editing = self.editing_other;
+        let tab = self.tab_mut();
+        let has_text = !tab.other_text.trim().is_empty();
+        if editing {
+            if !has_text && tab.selected.is_empty() {
+                self.editing_other = false;
+                return Outcome::Handled;
             }
-            if has_text || !self.tab().selected.is_empty() {
-                self.tab_mut().answered = true;
-                return self.advance_or_submit();
+            if !tab.spec.multi_select && has_text {
+                tab.selected.clear();
             }
-            self.editing_other = false;
-            return Outcome::Handled;
+        } else if tab.cursor == tab.other_index() {
+            if !has_text {
+                self.editing_other = true;
+                return Outcome::Handled;
+            }
+        } else if !tab.spec.multi_select {
+            let cursor = tab.cursor;
+            return self.activate_option(cursor);
+        } else if !has_text && tab.selected.is_empty() {
+            // Enter with nothing checked picks the highlighted option and advances.
+            tab.selected.push(tab.cursor);
         }
-        if cursor == other_idx {
-            if !self.tab().other_text.trim().is_empty() {
-                self.tab_mut().answered = true;
-                return self.advance_or_submit();
-            }
-            self.editing_other = true;
-            return Outcome::Handled;
-        }
-        if self.tab().spec.multi_select {
-            let has_any =
-                !self.tab().selected.is_empty() || !self.tab().other_text.trim().is_empty();
-            if !has_any {
-                // Pressing Enter with nothing checked picks the highlighted option and advances.
-                self.tab_mut().selected.push(cursor);
-            }
-            self.tab_mut().answered = true;
-            return self.advance_or_submit();
-        }
-        self.activate_option(cursor)
+        tab.answered = true;
+        self.advance_or_submit()
     }
 
     /// Paste text directly into `"Other…"` when typing (or hovering `"Other…"`).
     pub fn paste(&mut self, text: &str) -> bool {
         let clean: String = text
             .chars()
-            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
             .filter(|c| !c.is_control())
             .collect();
         if clean.is_empty() {
@@ -251,6 +231,7 @@ impl QuestionPrompt {
         if !self.editing_other && self.tab().cursor != self.tab().other_index() {
             return false;
         }
+        self.paging = false;
         self.editing_other = true;
         let tab = self.tab_mut();
         tab.cursor = tab.other_index();
@@ -262,6 +243,7 @@ impl QuestionPrompt {
 
     /// Handle left-click inside the question card.
     pub fn click(&mut self, col: u16, row: u16) -> Outcome {
+        self.paging = false;
         for &(r, x0, x1, idx) in &self.tab_hits {
             if row == r && col >= x0 && col < x1 {
                 self.editing_other = false;
@@ -269,18 +251,11 @@ impl QuestionPrompt {
                 return Outcome::Handled;
             }
         }
-        if let Some((r, x0, x1)) = self.submit_hit
-            && row == r
-            && col >= x0
-            && col < x1
-        {
+        let hit = |(r, x0, x1)| row == r && col >= x0 && col < x1;
+        if self.submit_hit.is_some_and(hit) {
             return self.confirm_current();
         }
-        if let Some((r, x0, x1)) = self.skip_hit
-            && row == r
-            && col >= x0
-            && col < x1
-        {
+        if self.skip_hit.is_some_and(hit) {
             return self.submit_action(true);
         }
         for &(y0, y1, idx) in &self.option_hits {
@@ -295,170 +270,206 @@ impl QuestionPrompt {
     fn key_editing_other(&mut self, key: &KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let tab = self.tab_mut();
+        let text = &mut tab.other_text;
+        let pos = tab.other_cursor;
         match key.code {
-            KeyCode::Esc => {
-                self.editing_other = false;
-                Outcome::Handled
-            }
-            KeyCode::Enter => self.confirm_current(),
+            KeyCode::Esc => self.editing_other = false,
+            KeyCode::Enter => return self.confirm_current(),
             KeyCode::Up => {
+                tab.cursor = tab.cursor.saturating_sub(1);
                 self.editing_other = false;
-                if self.tab().cursor > 0 {
-                    self.tab_mut().cursor -= 1;
-                }
-                Outcome::Handled
             }
-            KeyCode::Left => {
-                if tab.other_cursor > 0 {
-                    let prev = tab.other_text[..tab.other_cursor]
-                        .char_indices()
-                        .next_back()
-                        .map_or(0, |(i, _)| i);
-                    tab.other_cursor = prev;
+            KeyCode::Left | KeyCode::Backspace => {
+                let prev = text[..pos].char_indices().next_back().map_or(0, |(i, _)| i);
+                if key.code == KeyCode::Backspace {
+                    text.drain(prev..pos);
                 }
-                Outcome::Handled
+                tab.other_cursor = prev;
             }
-            KeyCode::Right => {
-                if tab.other_cursor < tab.other_text.len() {
-                    let next = tab.other_text[tab.other_cursor..]
-                        .chars()
-                        .next()
-                        .map_or(0, char::len_utf8);
-                    tab.other_cursor += next;
+            KeyCode::Right | KeyCode::Delete => {
+                let next = pos + text[pos..].chars().next().map_or(0, char::len_utf8);
+                if key.code == KeyCode::Delete {
+                    text.drain(pos..next);
+                } else {
+                    tab.other_cursor = next;
                 }
-                Outcome::Handled
             }
             KeyCode::Home | KeyCode::Char('a') if key.code == KeyCode::Home || ctrl => {
                 tab.other_cursor = 0;
-                Outcome::Handled
             }
             KeyCode::End | KeyCode::Char('e') if key.code == KeyCode::End || ctrl => {
-                tab.other_cursor = tab.other_text.len();
-                Outcome::Handled
+                tab.other_cursor = text.len();
             }
-            KeyCode::Char('u') if ctrl => {
-                tab.other_text.drain(..tab.other_cursor);
-                tab.other_cursor = 0;
-                Outcome::Handled
-            }
-            KeyCode::Char('w') if ctrl => {
-                let before = &tab.other_text[..tab.other_cursor];
-                let trimmed = before.trim_end();
-                let start = trimmed
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |i| i + 1);
-                tab.other_text.drain(start..tab.other_cursor);
-                tab.other_cursor = start;
-                Outcome::Handled
-            }
-            KeyCode::Backspace => {
-                if tab.other_cursor > 0 {
-                    let prev = tab.other_text[..tab.other_cursor]
+            KeyCode::Char('u' | 'w') if ctrl => {
+                let start = if key.code == KeyCode::Char('w') {
+                    text[..pos]
+                        .trim_end()
                         .char_indices()
-                        .next_back()
-                        .map_or(0, |(i, _)| i);
-                    tab.other_text.drain(prev..tab.other_cursor);
-                    tab.other_cursor = prev;
-                }
-                Outcome::Handled
-            }
-            KeyCode::Delete => {
-                if tab.other_cursor < tab.other_text.len() {
-                    let next = tab.other_text[tab.other_cursor..]
-                        .chars()
-                        .next()
-                        .map_or(0, char::len_utf8);
-                    tab.other_text.drain(tab.other_cursor..tab.other_cursor + next);
-                }
-                Outcome::Handled
+                        .rev()
+                        .find(|(_, c)| c.is_whitespace())
+                        .map_or(0, |(i, c)| i + c.len_utf8())
+                } else {
+                    0
+                };
+                text.drain(start..pos);
+                tab.other_cursor = start;
             }
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                let pos = tab.other_cursor.min(tab.other_text.len());
-                tab.other_text.insert(pos, c);
-                tab.other_cursor = pos + c.len_utf8();
-                Outcome::Handled
+                text.insert(pos, c);
+                tab.other_cursor += c.len_utf8();
             }
-            _ => Outcome::Ignored,
+            _ => return Outcome::Ignored,
         }
+        Outcome::Handled
     }
 
-    /// Build wrapped rows for the current tab's question text and each option (so `height` and
-    /// `render` agree 100%).
-    fn layout_rows(&self, width: usize) -> (Vec<Vec<Span<'static>>>, Vec<OptionLayout>) {
-        let inner = width.saturating_sub(4).max(8);
+    /// Measure and paint from the same rows, including wrapped option hit targets.
+    fn layout_rows(&self, width: usize) -> QuestionBody {
+        let inner = width.saturating_sub(4).max(1);
         let tab = self.tab();
-        let mut q_spans = vec![Span::styled(
-            tab.spec.question.clone(),
-            Style::new().fg(ink()).add_modifier(Modifier::BOLD),
-        )];
-        if tab.spec.multi_select {
-            q_spans.push(Span::styled("  (pick any)", dim()));
+        let bold = Style::new().fg(ink()).add_modifier(Modifier::BOLD);
+        let mut question = vec![Span::styled(tab.spec.question.clone(), bold)];
+        let multi = tab.spec.multi_select;
+        if multi {
+            question.push(Span::styled("  (pick any)", dim()));
         }
-        let q_lines = wrap(&q_spans, inner);
+        let mut body = QuestionBody {
+            rows: wrap(&question, inner),
+            ..Default::default()
+        };
+        body.rows.push(Vec::new());
 
-        let max_label = tab
+        // Reserve the actual prefix, including the check mark on answered tabs and digit width.
+        let answered =
+            !tab.selected.is_empty() || (!self.editing_other && !tab.other_text.trim().is_empty());
+        let num_digits = tab.row_count().to_string().len();
+        let num_w = num_digits + 2;
+        let prefix_w = 2 + if multi { 4 } else if answered { 2 } else { 0 } + num_w;
+        let room = inner.saturating_sub(prefix_w).max(1);
+        let label_w = tab
             .spec
             .options
             .iter()
             .map(|o| o.label.width())
+            .chain(["Other…".width()])
             .max()
-            .unwrap_or(6)
-            .max("Other…".width())
-            .min(inner / 2);
+            .unwrap();
+        let desc_col = label_w + 3;
+        let columns = room >= desc_col + 20;
 
-        let mut opts = Vec::with_capacity(tab.row_count());
-        let multi = tab.spec.multi_select;
-        let prefix_w = if multi { 9 } else { 5 }; // `❯ [✓] 1  ` vs `❯ 1  `
-        let side_by_side = inner >= prefix_w + max_label + 20;
-
-        for (i, opt) in tab.spec.options.iter().enumerate() {
-            let desc_lines = match &opt.description {
-                Some(d) if !side_by_side => {
-                    wrap(&[Span::styled(d.clone(), muted())], inner.saturating_sub(prefix_w).max(8))
-                }
-                _ => Vec::new(),
+        for idx in 0..tab.row_count() {
+            let start = body.rows.len();
+            let active = idx == tab.cursor;
+            let other = idx == tab.other_index();
+            let checked = if other {
+                !tab.other_text.trim().is_empty()
+            } else {
+                tab.selected.contains(&idx)
             };
-            opts.push(OptionLayout {
-                idx: i,
-                side_by_side,
-                label_col: max_label,
-                extra_desc: desc_lines,
-            });
+            let mut prefix = vec![Span::styled(if active { "❯ " } else { "  " }, accent())];
+            if multi {
+                prefix.push(if checked {
+                    Span::styled("[✓] ", green())
+                } else {
+                    Span::styled("[ ] ", dim())
+                });
+            } else if answered {
+                prefix.push(Span::styled(if checked { "✓ " } else { "  " }, green()));
+            }
+            prefix.push(Span::styled(
+                format!("{:>num_digits$}  ", idx + 1),
+                if active { accent() } else { dim() },
+            ));
+
+            if other && self.editing_other {
+                let label = if room > 8 { "Other: " } else { "" };
+                prefix.push(Span::styled(label, muted()));
+                let avail = room - label.width();
+                let before = &tab.other_text[..tab.other_cursor];
+                let mut left = 0;
+                let mut offset = tab.other_cursor;
+                for (i, ch) in before.char_indices().rev() {
+                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if left + w >= avail {
+                        break;
+                    }
+                    left += w;
+                    offset = i;
+                }
+                body.cursor_col = Some(prefix_w + label.width() + left);
+                prefix.push(if tab.other_text.is_empty() {
+                    Span::styled("type your answer…", dim())
+                } else {
+                    Span::styled(tab.other_text[offset..].to_owned(), ink())
+                });
+                body.rows.push(truncate(prefix, inner));
+            } else {
+                let (label, desc) = if let Some(opt) = tab.spec.options.get(idx) {
+                    (opt.label.clone(), opt.description.as_deref())
+                } else if checked {
+                    (format!("Other: {}", tab.other_text.trim()), None)
+                } else {
+                    ("Other…".into(), columns.then_some("Type your own answer"))
+                };
+                let style = if active {
+                    bold
+                } else if other {
+                    Style::new().fg(muted())
+                } else {
+                    Style::new().fg(ink())
+                };
+                let mut lines = wrap(&[Span::styled(label, style)], room);
+                if let Some(desc) = desc.filter(|s| !s.is_empty()) {
+                    let indent = if columns && lines.len() == 1 {
+                        desc_col
+                    } else {
+                        0
+                    };
+                    let color = if other { dim() } else { muted() };
+                    let mut desc =
+                        wrap(&[Span::styled(desc.to_owned(), color)], room - indent).into_iter();
+                    if indent > 0 {
+                        let pad = indent.saturating_sub(super::wrap::width(&lines[0]));
+                        lines[0].push(Span::raw(" ".repeat(pad)));
+                        lines[0].extend(desc.next().unwrap_or_default());
+                    }
+                    for mut row in desc {
+                        row.insert(0, Span::raw(" ".repeat(indent)));
+                        lines.push(row);
+                    }
+                }
+                let mut lines = lines.into_iter();
+                prefix.extend(lines.next().unwrap_or_default());
+                body.rows.push(prefix);
+                for mut row in lines {
+                    row.insert(0, Span::raw(" ".repeat(prefix_w)));
+                    body.rows.push(row);
+                }
+            }
+            body.options.push(start..body.rows.len());
         }
-        // Built-in "Other…" row
-        opts.push(OptionLayout {
-            idx: tab.other_index(),
-            side_by_side,
-            label_col: max_label,
-            extra_desc: Vec::new(),
-        });
-        (q_lines, opts)
-    }
-}
-
-struct OptionLayout {
-    idx: usize,
-    side_by_side: bool,
-    label_col: usize,
-    extra_desc: Vec<Vec<Span<'static>>>,
-}
-
-impl Component for QuestionPrompt {
-    fn height(&mut self, width: u16, cx: &Cx) -> u16 {
-        let (q_lines, opts) = self.layout_rows(width as usize);
-        let opt_rows: usize = opts.iter().map(|o| 1 + o.extra_desc.len()).sum();
-        // Top rule (1) + blank (1) + question + blank (1) + options + blank (1) + footer hint (1) + bottom rule (1)
-        let wanted = 1 + 1 + q_lines.len() + 1 + opt_rows + 1 + 1 + 1;
-        let cap = (cx.screen_height / 2).max(9) as usize;
-        wanted.min(cap).max(7) as u16
+        body
     }
 
-    fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
+    pub fn scroll_at(&mut self, row: u16, delta: i32) -> bool {
+        if self.max_top == 0 || !(self.viewport.y..self.viewport.bottom()).contains(&row) {
+            return false;
+        }
+        self.paging = true;
+        self.top = self
+            .top
+            .saturating_add_signed(-(delta as isize))
+            .min(self.max_top);
+        true
+    }
+
+    fn draw_card(&mut self, area: Rect, canvas: &mut Canvas) {
+        self.viewport = Rect::default();
         self.tab_hits.clear();
         self.option_hits.clear();
         self.submit_hit = None;
         self.skip_hit = None;
-        if area.height < 4 || area.width < 16 {
+        if self.tabs.is_empty() || area.height < 4 || area.width < 16 {
             return;
         }
         Clear.render(area, canvas.buf);
@@ -476,7 +487,7 @@ impl Component for QuestionPrompt {
             ),
         ];
         if self.tabs.len() > 1 {
-            let mut col = area.x + hdr.iter().map(|s| s.content.width()).sum::<usize>() as u16;
+            let mut col = area.x + super::wrap::width(&hdr) as u16;
             for (i, t) in self.tabs.iter().enumerate() {
                 let active = i == self.active;
                 let (pip, pip_color) = if active {
@@ -521,15 +532,16 @@ impl Component for QuestionPrompt {
             (tab.row_count(), tab.spec.multi_select)
         };
         let mut hint_spans = if self.editing_other {
-            vec![Span::styled("type your answer · ↵ confirm · esc back", dim())]
-        } else if is_multi {
-            let mut s = format!("↑↓ move · space toggle · 1–{n_opts} toggle · ↵ confirm");
-            if self.tabs.len() > 1 {
-                s.push_str(" · ←→ tabs");
-            }
-            vec![Span::styled(s, dim())]
+            vec![Span::styled(
+                "type your answer · ↵ confirm · esc back",
+                dim(),
+            )]
         } else {
-            let mut s = format!("↑↓ move · 1–{n_opts} pick · ↵ confirm");
+            let mut s = if is_multi {
+                format!("↑↓ move · space toggle · 1–{n_opts} toggle · ↵ confirm")
+            } else {
+                format!("↑↓ move · 1–{n_opts} pick · ↵ confirm")
+            };
             if self.tabs.len() > 1 {
                 s.push_str(" · ←→ tabs");
             }
@@ -537,20 +549,24 @@ impl Component for QuestionPrompt {
         };
         let skip_label = "esc skip";
         let hint_w = area.width.saturating_sub(4) as usize;
-        let used_w: usize = hint_spans.iter().map(|s| s.content.width()).sum();
+        let mut used_w: usize = super::wrap::width(&hint_spans);
         if used_w + skip_label.len() + 3 <= hint_w {
             hint_spans.push(Span::styled(" · ", rule()));
             let x0 = area.x + 2 + (used_w + 3) as u16;
             let x1 = x0 + skip_label.len() as u16;
             self.skip_hit = Some((hint_y, x0, x1));
             hint_spans.push(Span::styled(skip_label, dim()));
+            used_w += 3 + skip_label.len();
         }
-        Line::from(truncate(hint_spans, hint_w))
-            .render(Rect::new(area.x + 2, hint_y, area.width.saturating_sub(4), 1), canvas.buf);
+        Line::from(truncate(hint_spans, hint_w)).render(
+            Rect::new(area.x + 2, hint_y, area.width.saturating_sub(4), 1),
+            canvas.buf,
+        );
 
         // Right-aligned clickable confirm pill when multi-select or multi-question.
         if !self.editing_other && (is_multi || self.tabs.len() > 1) {
-            let btn = if self.active + 1 < self.tabs.len() && !self.tabs.iter().all(|t| t.answered) {
+            let btn = if self.active + 1 < self.tabs.len() && !self.tabs.iter().all(|t| t.answered)
+            {
                 "Next ↵"
             } else {
                 "Submit ↵"
@@ -566,155 +582,96 @@ impl Component for QuestionPrompt {
             }
         }
 
-        // 2. Question prompt + options in the interior `[area.y + 2 .. hint_y - 1]`.
-        let body_top = area.y + 2;
-        let body_bottom = hint_y.saturating_sub(1);
-        if body_top >= body_bottom {
-            return;
+        // Drop the two padding rows before hiding content on a short screen.
+        let body = self.layout_rows(w);
+        let pad = u16::from(body.rows.len() + 5 <= area.height as usize);
+        let y = area.y + 1 + pad;
+        let height = (hint_y - pad - y) as usize;
+        self.viewport = Rect::new(area.x, y, area.width, height as u16);
+        self.max_top = body.rows.len().saturating_sub(height);
+        let active = self.tab().cursor;
+        if !self.paging {
+            let selected = &body.options[active];
+            self.top = selected.end.saturating_sub(height).min(selected.start);
         }
-        let (q_lines, opts) = self.layout_rows(w);
-        let mut y = body_top;
-        for row in q_lines {
-            if y >= body_bottom {
-                break;
+        self.top = self.top.min(self.max_top);
+        let end = self.top + height;
+        for (idx, range) in body.options.iter().enumerate() {
+            let lo = range.start.max(self.top);
+            let hi = range.end.min(end);
+            if lo >= hi {
+                continue;
             }
-            Line::from(truncate(row, hint_w))
-                .render(Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1), canvas.buf);
-            y += 1;
+            let row = y + (lo - self.top) as u16;
+            let h = (hi - lo) as u16;
+            self.option_hits.push((row, row + h, idx));
+            if idx == active {
+                canvas.buf.set_style(
+                    Rect::new(area.x, row, area.width, h),
+                    Style::new().bg(paper()),
+                );
+                if let Some(col) = body.cursor_col {
+                    canvas.cursor = Some((area.x + 2 + col as u16, row));
+                }
+            }
         }
-        if y < body_bottom {
-            y += 1; // breathing room between question and options
-        }
-
-        let mut option_hits = Vec::new();
+        for (i, line) in body
+            .rows
+            .into_iter()
+            .skip(self.top)
+            .take(height)
+            .enumerate()
         {
-            let tab = self.tab();
-            let multi = tab.spec.multi_select;
-            let other_idx = tab.other_index();
-            let editing_other = self.editing_other;
-
-            for ol in opts {
-                if y >= body_bottom {
-                    break;
-                }
-                let row_start = y;
-                let active = ol.idx == tab.cursor;
-                let checked = if ol.idx == other_idx {
-                    !tab.other_text.trim().is_empty()
-                } else {
-                    tab.selected.contains(&ol.idx)
-                };
-
-                if active {
-                    let highlight_h = (1 + ol.extra_desc.len() as u16).min(body_bottom - y);
-                    canvas.buf.set_style(
-                        Rect::new(area.x, y, area.width, highlight_h),
-                        Style::new().bg(paper()),
-                    );
-                }
-
-                let num = ol.idx + 1;
-                let mut spans = vec![Span::styled(if active { "❯ " } else { "  " }, accent())];
-                if multi {
-                    let box_str = if checked { "[✓] " } else { "[ ] " };
-                    let box_color = if checked { green() } else { dim() };
-                    spans.push(Span::styled(box_str, box_color));
-                } else if checked {
-                    spans.push(Span::styled("✓ ", green()));
-                }
-                spans.push(Span::styled(
-                    format!("{num}  "),
-                    if active { accent() } else { dim() },
-                ));
-
-                if ol.idx == other_idx {
-                    if editing_other {
-                        let prefix_cols: usize = spans.iter().map(|s| s.content.width()).sum();
-                        let label = "Other: ";
-                        spans.push(Span::styled(label, muted()));
-                        let text_start_x = area.x + 2 + (prefix_cols + label.width()) as u16;
-                        let avail = area
-                            .right()
-                            .saturating_sub(2)
-                            .saturating_sub(text_start_x) as usize;
-                        let before_cursor = &tab.other_text[..tab.other_cursor.min(tab.other_text.len())];
-                        let shown_text = if tab.other_text.is_empty() {
-                            spans.push(Span::styled("type your answer…", dim()));
-                            0u16
-                        } else {
-                            spans.push(Span::styled(tab.other_text.clone(), ink()));
-                            before_cursor.width().min(avail.saturating_sub(1)) as u16
-                        };
-                        Line::from(truncate(spans, hint_w)).render(
-                            Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
-                            canvas.buf,
-                        );
-                        let cx_pos = (text_start_x + shown_text).min(area.right().saturating_sub(2));
-                        canvas.cursor = Some((cx_pos, y));
-                    } else {
-                        let label_style = if active {
-                            Style::new().fg(ink()).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new().fg(muted())
-                        };
-                        if !tab.other_text.trim().is_empty() {
-                            spans.push(Span::styled("Other: ", muted()));
-                            spans.push(Span::styled(tab.other_text.trim().to_owned(), label_style));
-                        } else {
-                            let pad = ol.label_col.saturating_sub("Other…".width());
-                            spans.push(Span::styled("Other…", label_style));
-                            if ol.side_by_side {
-                                spans.push(Span::raw(" ".repeat(pad + 3)));
-                                spans.push(Span::styled("Type your own answer", dim()));
-                            }
-                        }
-                        Line::from(truncate(spans, hint_w)).render(
-                            Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
-                            canvas.buf,
-                        );
-                    }
-                } else {
-                    let opt = &tab.spec.options[ol.idx];
-                    let label_style = if active {
-                        Style::new().fg(ink()).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(ink())
-                    };
-                    spans.push(Span::styled(opt.label.clone(), label_style));
-                    if ol.side_by_side
-                        && let Some(desc) = &opt.description
-                    {
-                        let pad = ol.label_col.saturating_sub(opt.label.width());
-                        spans.push(Span::raw(" ".repeat(pad + 3)));
-                        spans.push(Span::styled(desc.clone(), muted()));
-                    }
-                    Line::from(truncate(spans, hint_w)).render(
-                        Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
-                        canvas.buf,
-                    );
-                }
-                y += 1;
-
-                for extra in ol.extra_desc {
-                    if y >= body_bottom {
-                        break;
-                    }
-                    let indent = if multi { 9 } else { 5 };
-                    let mut row = vec![Span::raw(" ".repeat(indent))];
-                    row.extend(extra);
-                    Line::from(truncate(row, hint_w)).render(
-                        Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
-                        canvas.buf,
-                    );
-                    y += 1;
-                }
-                option_hits.push((row_start, y, ol.idx));
-            }
+            Line::from(line).render(
+                Rect::new(area.x + 2, y + i as u16, area.width - 4, 1),
+                canvas.buf,
+            );
         }
-        self.option_hits = option_hits;
+        if self.top > 0 {
+            Span::styled("↑", muted()).render(Rect::new(area.right() - 1, y, 1, 1), canvas.buf);
+        }
+        if self.top < self.max_top {
+            Span::styled("↓", muted()).render(
+                Rect::new(area.right() - 1, y + height as u16 - 1, 1, 1),
+                canvas.buf,
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuestionBody {
+    rows: Vec<Vec<Span<'static>>>,
+    options: Vec<Range<usize>>,
+    cursor_col: Option<usize>,
+}
+
+impl Component for QuestionPrompt {
+    fn height(&mut self, width: u16, cx: &Cx) -> u16 {
+        if self.tabs.is_empty() {
+            return 0;
+        }
+        // Two rules, two blank rows and the keyboard hint. Leave space for the status bar.
+        let wanted = self.layout_rows(width as usize).rows.len() + 5;
+        wanted.min(cx.screen_height.saturating_sub(1) as usize) as u16
+    }
+
+    fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
+        self.draw_card(area, canvas);
     }
 
     fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
+        if self.tabs.is_empty() {
+            return self.submit_action(true);
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.viewport.height.saturating_sub(1).max(1) as i32;
+            let delta = if key.code == KeyCode::PageUp { page } else { -page };
+            if self.scroll_at(self.viewport.y, delta) {
+                return Outcome::Handled;
+            }
+        }
+        self.paging = false;
         if self.editing_other {
             return self.key_editing_other(key);
         }
@@ -724,11 +681,7 @@ impl Component for QuestionPrompt {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt && !shift => {
                 let tab = self.tab_mut();
-                if tab.cursor > 0 {
-                    tab.cursor -= 1;
-                } else {
-                    tab.cursor = tab.row_count().saturating_sub(1);
-                }
+                tab.cursor = tab.cursor.checked_sub(1).unwrap_or(tab.other_index());
                 Outcome::Handled
             }
             KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt && !shift => {
@@ -737,11 +690,7 @@ impl Component for QuestionPrompt {
                 Outcome::Handled
             }
             KeyCode::Left | KeyCode::BackTab if self.tabs.len() > 1 => {
-                self.active = if self.active == 0 {
-                    self.tabs.len() - 1
-                } else {
-                    self.active - 1
-                };
+                self.active = self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1);
                 Outcome::Handled
             }
             KeyCode::Right | KeyCode::Tab if self.tabs.len() > 1 => {
@@ -763,17 +712,9 @@ impl Component for QuestionPrompt {
                 }
             }
             // Start typing directly when hovering on `"Other…"`!
-            KeyCode::Char(c)
-                if !ctrl
-                    && !alt
-                    && self.tab().cursor == self.tab().other_index() =>
-            {
+            KeyCode::Char(_) if !ctrl && !alt && self.tab().cursor == self.tab().other_index() => {
                 self.editing_other = true;
-                let tab = self.tab_mut();
-                let pos = tab.other_cursor.min(tab.other_text.len());
-                tab.other_text.insert(pos, c);
-                tab.other_cursor = pos + c.len_utf8();
-                Outcome::Handled
+                self.key_editing_other(key)
             }
             _ => Outcome::Ignored,
         }
@@ -807,8 +748,14 @@ mod tests {
                 header: Some("Auth".into()),
                 multi_select: true,
                 options: vec![
-                    QuestionOption { label: "OAuth".into(), description: None },
-                    QuestionOption { label: "API keys".into(), description: None },
+                    QuestionOption {
+                        label: "OAuth".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "API keys".into(),
+                        description: None,
+                    },
                 ],
             },
         ]
@@ -816,6 +763,84 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn render_card(q: &mut QuestionPrompt, width: u16, height: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        q.draw_card(area, &mut Canvas::new(&mut buf));
+        buf.content
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn descriptions_wrap_in_their_column_and_continuations_are_clickable() {
+        let mut spec = sample_questions().remove(0);
+        spec.question = "Which version should I put on both machines?".into();
+        spec.options[0] = QuestionOption {
+            label: "Muted live command".into(),
+            description: Some(
+                "Show one running Bash command after 1s, then clear it. No new transcript rows."
+                    .into(),
+            ),
+        };
+        let mut q = QuestionPrompt::new("q".into(), vec![spec]);
+        let height = q.layout_rows(80).rows.len() as u16 + 5;
+        let rows = render_card(&mut q, 80, height);
+        let (start, end, _) = q.option_hits[0];
+        assert_eq!(end - start, 2, "{rows:#?}");
+        let first = &rows[start as usize];
+        let next = &rows[start as usize + 1];
+        assert_eq!(
+            first.split_once("Show").unwrap().0.width(),
+            next.width() - next.trim_start().width()
+        );
+        assert_eq!(
+            format!("{} {}", first.trim_end(), next.trim())
+                .split_once("Show ")
+                .unwrap()
+                .1,
+            "one running Bash command after 1s, then clear it. No new transcript rows."
+        );
+        let Outcome::Act(Action::AnswerQuestion { response, .. }) = q.click(35, start + 1) else {
+            panic!("wrapped text should select its option");
+        };
+        assert_eq!(response.answers[0].selected, ["Muted live command"]);
+    }
+
+    #[test]
+    fn narrow_card_wraps_labels_and_scrolls_to_the_selected_option() {
+        let mut spec = sample_questions().remove(1);
+        spec.options[0] = QuestionOption {
+            label: "A very long option with 日本語".into(),
+            description: Some("A description that needs several lines to show in full.".into()),
+        };
+        let mut q = QuestionPrompt::new("q".into(), vec![spec]);
+        let body = q.layout_rows(32);
+        let lines = &body.rows[body.options[0].clone()];
+        assert!(lines.iter().all(|row| super::super::wrap::width(row) <= 28));
+        let text = lines
+            .iter()
+            .map(|row| Line::from(row.clone()).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("with 日本語 A description"));
+        assert!(words.ends_with("in full."));
+
+        render_card(&mut q, 32, 9);
+        assert!(q.scroll_at(q.viewport.y, -100));
+        let rows = render_card(&mut q, 32, 9);
+        assert!(rows.iter().any(|row| row.contains("Other…")));
+        let (y, _, idx) = *q.option_hits.last().unwrap();
+        assert_eq!(idx, q.tab().other_index());
+        assert_eq!(q.click(5, y), Outcome::Handled);
+        assert!(q.editing_other);
+        let rows = render_card(&mut q, 32, 8);
+        assert!(rows.iter().any(|row| row.contains("Other:")));
+        assert_eq!(q.top, q.max_top);
     }
 
     #[test]
@@ -848,7 +873,10 @@ mod tests {
         assert_eq!(q.activate_option(2), Outcome::Handled);
         assert!(q.editing_other);
         for c in "DuckDB".chars() {
-            assert_eq!(q.key_editing_other(&key(KeyCode::Char(c))), Outcome::Handled);
+            assert_eq!(
+                q.key_editing_other(&key(KeyCode::Char(c))),
+                Outcome::Handled
+            );
         }
         let Outcome::Act(Action::AnswerQuestion { response, .. }) =
             q.key_editing_other(&key(KeyCode::Enter))

@@ -3,16 +3,22 @@
 use chicken_core::engine::{Engine, EngineHandle, EngineOptions};
 use chicken_core::profile::ToolMode;
 use chicken_core::testing::{ScriptedModel, Step, call, code, edit, text};
-use chicken_core::types::{AgentEvent, HistoryItem};
+use chicken_core::types::{AgentEvent, HistoryItem, QuestionAnswer, QuestionResponse};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-fn options_resume(dir: &Path, model: &ScriptedModel, like: &EngineOptions) -> EngineOptions {
+fn options_resume(dir: &Path, model: &ScriptedModel, id: &str) -> EngineOptions {
     let mut opts = options(dir, model);
-    opts.resume_session = like.resume_session.clone();
+    opts.resume_session = Some(id.to_owned());
+    opts
+}
+
+fn manual_options(dir: &Path, model: &ScriptedModel) -> EngineOptions {
+    let mut opts = options(dir, model);
+    opts.compact = None; // manual mode: pause at the ceiling and let the user choose
     opts
 }
 
@@ -31,6 +37,12 @@ async fn engine(
     let mut opts = options(dir, model);
     opts.tool_mode = mode;
     Engine::new(opts).await.unwrap()
+}
+
+async fn outputs(dir: &Path, model: &ScriptedModel, mode: ToolMode, prompt: &str) -> Vec<String> {
+    let (mut eng, _h, _ev) = engine(dir, model, mode).await;
+    eng.run_turn(prompt, vec![]).await.unwrap();
+    tool_outputs(eng.history())
 }
 
 fn tool_outputs(history: &[HistoryItem]) -> Vec<String> {
@@ -53,6 +65,12 @@ fn user_texts(history: &[HistoryItem]) -> Vec<String> {
         .collect()
 }
 
+fn subagent_messages(requests: &[Vec<HistoryItem>], task: &str) -> Vec<String> {
+    requests[1..3].iter().map(|r| user_texts(r))
+        .find(|messages| messages.iter().any(|t| t.contains(task)))
+        .unwrap_or_else(|| panic!("missing subagent request for {task}"))
+}
+
 fn tmp() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().canonicalize().unwrap().join("workspace");
@@ -62,17 +80,11 @@ fn tmp() -> (tempfile::TempDir, PathBuf) {
 
 /// Every tool call in history must have exactly one output (the API rejects anything else).
 fn assert_paired(history: &[HistoryItem]) {
-    let calls: Vec<&String> = history
-        .iter()
-        .filter_map(|h| match h {
-            HistoryItem::ToolCall { call_id, .. } => Some(call_id),
-            _ => None,
-        })
-        .collect();
-    for c in &calls {
+    for item in history {
+        let HistoryItem::ToolCall { call_id: c, .. } = item else { continue };
         let n = history
             .iter()
-            .filter(|h| matches!(h, HistoryItem::ToolOutput { call_id, .. } if call_id == *c))
+            .filter(|h| matches!(h, HistoryItem::ToolOutput { call_id, .. } if call_id == c))
             .count();
         assert_eq!(n, 1, "tool call {c} has {n} outputs");
     }
@@ -137,10 +149,8 @@ async fn failed_patch_changes_nothing() {
         )],
         vec![text("ok")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
-    eng.run_turn("go", vec![]).await.unwrap();
+    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
-    let outs = tool_outputs(eng.history());
     assert!(
         outs[0].starts_with("Error:") && outs[0].contains("No files changed"),
         "{}",
@@ -165,9 +175,7 @@ async fn code_mode_state_persists_and_redeclares() {
         vec![code("throw new Error('boom')")],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
     assert_eq!(outs[0], "41");
     assert!(
         outs[1].contains("logged") && outs[1].ends_with("102"),
@@ -196,9 +204,7 @@ async fn code_bash_throws_on_failure_unless_nothrow() {
         )],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
     assert_eq!(outs[0], "4");
     assert!(
         outs[1].starts_with("2:bash exited 2") && outs[1].contains("bad"),
@@ -307,6 +313,13 @@ async fn cancel_interrupts_code_loop_and_stuck_promise() {
     }
 }
 
+async fn steered_answer(eng: &mut Engine, steer: impl Future<Output = ()>) -> String {
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(eng.run_turn("go", vec![]), steer)
+    }).await.expect("turn or steer stalled");
+    report.unwrap().final_text
+}
+
 #[tokio::test]
 async fn steers_bundle_after_commentary_and_all_tools_without_interrupting() {
     let (_d, dir) = tmp();
@@ -344,12 +357,7 @@ async fn steers_bundle_after_commentary_and_all_tools_without_interrupting() {
             }
         }
     };
-    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(eng.run_turn("go", vec![]), steer)
-    })
-    .await
-    .unwrap();
-    assert_eq!(report.unwrap().final_text, "done");
+    assert_eq!(steered_answer(&mut eng, steer).await, "done");
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     let bundle = "also check the tests\n\nand show the result";
@@ -406,10 +414,7 @@ async fn media_steers_reach_the_next_request_with_their_text() {
             }
         }
     };
-    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(eng.run_turn("go", vec![]), steer)
-    }).await.unwrap();
-    assert_eq!(report.unwrap().final_text, "received");
+    assert_eq!(steered_answer(&mut eng, steer).await, "received");
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(user_texts(&requests[1]), ["go", "look here\n\n[Image #1]\n\n[Audio #1]"]);
@@ -444,12 +449,7 @@ async fn late_steer_continues_final_answer_once_and_can_be_revised() {
             }
         }
     };
-    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(eng.run_turn("go", vec![]), steer)
-    })
-    .await
-    .unwrap();
-    assert_eq!(report.unwrap().final_text, "handled late steer");
+    assert_eq!(steered_answer(&mut eng, steer).await, "handled late steer");
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(user_texts(&requests[1]), ["go", "revised\n\nsecond"]);
@@ -471,9 +471,7 @@ async fn read_only_calls_run_in_parallel() {
         .collect();
     calls.push(call("bash", json!({"command": "echo after-reads"})));
     let model = ScriptedModel::new(vec![calls, vec![text("ok")]]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
     assert_eq!(outs.len(), 7);
     for i in 0..6 {
         assert!(
@@ -496,9 +494,7 @@ async fn reads_observe_mutations_in_model_order() {
         ],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
-    eng.run_turn("change", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Hybrid, "change").await;
     assert!(outs[0].contains("before"), "{outs:?}");
     assert!(outs[2].contains("after"), "{outs:?}");
 }
@@ -514,9 +510,7 @@ async fn background_job_result_reaches_model() {
         vec![call("bash", json!({"command": "sleep 1"}))],
         vec![text("saw it")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
     assert!(outs[0].contains("background as job_"), "{}", outs[0]);
     let reqs = model.requests();
     assert!(reqs[2].iter().any(|item| matches!(item, HistoryItem::User {
@@ -543,23 +537,12 @@ async fn subagents_run_in_parallel_and_report_back() {
         vec![text("report two")],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
     assert_eq!(outs[0], "report one | report two");
     // The forked subagent saw the parent's conversation; the fresh one did not.
     let reqs = model.requests();
-    let sub_reqs: Vec<_> = reqs[1..3].to_vec();
-    let forked = sub_reqs
-        .iter()
-        .find(|r| user_texts(r).iter().any(|t| t.contains("task B")))
-        .unwrap();
-    let fresh = sub_reqs
-        .iter()
-        .find(|r| user_texts(r).iter().any(|t| t.contains("task A")))
-        .unwrap();
-    assert!(user_texts(forked).iter().any(|t| t == "go"));
-    assert!(!user_texts(fresh).iter().any(|t| t == "go"));
+    assert!(subagent_messages(&reqs, "task B").iter().any(|t| t == "go"));
+    assert!(!subagent_messages(&reqs, "task A").iter().any(|t| t == "go"));
 }
 
 #[tokio::test]
@@ -575,37 +558,24 @@ async fn user_compact_keeps_js_state_and_rolling_user_words_across_compactions()
     let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Code).await;
     let first_session = eng.session_id().await;
 
-    // Message 1 is casual; Message 2 is the real task.
-    eng.run_turn("How does this harness make you feel?", vec![])
-        .await
-        .unwrap();
-    eng.run_turn("Compare both harnesses. Keep my tree untouched.", vec![])
-        .await
-        .unwrap();
-
-    // Compaction #1 (user-initiated `/compact`): keeps JS state and carries both messages.
-    eng.compact().await.unwrap();
-    assert_ne!(eng.session_id().await, first_session);
-    let after_first = user_texts(eng.history()).remove(0);
-    assert!(after_first.contains("How does this harness make you feel?"), "{after_first}");
-    assert!(
-        after_first.contains("Compare both harnesses. Keep my tree untouched."),
-        "{after_first}"
-    );
-    let mut saw_compacted = false;
-    while let Ok(e) = ev.try_recv() {
-        saw_compacted |= matches!(e, AgentEvent::Compacted { .. });
+    // Message 1 is casual; Message 2 is the real task. Both must survive verbatim
+    // even when a second manual compaction follows without any new messages.
+    let prompts = [
+        "How does this harness make you feel?",
+        "Compare both harnesses. Keep my tree untouched.",
+    ];
+    for prompt in prompts {
+        eng.run_turn(prompt, vec![]).await.unwrap();
     }
-    assert!(saw_compacted);
-
-    // Compaction #2 (with no new user message in between): message 2 MUST STILL survive verbatim!
-    eng.compact().await.unwrap();
-    let after_second = user_texts(eng.history()).remove(0);
-    assert!(after_second.contains("How does this harness make you feel?"), "{after_second}");
-    assert!(
-        after_second.contains("Compare both harnesses. Keep my tree untouched."),
-        "second compaction must preserve rolling user utterances: {after_second}"
-    );
+    for pass in 1..=2 {
+        eng.compact().await.unwrap();
+        assert_ne!(eng.session_id().await, first_session);
+        let facts = user_texts(eng.history()).remove(0);
+        for prompt in prompts {
+            assert!(facts.contains(prompt), "compaction {pass} lost {prompt:?}: {facts}");
+        }
+        assert!(drain(&mut ev).iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
+    }
 
     // Persistent QuickJS state survives across compactions.
     let r = eng.run_turn("check js", vec![]).await.unwrap();
@@ -627,24 +597,14 @@ async fn subagents_receive_identity_facts_fresh_and_forked() {
     let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
     eng.run_turn("parent context", vec![]).await.unwrap();
     let reqs = model.requests();
-    let sub_reqs = &reqs[1..3];
-    let fresh = sub_reqs
-        .iter()
-        .find(|r| user_texts(r).iter().any(|t| t.contains("fresh task")))
-        .unwrap();
-    let forked = sub_reqs
-        .iter()
-        .find(|r| user_texts(r).iter().any(|t| t.contains("forked task")))
-        .unwrap();
-
-    let fresh_msgs = user_texts(fresh);
+    let fresh_msgs = subagent_messages(&reqs, "fresh task");
     assert!(fresh_msgs[0].contains("<agent>"), "{fresh_msgs:?}");
     assert!(fresh_msgs[0].contains("parent: main"), "{fresh_msgs:?}");
     assert!(fresh_msgs[0].contains("final_response_recipient: parent"), "{fresh_msgs:?}");
     assert!(fresh_msgs[0].contains("javascript_context: independent"), "{fresh_msgs:?}");
     assert_eq!(fresh_msgs.last().unwrap(), "fresh task");
 
-    let forked_msgs = user_texts(forked);
+    let forked_msgs = subagent_messages(&reqs, "forked task");
     assert_eq!(forked_msgs[0], "parent context", "forked prefix preserved verbatim");
     assert!(forked_msgs[1].contains("<agent>"), "{forked_msgs:?}");
     assert!(forked_msgs[1].contains("parent: main"), "{forked_msgs:?}");
@@ -671,9 +631,8 @@ async fn bash_stdin_opt_in_enables_jobs_input() {
         "#)],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("test stdin", vec![]).await.unwrap();
-    let out: serde_json::Value = serde_json::from_str(&tool_outputs(eng.history())[0]).unwrap();
+    let outs = outputs(&dir, &model, ToolMode::Code, "test stdin").await;
+    let out: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
     assert!(
         out["err"].as_str().unwrap_or("").contains("stdin: true"),
         "unexpected error: {out}"
@@ -699,9 +658,8 @@ async fn wait_suspends_for_job_agent_and_returns_idle_when_empty() {
         vec![text("hi from child")],
         vec![text("all waited")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("test wait", vec![]).await.unwrap();
-    let out: serde_json::Value = serde_json::from_str(&tool_outputs(eng.history())[0]).unwrap();
+    let outs = outputs(&dir, &model, ToolMode::Code, "test wait").await;
+    let out: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
     assert_eq!(out["idle"]["event"], "idle", "{out}");
     assert_eq!(out["woke"]["event"], "agent_finished", "{out}");
     assert_eq!(out["woke"]["agent"], out["bg"], "{out}");
@@ -714,8 +672,7 @@ async fn no_context_hint_is_appended_to_tool_outputs() {
         vec![call("bash", json!({"command": "echo pure_output"}))],
         vec![text("done")],
     ]);
-    let mut opts = options(&dir, &model);
-    opts.compact = None;
+    let mut opts = manual_options(&dir, &model);
     opts.model_info.context_window = 100; // tiny window so usage immediately exceeds 75%
     let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
     eng.allow_past_ceiling();
@@ -732,18 +689,14 @@ async fn no_context_hint_is_appended_to_tool_outputs() {
 async fn huge_paste_pauses_at_the_ceiling_before_sending() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![vec![text("read it")]]);
-    let mut opts = options(&dir, &model);
-    opts.compact = None; // manual mode: pause and let the user choose
-    let (mut eng, _h, mut ev) = Engine::new(opts).await.unwrap();
+    let (mut eng, _h, mut ev) = Engine::new(manual_options(&dir, &model)).await.unwrap();
     let paste = "z".repeat(1_200_000);
     let r = eng.run_turn(&paste, vec![]).await.unwrap();
     assert!(r.context_full && !r.cancelled);
     assert!(model.requests().is_empty(), "nothing may be sent past the ceiling");
-    let mut saw = false;
-    while let Ok(e) = ev.try_recv() {
-        saw |= matches!(e, AgentEvent::ContextFull { estimated_tokens, .. } if estimated_tokens > 272_000);
-    }
-    assert!(saw);
+    assert!(drain(&mut ev).into_iter().any(|e| {
+        matches!(e, AgentEvent::ContextFull { estimated_tokens, .. } if estimated_tokens > 272_000)
+    }));
     // The user chooses to pay for it.
     eng.allow_past_ceiling();
     let r = eng.run_turn("go on", vec![]).await.unwrap();
@@ -754,9 +707,7 @@ async fn huge_paste_pauses_at_the_ceiling_before_sending() {
 async fn compact_clips_huge_original_request_and_saves_in_full() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![vec![text("fresh and ready")]]);
-    let mut opts = options(&dir, &model);
-    opts.compact = None; // manual mode: pause and let the user choose
-    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    let (mut eng, _h, _ev) = Engine::new(manual_options(&dir, &model)).await.unwrap();
     let paste = format!("keep the API stable. {}", "z".repeat(1_200_000));
     assert!(eng.run_turn(&paste, vec![]).await.unwrap().context_full);
     let old_conversation = eng.session_dir().await.join("conversation.md");
@@ -890,9 +841,7 @@ async fn compaction_keeps_js_state_and_survives_resume() {
 
     let session = eng.session_id().await;
     drop(eng);
-    let mut opts = options(&dir, &model);
-    opts.resume_session = Some(session);
-    let (resumed, _, _) = Engine::new(opts).await.unwrap();
+    let (resumed, _, _) = Engine::new(options_resume(&dir, &model, &session)).await.unwrap();
     assert!(resumed.history().iter().any(|i| matches!(i, HistoryItem::Compaction { .. })), "compaction item persisted");
 }
 
@@ -900,9 +849,7 @@ async fn compaction_keeps_js_state_and_survives_resume() {
 async fn compaction_off_still_pauses_at_the_ceiling() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![vec![text("never")]]);
-    let mut opts = options(&dir, &model);
-    opts.compact = None;
-    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    let (mut eng, _h, _ev) = Engine::new(manual_options(&dir, &model)).await.unwrap();
     let r = eng.run_turn(&"z".repeat(1_200_000), vec![]).await.unwrap();
     assert!(r.context_full);
     assert!(model.compactions().is_empty());
@@ -934,9 +881,7 @@ async fn resume_rejects_missing_and_invalid_sessions() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![]);
     for id in ["not-a-session", "00000000-0000-0000-0000-000000000000"] {
-        let mut opts = options(&dir, &model);
-        opts.resume_session = Some(id.to_string());
-        assert!(Engine::new(opts).await.is_err());
+        assert!(Engine::new(options_resume(&dir, &model, id)).await.is_err());
     }
     assert!(!dir.with_file_name("state").exists());
 }
@@ -976,14 +921,10 @@ async fn resume_restores_history() {
     eng.run_turn("hello", vec![]).await.unwrap();
     let id = eng.session_id().await;
     let n = eng.history().len();
-    let mut duplicate = options(&dir, &model);
-    duplicate.resume_session = Some(id.clone());
-    assert!(Engine::new(duplicate).await.is_err());
+    assert!(Engine::new(options_resume(&dir, &model, &id)).await.is_err());
     drop(eng);
 
-    let mut opts = options(&dir, &model);
-    opts.resume_session = Some(id);
-    let (mut eng2, _h2, _ev2) = Engine::new(opts).await.unwrap();
+    let (mut eng2, _h2, _ev2) = Engine::new(options_resume(&dir, &model, &id)).await.unwrap();
     assert_eq!(eng2.history().len(), n);
     assert_eq!(model.requests().len(), 1);
     // Resuming replays the developer message unchanged, so the cached prefix still matches.
@@ -994,11 +935,7 @@ async fn resume_restores_history() {
 }
 
 fn drain(ev: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
-    let mut out = Vec::new();
-    while let Ok(e) = ev.try_recv() {
-        out.push(e);
-    }
-    out
+    std::iter::from_fn(|| ev.try_recv().ok()).collect()
 }
 
 #[tokio::test]
@@ -1144,9 +1081,7 @@ async fn message_to_unknown_or_missing_parent_is_an_error() {
         ],
         vec![text("ok")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
-    eng.run_turn("go", vec![]).await.unwrap();
-    let outs = tool_outputs(eng.history());
+    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
     assert!(outs[0].contains("no parent"), "{}", outs[0]);
     assert!(outs[1].contains("no subagent named"), "{}", outs[1]);
 }
@@ -1290,11 +1225,9 @@ async fn user_can_steer_a_running_subagent_and_reopen_its_thread() {
     assert_eq!(children[0].title, "investigate");
     // A live subagent holds its thread; close it to open the thread directly.
     assert!(h.close_agent(&h.agents()[0]));
-    let mut opts = options(&dir, &model);
-    opts.resume_session = Some(child_session);
     let child = async {
         loop {
-            match Engine::new(options_resume(&dir, &model, &opts)).await {
+            match Engine::new(options_resume(&dir, &model, &child_session)).await {
                 Ok((child, _, _)) => return child,
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
@@ -1376,10 +1309,9 @@ async fn js_read_returns_exact_file_contents() {
         )],
         vec![text("ok")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
-    eng.run_turn("go", vec![]).await.unwrap();
+    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
     assert_eq!(
-        tool_outputs(eng.history())[0],
+        outs[0],
         r#""a" "a\n" "a\n\n" "a\r\nb\r\n" "b\r\n""#
     );
     // Round-tripping through read/write changed nothing.
@@ -1698,10 +1630,21 @@ async fn python_syntax_check_is_isolated_from_repo_modules() {
     );
 }
 
+fn answer(header: &str, question: &str, selected: &str) -> QuestionResponse {
+    QuestionResponse {
+        answers: vec![QuestionAnswer {
+            header: Some(header.into()),
+            question: question.into(),
+            selected: vec![selected.into()],
+            other: None,
+        }],
+        cancelled: false,
+        timed_out: false,
+    }
+}
+
 #[tokio::test]
 async fn ask_direct_tool_is_nonblocking_and_delivers_answer_via_wakeup() {
-    use chicken_core::types::{QuestionAnswer, QuestionResponse};
-
     let (_d, dir) = tmp();
     std::fs::write(dir.join("note.txt"), "hello").unwrap();
     let model = ScriptedModel::new(vec![
@@ -1752,16 +1695,7 @@ async fn ask_direct_tool_is_nonblocking_and_delivers_answer_via_wakeup() {
     // Now the user answers while the engine is idle -> wakes up and persists Q&A in history.
     assert!(handle.answer_question(
         &qid,
-        QuestionResponse {
-            answers: vec![QuestionAnswer {
-                header: Some("Storage".into()),
-                question: "Where should sessions live?".into(),
-                selected: vec!["SQLite".into()],
-                other: None,
-            }],
-            cancelled: false,
-            timed_out: false,
-        },
+        answer("Storage", "Where should sessions live?", "SQLite"),
     ));
     let wake = tokio::time::timeout(Duration::from_secs(2), eng.next_wakeup())
         .await
@@ -1776,8 +1710,7 @@ async fn ask_direct_tool_is_nonblocking_and_delivers_answer_via_wakeup() {
     // Resuming the session from disk keeps the structured Q&A block.
     let sid = eng.session_id().await;
     drop(eng);
-    let mut resume_opts = options(&dir, &ScriptedModel::new(vec![]));
-    resume_opts.resume_session = Some(sid);
+    let resume_opts = options_resume(&dir, &ScriptedModel::new(vec![]), &sid);
     let (resumed, _, _) = Engine::new(resume_opts).await.unwrap();
     let saved_q = resumed.history().iter().find_map(|item| match item {
         HistoryItem::User { questions, .. } if !questions.is_empty() => Some(questions.clone()),
@@ -1804,9 +1737,8 @@ async fn ask_times_out_after_deadline_and_reports_only_no_answer() {
         vec![text("Asked.")],
         vec![text("Okay, proceeding.")],
     ]);
-    let mut opts = EngineOptions::new(dir.clone(), Arc::new(model));
+    let mut opts = options(&dir, &model);
     opts.home = dir.join(".home");
-    opts.connect_mcp = false;
     opts.question_timeout = Duration::from_millis(80);
     let (mut eng, handle, mut ev) = Engine::new(opts).await.unwrap();
     handle.enable_question_ui();
@@ -1825,15 +1757,9 @@ async fn ask_times_out_after_deadline_and_reports_only_no_answer() {
     assert_eq!(resps[0].answers[0].question, "Which mode?");
 
     // UI event closes the prompt card with timed_out = true.
-    let mut saw_timeout_event = false;
-    while let Ok(e) = ev.try_recv() {
-        if let AgentEvent::QuestionAnswered { response, .. } = e
-            && response.timed_out
-        {
-            saw_timeout_event = true;
-        }
-    }
-    assert!(saw_timeout_event);
+    assert!(drain(&mut ev).iter().any(|e| {
+        matches!(e, AgentEvent::QuestionAnswered { response, .. } if response.timed_out)
+    }));
 
     let report2 = eng.run_wakeup_turn(&wake).await.unwrap();
     assert_eq!(report2.final_text, "Okay, proceeding.");
@@ -1842,8 +1768,6 @@ async fn ask_times_out_after_deadline_and_reports_only_no_answer() {
 
 #[tokio::test]
 async fn ask_in_code_repl_returns_immediately_and_wait_hears_answer() {
-    use chicken_core::types::{QuestionAnswer, QuestionResponse};
-
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![
         vec![code(
@@ -1862,19 +1786,7 @@ log(JSON.stringify({ res, ev }));"#,
             if let AgentEvent::QuestionRequested { id, questions } = e {
                 // Let JS enter `await wait(...)` before delivering the answer.
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                h.answer_question(
-                    &id,
-                    QuestionResponse {
-                        answers: vec![QuestionAnswer {
-                            header: Some("Auth".into()),
-                            question: questions[0].question.clone(),
-                            selected: vec!["OAuth".into()],
-                            other: None,
-                        }],
-                        cancelled: false,
-                        timed_out: false,
-                    },
-                );
+                h.answer_question(&id, answer("Auth", &questions[0].question, "OAuth"));
             } else if matches!(e, AgentEvent::TurnFinished { .. }) {
                 break;
             }
@@ -2057,4 +1969,81 @@ async fn btw_uses_cached_history_without_polluting_thread() {
     let btw_users = user_texts(&reqs[1]);
     assert!(btw_users.iter().any(|t| t.contains("Explain emerald widgets")));
     assert!(btw_users.iter().any(|t| t.contains("why emerald?")));
+}
+
+#[tokio::test]
+async fn retry_after_stalled_request_delivers_queued_user_steer() {
+    use chicken_core::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StallOnceModel {
+        calls: AtomicUsize,
+        handle: std::sync::Mutex<Option<chicken_core::engine::EngineHandle>>,
+        seen_second: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for StallOnceModel {
+        async fn stream_turn(
+            &self,
+            _cfg: &RequestConfig,
+            history: &[HistoryItem],
+            tx: tokio::sync::mpsc::UnboundedSender<WireEvent>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> anyhow::Result<TurnOutput> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Simulate a user queuing a steer while the first request stalls before output.
+                if let Some(h) = self.handle.lock().unwrap().as_ref() {
+                    assert!(h.steer("prioritize the bug fix"));
+                }
+                anyhow::bail!("WebSocket stalled (no pong after 10s)");
+            }
+            *self.seen_second.lock().unwrap() = user_texts(history);
+            let _ = tx.send(WireEvent::TextDelta {
+                item_id: "m1".into(),
+                phase: Some("final_answer".into()),
+                delta: "Got your steer.".into(),
+            });
+            let _ = tx.send(WireEvent::TextDone {
+                item_id: "m1".into(),
+                phase: Some("final_answer".into()),
+                full: "Got your steer.".into(),
+            });
+            Ok(TurnOutput {
+                items: vec![HistoryItem::AssistantMessage {
+                    id: Some("m1".into()),
+                    phase: Some("final_answer".into()),
+                    text: "Got your steer.".into(),
+                }],
+                ..Default::default()
+            })
+        }
+
+        fn fork(&self) -> Arc<dyn ModelClient> {
+            unreachable!()
+        }
+    }
+
+    let (_d, dir) = tmp();
+    let model = Arc::new(StallOnceModel {
+        calls: AtomicUsize::new(0),
+        handle: std::sync::Mutex::new(None),
+        seen_second: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut opts = EngineOptions::new(dir.clone(), model.clone());
+    opts.home = dir.with_file_name("state");
+    opts.connect_mcp = false;
+    opts.tool_mode = ToolMode::Hybrid;
+    let (mut eng, handle, _ev) = Engine::new(opts).await.unwrap();
+    *model.handle.lock().unwrap() = Some(handle);
+
+    let report = eng.run_turn("start work", vec![]).await.unwrap();
+    assert_eq!(report.final_text, "Got your steer.");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    let seen = model.seen_second.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|t| t.contains("prioritize the bug fix")),
+        "queued steer must be injected before retrying: {seen:?}"
+    );
 }

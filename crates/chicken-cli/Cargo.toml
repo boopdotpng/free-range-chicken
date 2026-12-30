@@ -31,6 +31,7 @@ libc = "0.2"
 ratatui.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+similar = "2.7"
 tempfile = "3"
 tokio.workspace = true
 unicode-segmentation.workspace = true
@@ -39,6 +40,7 @@ unicode-width.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal.workspace = true
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSImageRep", "NSBitmapImageRep"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSUserDefaults"] }
 
 [dev-dependencies]

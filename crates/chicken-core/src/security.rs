@@ -105,25 +105,50 @@ pub fn protected_entries(home: &Path, chicken_home: &Path) -> Vec<ProtectedEntry
     entries
 }
 
+/// Lexically normalize `.` and `..` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+            Component::RootDir | Component::Prefix(_) => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolve symlinks as far as possible: canonicalizes the path itself if it exists, or the
-/// nearest existing ancestor and re-appends the remaining components.
+/// nearest existing ancestor and re-appends the remaining components (lexically normalizing
+/// any `.` / `..` components so non-existent intermediate directories followed by `..` cannot
+/// bypass prefix checks).
 pub fn resolve_canonical(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
+    let normalized = normalize_lexical(path);
+    if let Ok(c) = std::fs::canonicalize(&normalized) {
+        return c;
+    }
     let mut tail = Vec::new();
-    let mut cur = path;
+    let mut cur = normalized.as_path();
     loop {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         } else {
-            return path.to_path_buf();
+            return normalized;
         }
         let Some(parent) = cur.parent() else {
-            return path.to_path_buf();
+            return normalized;
         };
         if parent.as_os_str().is_empty() {
-            return path.to_path_buf();
+            return normalized;
         }
         if let Ok(mut base) = std::fs::canonicalize(parent) {
             for comp in tail.into_iter().rev() {
@@ -664,6 +689,17 @@ mod tests {
                 "symlink to protected file must be caught"
             );
         }
+        // Non-existent intermediate directory + `..` must not bypass the fence.
+        let traversal = home.join("nonexistent_dir/../.ssh/authorized_keys");
+        assert!(
+            is_protected_path_with_home(&traversal, &home, &ch),
+            "nonexistent/../.ssh traversal must be caught"
+        );
+        let deep_traversal = home.join("a/b/../../.chicken/auth.json");
+        assert!(
+            is_protected_path_with_home(&deep_traversal, &home, &ch),
+            "nested nonexistent/../ traversal must be caught"
+        );
     }
 
     #[test]

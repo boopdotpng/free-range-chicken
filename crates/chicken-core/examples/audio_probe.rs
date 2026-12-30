@@ -12,9 +12,11 @@
 //! Prints the streamed text, or the exact error the backend returned.
 
 use base64::Engine as _;
-use chicken_core::types::{AudioAttachment, HistoryItem, ReasoningEffort, ReasoningSummaryMode};
-use chicken_core::wire::{CodexModel, ModelClient, RequestConfig, WireEvent};
-use tokio::sync::{mpsc, watch};
+use chicken_core::types::{AudioAttachment, HistoryItem, ReasoningEffort};
+use chicken_core::wire::{CodexModel, ModelClient};
+use tokio::sync::watch;
+
+mod support;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,13 +38,7 @@ async fn main() -> anyhow::Result<()> {
         HistoryItem::Developer {
             text: "You are a concise assistant.".into(),
         },
-        HistoryItem::User {
-            source: chicken_core::types::UserSource::Human,
-            text: "Describe this audio in one sentence.".into(),
-            images: vec![],
-            audio: vec![audio],
-            questions: vec![],
-        },
+        support::user("Describe this audio in one sentence.", vec![audio]),
     ];
     let mut shown = history[1].to_wire_value();
     shown["content"][1]["input_audio"]["data"] = format!("<{} bytes base64>", wav.len()).into();
@@ -51,25 +47,11 @@ async fn main() -> anyhow::Result<()> {
         serde_json::to_string_pretty(&shown)?
     );
 
-    let cfg = RequestConfig {
-        model: chicken_core::types::DEFAULT_MODEL.into(),
-        effort: ReasoningEffort::Low,
-        summary_mode: ReasoningSummaryMode::Off,
-        fast_tier: false,
-        session_id: uuid::Uuid::now_v7().to_string(),
-        tools: vec![],
-    };
+    let cfg = support::config(ReasoningEffort::Low);
     let model = CodexModel::new(reqwest::Client::new());
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, printer) = support::text_stream(true);
     let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let printer = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if let WireEvent::TextDelta { delta, .. } = ev {
-                print!("{delta}");
-            }
-        }
-        println!();
-    });
+
     let result = model.stream_turn(&cfg, &history, tx, cancel_rx).await;
     let _ = printer.await;
     match result {

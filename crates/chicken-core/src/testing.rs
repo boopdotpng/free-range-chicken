@@ -55,6 +55,7 @@ pub fn edit(patch: &str) -> Step {
     }
 }
 
+#[derive(Default)]
 struct Inner {
     /// Each response may be routed: it only answers a conversation whose first user message
     /// contains the key (how tests tell concurrent subagents apart).
@@ -75,31 +76,17 @@ pub struct ScriptedModel {
 
 impl ScriptedModel {
     pub fn new(responses: Vec<Vec<Step>>) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                responses: std::sync::Mutex::new(responses.into_iter().map(|r| (None, r)).collect()),
-                requests: std::sync::Mutex::new(Vec::new()),
-                seq: AtomicU64::new(1),
-                token_delay: Duration::from_millis(0),
-                compactions: std::sync::Mutex::new(Vec::new()),
-                compaction_delay_ms: AtomicU64::new(0),
-            }),
-        }
+        Self::with_token_delay(responses, Duration::ZERO)
     }
 
     /// Stream prose and tool inputs in small chunks with this delay between them (for UI work).
     pub fn with_token_delay(responses: Vec<Vec<Step>>, delay: Duration) -> Self {
-        let m = Self::new(responses);
         Self {
             inner: Arc::new(Inner {
-                responses: std::sync::Mutex::new(std::mem::take(
-                    &mut *m.inner.responses.lock().unwrap(),
-                )),
-                requests: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Mutex::new(responses.into_iter().map(|r| (None, r)).collect()),
                 seq: AtomicU64::new(1),
                 token_delay: delay,
-                compactions: std::sync::Mutex::new(Vec::new()),
-                compaction_delay_ms: AtomicU64::new(0),
+                ..Default::default()
             }),
         }
     }
@@ -139,10 +126,6 @@ impl ScriptedModel {
     }
 }
 
-fn is_cancelled(rx: &watch::Receiver<bool>) -> bool {
-    *rx.borrow()
-}
-
 #[async_trait::async_trait]
 impl ModelClient for ScriptedModel {
     async fn stream_turn(
@@ -167,11 +150,9 @@ impl ModelClient for ScriptedModel {
             };
             let usage = TokenUsage { output_tokens: 100, ..Default::default() };
             return Ok(TurnOutput {
-                response_id: None,
                 items: vec![item],
                 usage,
-                cache_drop_warning: None,
-                cancelled: false,
+                ..Default::default()
             });
         }
         self.inner.requests.lock().unwrap().push(history.to_vec());
@@ -179,7 +160,7 @@ impl ModelClient for ScriptedModel {
             HistoryItem::User { source, text, .. }
                 if *source != crate::types::UserSource::Context =>
             {
-                Some(text.clone())
+                Some(text.as_str())
             }
             _ => None,
         });
@@ -187,7 +168,7 @@ impl ModelClient for ScriptedModel {
             let mut queue = self.inner.responses.lock().unwrap();
             let pos = queue.iter().position(|(key, _)| match key {
                 None => true,
-                Some(k) => first_user.as_deref().is_some_and(|t| t.contains(k.as_str())),
+                Some(k) => first_user.is_some_and(|t| t.contains(k.as_str())),
             });
             pos.and_then(|p| queue.remove(p)).map(|(_, r)| r)
         }
@@ -196,7 +177,7 @@ impl ModelClient for ScriptedModel {
         let mut items = Vec::new();
         let mut steps = steps.into_iter();
         while let Some(step) = steps.next() {
-            if is_cancelled(&cancel_rx) {
+            if *cancel_rx.borrow() {
                 return Ok(TurnOutput::cancelled(items));
             }
             match step {
@@ -237,28 +218,22 @@ impl ModelClient for ScriptedModel {
                         .as_slice()
                         .iter()
                         .any(|step| matches!(step, Step::Call { .. } | Step::Custom { .. }));
-                    let phase = Some(
-                        if has_tool {
-                            "commentary"
-                        } else {
-                            "final_answer"
-                        }
-                        .to_string(),
-                    );
-                    let chunks: Vec<String> = if self.inner.token_delay.is_zero() {
-                        vec![s.clone()]
-                    } else {
-                        s.split_inclusive(' ').map(str::to_string).collect()
-                    };
-                    for c in chunks {
+                    let phase = Some(if has_tool { "commentary" } else { "final_answer" }.to_owned());
+                    let delta = |chunk: &str| {
                         let _ = event_tx.send(WireEvent::TextDelta {
                             item_id: id.clone(),
                             phase: phase.clone(),
-                            delta: c,
+                            delta: chunk.to_owned(),
                         });
-                        if !self.inner.token_delay.is_zero() {
+                    };
+                    let delay = self.inner.token_delay;
+                    if delay.is_zero() {
+                        delta(&s);
+                    } else {
+                        for chunk in s.split_inclusive(' ') {
+                            delta(chunk);
                             tokio::select! {
-                                _ = tokio::time::sleep(self.inner.token_delay) => {}
+                                _ = tokio::time::sleep(delay) => {}
                                 _ = crate::wire::wait_cancelled(cancel_rx.clone()) => return Ok(TurnOutput::cancelled(items)),
                             }
                         }
@@ -347,11 +322,9 @@ impl ModelClient for ScriptedModel {
             cache_drop_warning: None,
         });
         Ok(TurnOutput {
-            response_id: None,
             items,
             usage,
-            cache_drop_warning: None,
-            cancelled: false,
+            ..Default::default()
         })
     }
 

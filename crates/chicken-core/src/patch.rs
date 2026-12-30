@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -135,7 +135,7 @@ enum PatchOp {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct UpdateHunk {
     /// `@@ <text>` lines before the hunk, outermost first; each is searched after the previous.
     headers: Vec<String>,
@@ -215,12 +215,10 @@ pub fn patch_paths(cwd: &Path, patch_text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for op in ops {
         match op {
-            PatchOp::Add { path, .. } | PatchOp::Delete { path } => {
-                out.push(resolve_path(cwd, &path))
-            }
+            PatchOp::Add { path, .. } | PatchOp::Delete { path } => out.push(cwd.join(path)),
             PatchOp::Update { path, move_to, .. } => {
-                out.push(resolve_path(cwd, &path));
-                out.extend(move_to.map(|m| resolve_path(cwd, &m)));
+                out.push(cwd.join(path));
+                out.extend(move_to.map(|m| cwd.join(m)));
             }
         }
     }
@@ -419,7 +417,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
     for op in ops {
         match op {
             PatchOp::Add { path, lines } => {
-                let abs = resolve_path(cwd, &path);
+                let abs = cwd.join(&path);
                 if exists(&abs) && !freed.remove(&abs) {
                     return Err(perr(
                         format!("Cannot add {path}: it already exists."),
@@ -439,7 +437,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 });
             }
             PatchOp::Delete { path } => {
-                let abs = resolve_path(cwd, &path);
+                let abs = cwd.join(&path);
                 let original = fs::read_to_string(&abs)
                     .with_context(|| format!("cannot delete missing file '{path}'"))?;
                 freed.insert(abs.clone());
@@ -454,7 +452,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 move_to,
                 hunks,
             } => {
-                let abs = resolve_path(cwd, &path);
+                let abs = cwd.join(&path);
                 let original = fs::read_to_string(&abs)
                     .with_context(|| format!("cannot read file to update: '{path}'"))?;
                 if hunks.is_empty() && move_to.is_none() {
@@ -466,7 +464,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 let applied = compute_update(&original, &hunks, &path)?;
                 let dest = match move_to {
                     Some(d) => {
-                        let dabs = resolve_path(cwd, &d);
+                        let dabs = cwd.join(&d);
                         if dabs != abs {
                             if exists(&dabs) && !freed.remove(&dabs) {
                                 return Err(perr(
@@ -609,11 +607,6 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
     Ok(deltas)
 }
 
-fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
-    let pb = PathBuf::from(p);
-    if pb.is_absolute() { pb } else { cwd.join(pb) }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Parsing.
 
@@ -632,120 +625,73 @@ fn header_text(line: &str) -> Option<String> {
 }
 
 fn parse_patch(text: &str) -> Result<Vec<PatchOp>> {
-    let raw_lines: Vec<&str> = text.lines().collect();
-    let start = raw_lines
-        .iter()
-        .position(|l| l.trim() == "*** Begin Patch")
-        .ok_or_else(|| anyhow!("missing '*** Begin Patch' header"))?;
-    let mut i = start + 1;
+    let mut input = text.lines().peekable();
+    if !input.any(|l| l.trim() == "*** Begin Patch") {
+        bail!("missing '*** Begin Patch' header");
+    }
     let mut ops = Vec::new();
-
-    while i < raw_lines.len() {
-        let line = raw_lines[i];
+    while let Some(line) = input.next() {
         if line.trim() == "*** End Patch" {
-            break;
+            return Ok(ops);
         }
         if let Some(path) = line.strip_prefix("*** Add File: ") {
-            let path = path.trim().to_string();
-            i += 1;
             let mut lines = Vec::new();
-            while i < raw_lines.len() && !raw_lines[i].starts_with("*** ") {
-                if let Some(rest) = raw_lines[i].strip_prefix('+') {
-                    lines.push(rest.to_string());
-                } else {
-                    lines.push(raw_lines[i].to_string());
-                }
-                i += 1;
+            while let Some(l) = input.next_if(|l| !l.starts_with("*** ")) {
+                lines.push(l.strip_prefix('+').unwrap_or(l).to_owned());
             }
-            ops.push(PatchOp::Add { path, lines });
+            ops.push(PatchOp::Add {
+                path: path.trim().to_owned(),
+                lines,
+            });
         } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
             ops.push(PatchOp::Delete {
-                path: path.trim().to_string(),
+                path: path.trim().to_owned(),
             });
-            i += 1;
         } else if let Some(path) = line.strip_prefix("*** Update File: ") {
-            let path = path.trim().to_string();
-            i += 1;
-            let mut move_to = None;
-            if i < raw_lines.len() {
-                if let Some(dest) = raw_lines[i].strip_prefix("*** Move to: ") {
-                    move_to = Some(dest.trim().to_string());
-                    i += 1;
-                }
-            }
+            const MOVE: &str = "*** Move to: ";
+            let move_to = input
+                .next_if(|l| l.starts_with(MOVE))
+                .map(|l| l[MOVE.len()..].trim().to_owned());
             let mut hunks = Vec::new();
-            let mut cur_headers: Vec<String> = Vec::new();
-            let mut cur_lines: Vec<(char, String)> = Vec::new();
-
-            while i < raw_lines.len() {
-                let l = raw_lines[i];
-                if l.starts_with("*** Begin Patch")
-                    || l.starts_with("*** End Patch")
-                    || l.starts_with("*** Add File: ")
-                    || l.starts_with("*** Delete File: ")
-                    || l.starts_with("*** Update File: ")
-                {
-                    break;
-                }
+            let mut hunk = UpdateHunk::default();
+            while let Some(l) = input.next_if(|l| {
+                !l.starts_with("*** Begin Patch")
+                    && !l.starts_with("*** End Patch")
+                    && !l.starts_with("*** Add File: ")
+                    && !l.starts_with("*** Delete File: ")
+                    && !l.starts_with("*** Update File: ")
+            }) {
                 if l.trim_end() == "*** End of File" {
                     // Anchors the hunk it closes; anything after it starts a new hunk.
-                    if !cur_lines.is_empty() || !cur_headers.is_empty() {
-                        hunks.push(UpdateHunk {
-                            headers: std::mem::take(&mut cur_headers),
-                            lines: std::mem::take(&mut cur_lines),
-                            is_eof: true,
-                        });
+                    if !hunk.lines.is_empty() || !hunk.headers.is_empty() {
+                        hunk.is_eof = true;
+                        hunks.push(std::mem::take(&mut hunk));
                     }
-                    i += 1;
-                    continue;
-                }
-                if l == "@@" || l.starts_with("@@ ") {
-                    if !cur_lines.is_empty() {
-                        hunks.push(UpdateHunk {
-                            headers: std::mem::take(&mut cur_headers),
-                            lines: std::mem::take(&mut cur_lines),
-                            is_eof: false,
-                        });
+                } else if l == "@@" || l.starts_with("@@ ") {
+                    if !hunk.lines.is_empty() {
+                        hunks.push(std::mem::take(&mut hunk));
                     }
                     // Consecutive `@@` lines nest (e.g. `@@ class A` then `@@ def f`).
-                    cur_headers.extend(header_text(l));
-                    i += 1;
-                    continue;
-                }
-                if let Some(rest) = l.strip_prefix('+') {
-                    cur_lines.push(('+', rest.to_string()));
-                } else if let Some(rest) = l.strip_prefix('-') {
-                    cur_lines.push(('-', rest.to_string()));
-                } else if let Some(rest) = l.strip_prefix(' ') {
-                    cur_lines.push((' ', rest.to_string()));
-                } else if l.is_empty() {
-                    cur_lines.push((' ', String::new()));
+                    hunk.headers.extend(header_text(l));
                 } else {
-                    cur_lines.push((' ', l.to_string()));
+                    let entry = match l.chars().next() {
+                        Some(prefix @ ('+' | '-' | ' ')) => (prefix, l[1..].to_owned()),
+                        _ => (' ', l.to_owned()),
+                    };
+                    hunk.lines.push(entry);
                 }
-                i += 1;
             }
-            if !cur_lines.is_empty() {
-                hunks.push(UpdateHunk {
-                    headers: cur_headers,
-                    lines: cur_lines,
-                    is_eof: false,
-                });
+            if !hunk.lines.is_empty() {
+                hunks.push(hunk);
             }
             ops.push(PatchOp::Update {
-                path,
+                path: path.trim().to_owned(),
                 move_to,
                 hunks,
             });
-        } else {
-            i += 1;
         }
     }
-
-    if i == raw_lines.len() {
-        bail!("missing '*** End Patch' footer");
-    }
-    Ok(ops)
+    bail!("missing '*** End Patch' footer")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1314,8 +1260,12 @@ fn fast_syntax_check(path: &Path, content: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn patch(body: &str) -> String {
-        format!("*** Begin Patch\n{body}*** End Patch\n")
+    fn apply_body(dir: &Path, body: &str) -> Result<Vec<FileDelta>> {
+        apply_patch_atomic(dir, &format!("*** Begin Patch\n{body}*** End Patch\n"))
+    }
+
+    fn update(dir: &Path, name: &str, hunks: &str) -> Result<Vec<FileDelta>> {
+        apply_body(dir, &format!("*** Update File: {name}\n{hunks}"))
     }
 
     fn setup(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -1332,9 +1282,20 @@ mod tests {
         fs::read_to_string(dir.join(name)).unwrap()
     }
 
-    fn with_hook<T>(hook: impl FnMut(&Path) + 'static, f: impl FnOnce() -> T) -> T {
+    fn race(
+        dir: &Path,
+        name: &str,
+        replacement: &'static str,
+        patch: &str,
+    ) -> Result<Vec<FileDelta>> {
+        let target = dir.join(name);
+        let hook = move |p: &Path| {
+            if p == target {
+                fs::write(p, replacement).unwrap();
+            }
+        };
         BEFORE_COMMIT.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-        let out = f();
+        let out = apply_body(dir, patch);
         BEFORE_COMMIT.with(|h| *h.borrow_mut() = None);
         out
     }
@@ -1345,9 +1306,10 @@ mod tests {
     #[test]
     fn ambiguous_hunk_fails_with_locations() {
         let root = setup(&[("src/example.rs", TWO_FNS)]);
-        let err = apply_patch_atomic(
+        let err = update(
             root.path(),
-            &patch("*** Update File: src/example.rs\n@@\n-    return false;\n+    return true;\n"),
+            "src/example.rs",
+            "@@\n-    return false;\n+    return true;\n",
         )
         .unwrap_err();
         assert_eq!(
@@ -1360,11 +1322,7 @@ mod tests {
     #[test]
     fn ambiguity_is_atomic_across_files() {
         let root = setup(&[("a.rs", "one\n"), ("b.rs", TWO_FNS)]);
-        let err = apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: a.rs\n-one\n+ONE\n*** Update File: b.rs\n-    return false;\n+    x\n"),
-        )
-        .unwrap_err();
+        let err = apply_body(root.path(), "*** Update File: a.rs\n-one\n+ONE\n*** Update File: b.rs\n-    return false;\n+    x\n").unwrap_err();
         assert!(
             err.to_string().starts_with("Ambiguous hunk #1 in b.rs"),
             "{err}"
@@ -1375,11 +1333,10 @@ mod tests {
     #[test]
     fn context_header_disambiguates_duplicates() {
         let root = setup(&[("x.rs", TWO_FNS)]);
-        apply_patch_atomic(
+        update(
             root.path(),
-            &patch(
-                "*** Update File: x.rs\n@@ fn second() {\n-    return false;\n+    return true;\n",
-            ),
+            "x.rs",
+            "@@ fn second() {\n-    return false;\n+    return true;\n",
         )
         .unwrap();
         assert_eq!(
@@ -1394,11 +1351,7 @@ mod tests {
     #[test]
     fn earlier_hunk_disambiguates_later_duplicates() {
         let root = setup(&[("x.rs", TWO_FNS)]);
-        apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: x.rs\n@@\n fn first() {\n-    return false;\n+    return 1;\n@@\n-    return false;\n+    return 2;\n"),
-        )
-        .unwrap();
+        update(root.path(), "x.rs", "@@\n fn first() {\n-    return false;\n+    return 1;\n@@\n-    return false;\n+    return 2;\n").unwrap();
         assert_eq!(
             read(root.path(), "x.rs"),
             "fn first() {\n    return 1;\n}\n\nfn second() {\n    return 2;\n}\n"
@@ -1415,11 +1368,8 @@ mod tests {
             ("blank_end", "same\nmiddle\nsame\n\n"),
         ] {
             fs::write(dir.join(name), body).unwrap();
-            let patch = format!(
-                "*** Begin Patch\n*** Update File: {name}\n@@\n-same\n+changed\n*** End of File\n*** End Patch\n"
-            );
-            apply_patch_atomic(dir, &patch).unwrap();
-            let got = fs::read_to_string(dir.join(name)).unwrap();
+            update(dir, name, "@@\n-same\n+changed\n*** End of File\n").unwrap();
+            let got = read(dir, name);
             assert_eq!(
                 got,
                 body.replacen("same", "SAME", 1)
@@ -1441,20 +1391,13 @@ mod tests {
                 .starts_with("Ambiguous hunk #1 in plain: 2 matches."),
             "{err}"
         );
-        assert_eq!(
-            fs::read_to_string(dir.join("plain")).unwrap(),
-            "same\nmiddle\nsame\n"
-        );
+        assert_eq!(read(dir, "plain"), "same\nmiddle\nsame\n");
     }
 
     #[test]
     fn end_of_file_anchor_mismatch_is_an_error() {
         let root = setup(&[("f.txt", "alpha\nbeta\ngamma\n")]);
-        let err = apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: f.txt\n@@\n-beta\n+BETA\n*** End of File\n"),
-        )
-        .unwrap_err();
+        let err = update(root.path(), "f.txt", "@@\n-beta\n+BETA\n*** End of File\n").unwrap_err();
         assert_eq!(
             err.to_string(),
             "Hunk #1 in f.txt is marked *** End of File, but the file does not end with its lines (they appear at line 2).\nThe file ends with:\n  2 | beta\n  3 | gamma\nNo files changed. Remove *** End of File if the change is not at the end, or match the file's last lines."
@@ -1465,11 +1408,10 @@ mod tests {
     #[test]
     fn unknown_context_header_is_an_error() {
         let root = setup(&[("x.rs", TWO_FNS)]);
-        let err = apply_patch_atomic(
+        let err = update(
             root.path(),
-            &patch(
-                "*** Update File: x.rs\n@@ fn third() {\n-    return false;\n+    return true;\n",
-            ),
+            "x.rs",
+            "@@ fn third() {\n-    return false;\n+    return true;\n",
         )
         .unwrap_err();
         assert_eq!(
@@ -1483,11 +1425,7 @@ mod tests {
         let body = "x = 1\nmarker\ny = 2\n";
         let root = setup(&[("a.py", body)]);
         // The only `x = 1` is above the header: not found, even though it exists in the file.
-        let err = apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: a.py\n@@ marker\n-x = 1\n+x = 9\n"),
-        )
-        .unwrap_err();
+        let err = update(root.path(), "a.py", "@@ marker\n-x = 1\n+x = 9\n").unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("Hunk #1 in a.py did not match the file."),
@@ -1495,7 +1433,12 @@ mod tests {
         );
         // Header text may be a substring of the line; a unified-diff range keeps its context.
         let root = setup(&[("b.rs", TWO_FNS)]);
-        apply_patch_atomic(root.path(), &patch("*** Update File: b.rs\n@@ -5,3 +5,3 @@ fn second\n-    return false;\n+    return true;\n")).unwrap();
+        update(
+            root.path(),
+            "b.rs",
+            "@@ -5,3 +5,3 @@ fn second\n-    return false;\n+    return true;\n",
+        )
+        .unwrap();
         assert!(read(root.path(), "b.rs").ends_with("fn second() {\n    return true;\n}\n"));
     }
 
@@ -1503,7 +1446,12 @@ mod tests {
     fn nested_context_headers() {
         let body = "class A:\n    def f(self):\n        return 0\n\nclass B:\n    def f(self):\n        return 0\n";
         let root = setup(&[("m.py", body)]);
-        apply_patch_atomic(root.path(), &patch("*** Update File: m.py\n@@ class B:\n@@     def f(self):\n-        return 0\n+        return 1\n")).unwrap();
+        update(
+            root.path(),
+            "m.py",
+            "@@ class B:\n@@     def f(self):\n-        return 0\n+        return 1\n",
+        )
+        .unwrap();
         assert!(
             read(root.path(), "m.py").ends_with("class B:\n    def f(self):\n        return 1\n")
         );
@@ -1515,11 +1463,7 @@ mod tests {
     #[test]
     fn insertion_after_header() {
         let root = setup(&[("c.py", "import os\n\ndef main():\n    pass\n")]);
-        apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: c.py\n@@ def main():\n+    print('hi')\n"),
-        )
-        .unwrap();
+        update(root.path(), "c.py", "@@ def main():\n+    print('hi')\n").unwrap();
         assert_eq!(
             read(root.path(), "c.py"),
             "import os\n\ndef main():\n    print('hi')\n    pass\n"
@@ -1529,9 +1473,9 @@ mod tests {
     #[test]
     fn crlf_and_missing_trailing_newline_are_preserved() {
         let root = setup(&[("w.txt", "a\r\nb\r\nc\r\n"), ("n.txt", "a\nb\nc")]);
-        apply_patch_atomic(
+        apply_body(
             root.path(),
-            &patch("*** Update File: w.txt\n a\n-b\n+B\n c\n*** Update File: n.txt\n b\n-c\n+C\n"),
+            "*** Update File: w.txt\n a\n-b\n+B\n c\n*** Update File: n.txt\n b\n-c\n+C\n",
         )
         .unwrap();
         assert_eq!(read(root.path(), "w.txt"), "a\r\nB\r\nc\r\n");
@@ -1544,9 +1488,10 @@ mod tests {
             "class Svc:\n    def run(self):\n        if ready:\n            go()\n        done()\n";
         let root = setup(&[("svc.py", body)]);
         // The model wrote the block with its indentation stripped by 8 spaces.
-        let deltas = apply_patch_atomic(
+        let deltas = update(
             root.path(),
-            &patch("*** Update File: svc.py\n if ready:\n-    go()\n+    for i in range(3):\n+        go(i)\n done()\n"),
+            "svc.py",
+            " if ready:\n-    go()\n+    for i in range(3):\n+        go(i)\n done()\n",
         )
         .unwrap();
         assert_eq!(
@@ -1564,26 +1509,18 @@ mod tests {
     fn inconsistent_drift_keeps_replacement_verbatim_and_context_original() {
         // Trailing spaces in the file survive on context lines; replacement is taken as written.
         let root = setup(&[("t.txt", "keep   \nold\n")]);
-        apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: t.txt\n keep\n-old\n+new\n"),
-        )
-        .unwrap();
+        update(root.path(), "t.txt", " keep\n-old\n+new\n").unwrap();
         assert_eq!(read(root.path(), "t.txt"), "keep   \nnew\n");
         // Relative indentation differs between file and patch: no shift is applied.
         let root = setup(&[("u.py", "  a\n      b\n")]);
-        apply_patch_atomic(root.path(), &patch("*** Update File: u.py\n a\n- b\n+ c\n")).unwrap();
+        update(root.path(), "u.py", " a\n- b\n+ c\n").unwrap();
         assert_eq!(read(root.path(), "u.py"), "  a\n c\n");
     }
 
     #[test]
     fn fuzzy_match_must_be_unique() {
         let root = setup(&[("d.py", "def a():\n    x = 1\n\ndef b():\n        x = 1\n")]);
-        let err = apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: d.py\n-  x = 1\n+  x = 2\n"),
-        )
-        .unwrap_err();
+        let err = update(root.path(), "d.py", "-  x = 1\n+  x = 2\n").unwrap_err();
         assert!(err.to_string().starts_with("Ambiguous hunk #1 in d.py: 2 matches.\n  2 |     x = 1  (in def a)\n  5 |         x = 1  (in def b)"), "{err}");
     }
 
@@ -1592,19 +1529,16 @@ mod tests {
         let body = "1\n2\n3\n4\n5\n";
         let root = setup(&[("o.txt", body)]);
         // Second hunk reuses the first one's trailing context.
-        apply_patch_atomic(
+        update(
             root.path(),
-            &patch("*** Update File: o.txt\n@@\n 1\n-2\n+two\n 3\n@@\n 3\n-4\n+four\n 5\n"),
+            "o.txt",
+            "@@\n 1\n-2\n+two\n 3\n@@\n 3\n-4\n+four\n 5\n",
         )
         .unwrap();
         assert_eq!(read(root.path(), "o.txt"), "1\ntwo\n3\nfour\n5\n");
         // Second hunk wants a line the first one removed: precise failure, nothing written.
         let root = setup(&[("o.txt", body)]);
-        let err = apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: o.txt\n@@\n-2\n+two\n@@\n-2\n-3\n+x\n"),
-        )
-        .unwrap_err();
+        let err = update(root.path(), "o.txt", "@@\n-2\n+two\n@@\n-2\n-3\n+x\n").unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.starts_with("Hunk #2 in o.txt did not match the file.\nExpected these lines"),
@@ -1620,11 +1554,7 @@ mod tests {
     #[test]
     fn out_of_order_hunk_needs_a_unique_match() {
         let root = setup(&[("q.txt", "a\nb\nc\nd\n")]);
-        apply_patch_atomic(
-            root.path(),
-            &patch("*** Update File: q.txt\n@@\n-c\n+C\n@@\n-a\n+A\n"),
-        )
-        .unwrap();
+        update(root.path(), "q.txt", "@@\n-c\n+C\n@@\n-a\n+A\n").unwrap();
         assert_eq!(read(root.path(), "q.txt"), "A\nb\nC\nd\n");
     }
 
@@ -1636,11 +1566,7 @@ mod tests {
             ("taken.rs", "x\n"),
         ]);
         let dir = root.path();
-        let deltas = apply_patch_atomic(
-            dir,
-            &patch("*** Add File: new/n.txt\n+hello\n*** Delete File: gone.txt\n*** Update File: old.rs\n*** Move to: moved/m.rs\n-fn a() {}\n+fn b() {}\n"),
-        )
-        .unwrap();
+        let deltas = apply_body(dir, "*** Add File: new/n.txt\n+hello\n*** Delete File: gone.txt\n*** Update File: old.rs\n*** Move to: moved/m.rs\n-fn a() {}\n+fn b() {}\n").unwrap();
         assert_eq!(read(dir, "new/n.txt"), "hello\n");
         assert!(!dir.join("gone.txt").exists() && !dir.join("old.rs").exists());
         assert_eq!(read(dir, "moved/m.rs"), "fn b() {}\n");
@@ -1649,34 +1575,26 @@ mod tests {
             "added new/n.txt (+1 -0)\ndeleted gone.txt (+0 -1)\nmoved old.rs → moved/m.rs (+1 -1) · 1 hunk\n  1 | fn b() {}"
         );
         // Adding over an existing file or moving onto one is refused up front.
-        let err = apply_patch_atomic(dir, &patch("*** Add File: taken.rs\n+y\n")).unwrap_err();
+        let err = apply_body(dir, "*** Add File: taken.rs\n+y\n").unwrap_err();
         assert_eq!(
             err.to_string(),
             "Cannot add taken.rs: it already exists.\nNo files changed. Use *** Update File: taken.rs to change it."
         );
-        let err = apply_patch_atomic(
-            dir,
-            &patch("*** Update File: moved/m.rs\n*** Move to: taken.rs\n"),
-        )
-        .unwrap_err();
+        let err = update(dir, "moved/m.rs", "*** Move to: taken.rs\n").unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("Cannot move moved/m.rs to taken.rs: taken.rs already exists."),
             "{err}"
         );
         // ...unless the same patch deletes it first.
-        apply_patch_atomic(
+        apply_body(
             dir,
-            &patch("*** Delete File: taken.rs\n*** Add File: taken.rs\n+z\n"),
+            "*** Delete File: taken.rs\n*** Add File: taken.rs\n+z\n",
         )
         .unwrap();
         assert_eq!(read(dir, "taken.rs"), "z\n");
         // A pure rename.
-        let deltas = apply_patch_atomic(
-            dir,
-            &patch("*** Update File: taken.rs\n*** Move to: t2.rs\n"),
-        )
-        .unwrap();
+        let deltas = update(dir, "taken.rs", "*** Move to: t2.rs\n").unwrap();
         assert_eq!(render_receipt(&deltas), "moved taken.rs → t2.rs");
         assert_eq!(read(dir, "t2.rs"), "z\n");
     }
@@ -1686,38 +1604,14 @@ mod tests {
         let body = "a\nb\nc\nd\n";
         // Someone appends between our read and commit; the hunk still applies to the new text.
         let root = setup(&[("s.txt", body)]);
-        let dir = root.path().to_owned();
-        let target = dir.join("s.txt");
-        with_hook(
-            move |p| {
-                if p == target {
-                    fs::write(p, "a\nb\nc\nd\ne\n").unwrap()
-                }
-            },
-            || apply_patch_atomic(&dir, &patch("*** Update File: s.txt\n a\n-b\n+B\n")).unwrap(),
-        );
+        let patch = "*** Update File: s.txt\n a\n-b\n+B\n";
+        race(root.path(), "s.txt", "a\nb\nc\nd\ne\n", patch).unwrap();
         assert_eq!(read(root.path(), "s.txt"), "a\nB\nc\nd\ne\n");
 
         // Someone rewrites the lines we target: fail, keep their version, roll back other files.
         let root = setup(&[("s.txt", body), ("other.txt", "1\n")]);
-        let dir = root.path().to_owned();
-        let target = dir.join("s.txt");
-        let err = with_hook(
-            move |p| {
-                if p == target {
-                    fs::write(p, "a\nXX\nc\nd\n").unwrap()
-                }
-            },
-            || {
-                apply_patch_atomic(
-                    &dir,
-                    &patch(
-                        "*** Update File: other.txt\n-1\n+2\n*** Update File: s.txt\n a\n-b\n+B\n",
-                    ),
-                )
-                .unwrap_err()
-            },
-        );
+        let patch = format!("*** Update File: other.txt\n-1\n+2\n{patch}");
+        let err = race(root.path(), "s.txt", "a\nXX\nc\nd\n", &patch).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.starts_with("s.txt changed on disk since the patch was read (another edit or command wrote to it), and the patch no longer applies:\nHunk #1 in s.txt did not match the file."),
@@ -1756,11 +1650,10 @@ mod tests {
     fn receipt_shows_landed_lines_per_hunk() {
         let body: String = (1..=30).map(|i| format!("l{i}\n")).collect();
         let root = setup(&[("r.txt", &body)]);
-        let deltas = apply_patch_atomic(
+        let deltas = update(
             root.path(),
-            &patch(
-                "*** Update File: r.txt\n@@\n l3\n-l4\n+four\n+four-b\n l5\n@@\n l20\n-l21\n l22\n",
-            ),
+            "r.txt",
+            "@@\n l3\n-l4\n+four\n+four-b\n l5\n@@\n l20\n-l21\n l22\n",
         )
         .unwrap();
         assert_eq!(
@@ -1776,11 +1669,7 @@ mod tests {
         let hunks: String = (0..12)
             .map(|k| format!("@@\n-l{}\n+L{}\n", 10 + 30 * k, 10 + 30 * k))
             .collect();
-        let deltas = apply_patch_atomic(
-            root.path(),
-            &patch(&format!("*** Update File: big.txt\n{hunks}")),
-        )
-        .unwrap();
+        let deltas = update(root.path(), "big.txt", &hunks).unwrap();
         let receipt = render_receipt(&deltas);
         let lines: Vec<&str> = receipt.lines().collect();
         assert_eq!(lines[0], "updated big.txt (+12 -12) · 12 hunks");
@@ -1796,11 +1685,7 @@ mod tests {
         // Long added runs are elided in the middle.
         let root = setup(&[("g.txt", "a\nz\n")]);
         let add: String = (0..30).map(|i| format!("+n{i}\n")).collect();
-        let deltas = apply_patch_atomic(
-            root.path(),
-            &patch(&format!("*** Update File: g.txt\n a\n{add} z\n")),
-        )
-        .unwrap();
+        let deltas = update(root.path(), "g.txt", &format!(" a\n{add} z\n")).unwrap();
         let r = render_receipt(&deltas);
         assert!(r.contains("… (20 lines)"), "{r}");
         assert!(r.lines().count() <= 15, "{r}");
@@ -1808,56 +1693,36 @@ mod tests {
 
     #[test]
     fn commit_failure_restores_updates_deletes_and_adds() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().to_owned();
-        fs::write(dir.join("one"), "before\r\n").unwrap();
-        fs::write(dir.join("two"), "keep").unwrap();
-        // `late` appears only at commit time, so its Add fails after the other files were written.
-        let late = dir.join("late");
-        let patch = "*** Begin Patch\n*** Update File: one\n-before\n+after\n*** Delete File: two\n*** Add File: new\n+new\n*** Add File: late\n+oops\n*** End Patch\n";
-        let error = with_hook(
-            move |p| {
-                if p == late {
-                    fs::write(p, "untouched").unwrap()
-                }
-            },
-            || apply_patch_atomic(&dir, patch).unwrap_err(),
-        );
+        let root = setup(&[("one", "before\r\n"), ("two", "keep")]);
         let dir = root.path();
+        // `late` appears only at commit time, so its Add fails after the other files were written.
+        let patch = "*** Update File: one\n-before\n+after\n*** Delete File: two\n*** Add File: new\n+new\n*** Add File: late\n+oops\n";
+        let error = race(dir, "late", "untouched", patch).unwrap_err();
         assert!(
             error.to_string().contains("late") && error.to_string().ends_with("No files changed."),
             "{error}"
         );
-        assert_eq!(fs::read_to_string(dir.join("one")).unwrap(), "before\r\n");
-        assert_eq!(fs::read_to_string(dir.join("two")).unwrap(), "keep");
-        assert_eq!(fs::read_to_string(dir.join("late")).unwrap(), "untouched");
+        assert_eq!(read(dir, "one"), "before\r\n");
+        assert_eq!(read(dir, "two"), "keep");
+        assert_eq!(read(dir, "late"), "untouched");
         assert!(!dir.join("new").exists());
     }
 
     #[test]
     fn atomic_multi_file_patch_and_rollback() {
-        let dir = std::env::temp_dir().join(format!("chicken_patch_{}", uuid::Uuid::now_v7()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let root = setup(&[("a.txt", "one\ntwo\nthree\n")]);
+        let dir = root.path();
 
         let ok_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n one\n-two\n+TWO\n three\n*** Add File: b.json\n+{\"ok\": true}\n*** End Patch\n";
-        let deltas = apply_patch_atomic(&dir, ok_patch).unwrap();
+        let deltas = apply_patch_atomic(dir, ok_patch).unwrap();
         assert_eq!(deltas.len(), 2);
-        assert_eq!(
-            fs::read_to_string(dir.join("a.txt")).unwrap(),
-            "one\nTWO\nthree\n"
-        );
+        assert_eq!(read(dir, "a.txt"), "one\nTWO\nthree\n");
         assert!(deltas[1].syntax_warning.is_none());
 
         // Broken second file must roll back first file cleanly!
         let bad_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n one\n-TWO\n+SHOULD_NOT_WRITE\n three\n*** Update File: b.json\n@@\n-MISSING_LINE\n+x\n*** End Patch\n";
-        assert!(apply_patch_atomic(&dir, bad_patch).is_err());
-        assert_eq!(
-            fs::read_to_string(dir.join("a.txt")).unwrap(),
-            "one\nTWO\nthree\n"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        assert!(apply_patch_atomic(dir, bad_patch).is_err());
+        assert_eq!(read(dir, "a.txt"), "one\nTWO\nthree\n");
     }
 
     #[cfg(unix)]
@@ -1868,7 +1733,7 @@ mod tests {
         let dir = root.path();
         fs::set_permissions(dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("run.sh", dir.join("link.sh")).unwrap();
-        apply_patch_atomic(dir, &patch("*** Update File: link.sh\n-echo a\n+echo b\n")).unwrap();
+        update(dir, "link.sh", "-echo a\n+echo b\n").unwrap();
         assert!(
             fs::symlink_metadata(dir.join("link.sh"))
                 .unwrap()

@@ -14,6 +14,7 @@
 //! in the same `select!`; Vim (Ctrl+G) suspends the terminal while the turn keeps running.
 mod agents;
 
+use crate::diff::DiffTracker;
 use crate::images::{self, Gallery, Loaded};
 use voice::Voice;
 use crate::mascot;
@@ -61,6 +62,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 mod voice;
 
@@ -107,9 +109,10 @@ impl Pane {
     }
 }
 
-/// What the loop must do after an input event; most input is handled in place.
+/// What the loop must do after an event; most input is handled in place.
 enum Next {
     Stay,
+    Wake(Wakeup),
     /// An idle composer submitted this raw draft.
     Send(String),
     EditDraft,
@@ -153,10 +156,8 @@ pub struct App {
     agent_panes: HashMap<String, Pane>,
     /// Persistent subagent dock underneath the prompt (`main` + every chick).
     dock: AgentDock,
-    /// Active interactive question prompt from the `ask` tool (replaces composer while open).
-    question: Option<QuestionPrompt>,
-    /// Additional questions that arrived while one is already open.
-    question_queue: VecDeque<QuestionPrompt>,
+    /// The first pending `ask` prompt replaces the composer until answered.
+    questions: VecDeque<QuestionPrompt>,
     overlay: Option<Box<dyn Overlay>>,
     gallery: Gallery,
     handle: EngineHandle,
@@ -222,6 +223,23 @@ pub struct App {
     btw_cancel: Option<tokio::sync::watch::Sender<bool>>,
     /// Whether live macOS appearance polling should auto-switch light/dark theme.
     follow_os_theme: Arc<std::sync::atomic::AtomicBool>,
+    /// Async git-baselined workspace diffstat tracker (falls back to structured edits outside git).
+    diff: DiffTracker,
+}
+
+/// The mutable components for a frame or input event, disjoint from the session in `cx`.
+struct Focused<'a> {
+    cx: Cx<'a>,
+    term: &'a mut Term,
+    dock: &'a mut AgentDock,
+    overlay: &'a mut Option<Box<dyn Overlay>>,
+    question: Option<&'a mut QuestionPrompt>,
+    transcript: &'a mut TranscriptView,
+    composer: &'a mut ComposerView,
+    menu: &'a mut CommandMenu,
+    status: &'a mut StatusLine,
+    footer: &'a mut Footer,
+    preview: &'a mut ImagePreview,
 }
 
 /// What `chat` needs beyond the engine: the model catalog and where settings live.
@@ -292,13 +310,64 @@ impl App {
     }
 
     /// Cleanly terminate running background commands, chicks, and loops when the user confirms exit.
-    async fn shutdown_background(&self) {
+    async fn shutdown_background(&mut self) {
+        self.cancel_btw();
         self.handle.cancel_loop(None);
         self.handle.kill_background_jobs().await;
         for id in self.handle.agents() {
-            if self.handle.agent_running(&id) {
-                self.handle.close_agent(&id);
-            }
+            self.handle.close_agent(&id);
+        }
+    }
+
+    /// Replace or clear the active overlay, cancelling any in-flight `/btw` stream.
+    pub(super) fn set_overlay(&mut self, next: Option<Box<dyn Overlay>>) {
+        self.cancel_btw();
+        self.overlay = next;
+    }
+
+    fn cancel_btw(&mut self) {
+        if let Some(cancel) = self.btw_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+
+    fn components<'a>(&'a mut self, now: Instant, model: &'a ModelInfo) -> Focused<'a> {
+        let (pane, root_session) = agents::focus(&mut self.stack);
+        let (session, root, agent) = agents::shown(&pane.session, pane.agent.as_deref(), root_session);
+        let cx = Cx {
+            now,
+            session,
+            settings: self.handle.settings(),
+            model,
+            gallery: &self.gallery,
+            graphics: self.term.graphics(),
+            details: self.details,
+            yolo: self.handle.yolo(),
+            dock_focused: self.dock.focused,
+            quit_armed: None,
+            quit_confirm: None,
+            toast: None,
+            stash: &self.stash,
+            reduced_motion: self.reduced_motion,
+            screen_height: self.screen_height,
+            scrolled: pane.transcript.scroll > 0,
+            mouse: self.mouse,
+            root,
+            diffstat: self.diff.resolve(root.session_diffstat()),
+            agent,
+        };
+        Focused {
+            cx,
+            term: &mut self.term,
+            dock: &mut self.dock,
+            overlay: &mut self.overlay,
+            question: self.questions.front_mut(),
+            transcript: &mut pane.transcript,
+            composer: &mut pane.composer,
+            menu: &mut pane.menu,
+            status: &mut pane.status,
+            footer: &mut pane.footer,
+            preview: &mut pane.preview,
         }
     }
 
@@ -309,7 +378,6 @@ impl App {
         self.dirty = false;
         let now = Instant::now();
         self.last_draw = now;
-        let settings = self.handle.settings();
         let model = self.handle.model();
         let quit_armed = self
             .quit_until
@@ -326,83 +394,35 @@ impl App {
         let selection = self.selection;
         let mut selected_text = String::new();
         let recording = self.voice.view();
-        // Disjoint borrows: components draw mutably while `Cx` reads the session.
-        let Self {
-            term,
-            stack,
-            dock,
-            question,
-            overlay,
-            gallery,
-            details,
-            reduced_motion,
-            mouse,
-            stash,
-            ..
-        } = self;
-        let graphics = term.graphics();
-        let (pane, root_session) = agents::focus(stack);
-        let near = pane.composer.model.draft.chip_near_cursor();
-        pane.preview.path = near.and_then(|i| match pane.composer.model.chips.get(i)? {
-            Chip::Image(img) => Some(img.src.clone()),
-            _ => None,
-        });
-        pane.preview.audio = near.and_then(|i| match pane.composer.model.chips.get(i)? {
-            Chip::Audio(a) => Some(a.clone()),
-            _ => None,
-        });
-        pane.composer.recording = recording;
-        pane.menu.draft.clone_from(&pane.composer.model.draft.text);
-        let Pane {
-            session,
-            transcript,
-            composer,
-            menu,
-            status,
-            footer,
-            preview,
-            agent,
-        } = pane;
-        let (session, root, agent) = agents::shown(session, agent.as_deref(), root_session);
-        let yolo = self.handle.yolo();
-        let mouse = *mouse;
+        let Focused {
+            mut cx, term, dock, overlay, question, transcript, composer, menu, status, footer, preview,
+        } = self.components(now, &model);
+        cx.quit_armed = quit_armed;
+        cx.quit_confirm = quit_confirm;
+        cx.toast = toast.as_deref();
+        let near = composer.model.draft.chip_near_cursor().and_then(|i| composer.model.chips.get(i));
+        (preview.path, preview.audio) = match near {
+            Some(Chip::Image(img)) => (Some(img.src.clone()), None),
+            Some(Chip::Audio(a)) => (None, Some(a.clone())),
+            _ => (None, None),
+        };
+        composer.recording = recording;
+        menu.draft.clone_from(&composer.model.draft.text);
         let mut bottom_row = None;
         let mut footer_cols = None;
         let mut stash_row = None;
-        let mut screen_height = self.screen_height;
         let mut overlay_rect = None;
-        term.draw(gallery, |area, canvas: &mut Canvas| {
-            screen_height = area.height;
-            let mut cx = Cx {
-                now,
-                session,
-                settings,
-                model: &model,
-                gallery,
-                graphics,
-                details: *details,
-                yolo,
-                dock_focused: dock.focused,
-                quit_armed,
-                quit_confirm,
-                toast: toast.as_deref(),
-                stash: stash.as_slice(),
-                reduced_motion: *reduced_motion,
-                screen_height: area.height,
-                scrolled: transcript.scroll > 0,
-                mouse,
-                root,
-                agent,
-            };
+        term.draw(cx.gallery, |area, canvas: &mut Canvas| {
+            cx.screen_height = area.height;
             let mut queue = QueueLines;
             let mut stash_line = StashLine::default();
             // Above composer: queued steers, stashed prompt indicator, and `/` menu (0 rows when inactive).
             // While an `ask` question is active, it cleanly takes the composer's slot.
             // Below composer/question: status/footer bar, then the persistent subagent dock.
-            let mut bottom: Vec<&mut dyn Component> = if let Some(q) = question.as_mut() {
-                vec![q, status, dock]
+            let bottom: &mut [&mut dyn Component] = if let Some(q) = question {
+                &mut [q, status, dock]
             } else {
-                vec![&mut queue, &mut stash_line, menu, composer, status, dock]
+                &mut [&mut queue, &mut stash_line, menu, composer, status, dock]
             };
             let status_idx = bottom.len() - 2;
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
@@ -435,8 +455,9 @@ impl App {
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
             if let Some(o) = overlay {
                 let rect = if o.fullscreen() { area } else { main };
-                // Overlays cover the transcript, so clear inline placements underneath them.
+                // Overlays cover the transcript, so clear inline placements and OSC 8 links underneath them.
                 canvas.placements.clear();
+                canvas.links.clear();
                 canvas.cursor = None;
                 o.render(rect, canvas, &cx);
                 overlay_rect = canvas.overlay_rect;
@@ -444,15 +465,18 @@ impl App {
             if let Some(sel) = selection
                 && sel.anchor != sel.focus
             {
-                paint_selection(canvas.buf, area, sel.anchor, sel.focus);
+                let style = ratatui::style::Style::new().bg(crate::ui::theme::select_bg());
+                for row in term::selection_rows(area, sel.anchor, sel.focus) {
+                    canvas.buf.set_style(row, style);
+                }
                 selected_text = term::extract_selection_from_buffer(canvas.buf, sel.anchor, sel.focus);
             }
         })?;
+        self.screen_height = cx.screen_height;
         self.selected_text = selected_text;
         self.bottom_row = bottom_row;
         self.footer_cols = footer_cols;
         self.stash_row = stash_row;
-        self.screen_height = screen_height;
         self.overlay_rect = overlay_rect;
         self.sync_terminal_chrome();
         Ok(())
@@ -470,7 +494,9 @@ impl App {
             None => format!("chicken · {dir_name}"),
         };
         let root = &self.stack[0].session;
-        let active = root.is_running() || self.agents_running() || !root.jobs.is_empty();
+        let active = self.stack.iter().any(|p| p.session.is_running())
+            || self.agents_running()
+            || !root.jobs.is_empty();
         let trouble = root.open_stretch().is_some_and(|i| {
             matches!(
                 root.items.get(i).map(|it| &it.block),
@@ -519,7 +545,8 @@ impl App {
         let active = root.session.is_running()
             || pane.session.is_running()
             || self.agents_running()
-            || !root.session.jobs.is_empty();
+            || !root.session.jobs.is_empty()
+            || self.btw_cancel.is_some();
         let cadence = if self.reduced_motion { Duration::from_secs(1) } else { TICK };
         [
             active.then(|| now + cadence),
@@ -580,53 +607,71 @@ impl App {
         }
         match &ev {
             AgentEvent::QuestionRequested { id, questions } => {
-                let prompt = QuestionPrompt::new(id.clone(), questions.clone());
-                if self.question.is_none() {
-                    self.dock.focused = false;
-                    self.question = Some(prompt);
+                if questions.is_empty() {
+                    self.handle.answer_question(
+                        id,
+                        chicken_core::types::QuestionResponse {
+                            answers: Vec::new(),
+                            cancelled: true,
+                            timed_out: false,
+                        },
+                    );
                 } else {
-                    self.question_queue.push_back(prompt);
-                }
-                if !self.focused {
-                    let _ = self.term.notify("chicken has a question for you");
+                    if self.questions.is_empty() {
+                        self.dock.focused = false;
+                    }
+                    self.questions.push_back(QuestionPrompt::new(id.clone(), questions.clone()));
+                    if !self.focused {
+                        let _ = self.term.notify("chicken has a question for you");
+                    }
                 }
             }
-            AgentEvent::QuestionAnswered { id, .. } => {
-                if self.question.as_ref().is_some_and(|q| q.id == *id) {
-                    self.question = self.question_queue.pop_front();
-                } else {
-                    self.question_queue.retain(|q| q.id != *id);
-                }
-            }
+            AgentEvent::QuestionAnswered { id, .. } => self.finish_question(id),
             _ => {}
         }
         // A fragment still in the chunker only needs a status refresh at animation
         // cadence. Don't draw it twice: a ready word has its own earlier deadline.
         let now = Instant::now();
         let prose = self.root().prose_rev();
+        self.diff.maybe_refresh(&ev);
         self.root().apply_at(&ev, now);
         self.dirty |= !matches!(ev, AgentEvent::TextDelta { .. })
             || self.root().prose_rev() != prose
             || now.duration_since(self.last_draw) >= TICK;
     }
 
-    fn loaded(&mut self, msg: Loaded) {
+    fn finish_question(&mut self, id: &str) {
+        if self.questions.front().is_some_and(|q| q.id == id) {
+            self.questions.pop_front();
+        } else {
+            self.questions.retain(|q| q.id != id);
+        }
+    }
+
+    fn loaded(&mut self, msg: Loaded) -> Next {
+        self.dirty = true;
         match msg {
             Loaded::Thumb(path, result) => self.gallery.finish(path, result),
-            Loaded::Clipboard(Ok(path)) => {
-                if path.starts_with(&self.attachments) || path.starts_with(std::env::temp_dir()) {
-                    let composer = &mut self.pane().composer.model;
-                    let i = composer.add_image(path.clone(), path.clone(), "image/png");
-                    composer.draft.insert_chip(i);
-                    self.gallery.request(&path, None);
-                    self.warn_modality("image");
-                } else {
-                    self.attach_file(path);
+            Loaded::Clipboard(i, result) => {
+                match self
+                    .gallery
+                    .finish_clipboard(&mut self.stack[0].composer.model, i, result)
+                {
+                    Ok(()) => self.warn_modality("image"),
+                    Err(e) => {
+                        self.note(format!("↳ {e}"), Tone::Muted);
+                    }
+                }
+                if self.stack.len() == 1
+                    && self.overlay.is_none()
+                    && self.questions.is_empty()
+                    && let Some(action) = self.stack[0].composer.resume_submit(&self.gallery)
+                {
+                    return self.act(action);
                 }
             }
-            Loaded::Clipboard(Err(e)) => self.note(format!("↳ {e}"), Tone::Muted),
         }
-        self.dirty = true;
+        Next::Stay
     }
 
     /// A pasted or dropped image file becomes a chip; the copy and the decode run elsewhere.
@@ -695,7 +740,7 @@ impl App {
         let current = self.handle.model();
         let effort = self.handle.settings().effort;
         let picker = view_models::Picker::new(self.catalog(), &current);
-        self.overlay = Some(Box::new(ModelList::new(picker, effort)));
+        self.set_overlay(Some(Box::new(ModelList::new(picker, effort))));
     }
 
     /// `/copy [N]`: the last (or Nth last) reply of the focused thread, as Markdown.
@@ -718,22 +763,38 @@ impl App {
                 .iter()
                 .rev()
                 .filter_map(|i| match &i.block {
-                    chicken_view::Block::Assistant(t, _) => Some(t.clone()),
+                    chicken_view::Block::Assistant(t, _) => Some(t),
                     _ => None,
                 })
                 .nth(n - 1)
+                .cloned()
         };
         let Some(text) = text else {
             self.note("Nothing to copy yet", Tone::Muted);
             return;
         };
-        let lines = text.trim_end().lines().count();
-        match term::copy_to_clipboard(&text) {
-            Ok(()) => self.show_toast(format!(
-                "✓ Copied {lines} line{}",
-                if lines == 1 { "" } else { "s" }
-            )),
+        self.copy_text(&text, true);
+    }
+
+    fn copy_text(&mut self, text: &str, count_single: bool) {
+        match term::copy_to_clipboard(text) {
+            Ok(()) => self.copied(text.trim_end().lines().count(), count_single),
             Err(e) => self.note(format!("! Copy: {e:#}"), Tone::Error),
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let text = &self.selected_text;
+        if !text.is_empty() && term::copy_to_clipboard(text).is_ok() {
+            self.copied(text.lines().count(), false);
+        }
+    }
+
+    fn copied(&mut self, lines: usize, count_single: bool) {
+        if lines > 1 || count_single {
+            self.show_toast(format!("✓ Copied {lines} line{}", if lines == 1 { "" } else { "s" }));
+        } else {
+            self.show_toast("✓ Copied");
         }
     }
 
@@ -813,24 +874,13 @@ impl App {
 
     /// `/resume` opens a bottom-anchored thread picker for this directory.
     fn resume_command(&mut self) {
-        if self.root().is_running() {
-            self.note("↳ /resume runs between turns · Esc stops this one", Tone::Muted);
-            return;
-        }
-        if self.background_task_count() > 0 {
-            self.note(
-                "↳ Background tasks are running · /kill first before switching threads",
-                Tone::Muted,
-            );
-            return;
-        }
         match chicken_core::session::recent_threads(&self.home, &self.cwd) {
             Ok(threads) if threads.is_empty() => {
                 self.note("No saved threads in this directory yet", Tone::Muted);
             }
             Ok(threads) => {
                 let current = self.handle.session_id();
-                self.overlay = Some(Box::new(ResumeOverlay::new(threads, current)));
+                self.set_overlay(Some(Box::new(ResumeOverlay::new(threads, current))));
             }
             Err(e) => self.note(format!("! Resume: {e:#}"), Tone::Error),
         }
@@ -839,7 +889,7 @@ impl App {
     /// `/usage` opens the usage & subscription limits panel and triggers a fresh live fetch.
     fn usage_command(&mut self) {
         self.refresh_account_usage();
-        self.overlay = Some(Box::new(UsagePanel::new(self.account_usage.clone())));
+        self.set_overlay(Some(Box::new(UsagePanel::new(self.account_usage.clone()))));
     }
 
     fn refresh_account_usage(&mut self) {
@@ -873,8 +923,8 @@ impl App {
         }
         let state = Arc::new(Mutex::new(BtwState::new(q.to_owned())));
         let (mut rx, cancel_tx) = self.handle.ask_btw(q.to_owned());
+        self.set_overlay(Some(Box::new(BtwPanel::new(state.clone()))));
         self.btw_cancel = Some(cancel_tx);
-        self.overlay = Some(Box::new(BtwPanel::new(state.clone())));
         let wake_tx = self.usage_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
@@ -900,64 +950,56 @@ impl App {
     }
 
     /// A known slash command, at any time. `/compact` and `/new` need the engine between turns.
-    fn run_command(&mut self, name: &str, args: &str, raw: String) -> Next {
+    fn run_command(&mut self, name: &str, args: &str, raw: &str) -> Next {
         let running = self.root().is_running();
         match name {
             "/btw" => self.btw_command(args),
-            "/fast" => self.fast_command(args),
-            "/yolo" => self.yolo_command(args),
+            "/fast" | "/yolo" => self.toggle_command(name, args),
             "/model" => self.model_command(),
-            "/new" => {
-                if running {
-                    self.note("↳ /new runs between turns · Esc stops this one", Tone::Muted);
-                } else if self.background_task_count() > 0 {
-                    self.note(
-                        "↳ Background tasks are running · /kill first before starting a new thread",
-                        Tone::Muted,
-                    );
-                } else {
-                    return Next::NewThread;
-                }
+            "/new" | "/resume" | "/compact" if running => {
+                self.note(format!("↳ {name} runs between turns · Esc stops this one"), Tone::Muted);
             }
+            "/new" | "/resume" if self.background_task_count() > 0 => {
+                let action = if name == "/new" { "starting a new thread" } else { "switching threads" };
+                self.note(format!("↳ Background tasks are running · /kill first before {action}"), Tone::Muted);
+            }
+            "/new" => return Next::NewThread,
+            "/compact" => return Next::Compact,
             "/resume" => self.resume_command(),
             "/loop" => return self.loop_command(args, running),
-            "/stats" => self.overlay = Some(Box::new(StatsPanel)),
+            "/stats" => self.set_overlay(Some(Box::new(StatsPanel))),
             "/usage" => self.usage_command(),
             "/theme" => self.theme_command(args),
             "/copy" => self.copy_command(args),
             "/voice" => self.toggle_recording(),
             "/agents" => return self.agent_action(Action::OpenAgents),
             "/quit" | "/exit" => return self.request_quit(),
-            "/kill" if running => {
-                // The engine is busy with the turn; the jobs table isn't.
-                let handle = self.handle.clone();
-                tokio::spawn(async move { handle.kill_background_jobs().await });
-                self.note("Stopping background commands", Tone::Accent);
-            }
-            "/compact" => {
-                if running {
-                    self.note("↳ /compact runs between turns · Esc stops this one", Tone::Muted);
-                } else {
-                    return Next::Compact;
-                }
-            }
-            _ => return Next::Send(raw),
+            "/kill" if running => self.stop_jobs(),
+            _ => return Next::Send(raw.to_owned()),
         }
         Next::Stay
+    }
+
+    // The engine may be busy with a turn; the jobs table isn't.
+    fn stop_jobs(&mut self) {
+        let handle = self.handle.clone();
+        tokio::spawn(async move { handle.kill_background_jobs().await });
+        self.note("Stopping background commands", Tone::Accent);
     }
 
     /// The image for `/image N` or Ctrl+O on a chip; without a number, the latest shown.
     fn expand_image(&mut self, n: Option<usize>) -> bool {
         let label = n.map(|n| format!("[Image #{n}]"));
-        let pane = self.stack.last().expect("root pane");
+        let (pane, root_session) = agents::focus(&mut self.stack);
+        let (shown_session, _, _) =
+            agents::shown(&pane.session, pane.agent.as_deref(), root_session);
         let chip = pane.composer.model.chips.iter().rev().find_map(|c| match c {
             Chip::Image(img) if label.as_ref().is_none_or(|l| *l == c.label()) => {
                 Some((c.label(), img.src.clone()))
             }
             _ => None,
         });
-        let shown = pane
-            .session
+        let shown = shown_session
             .image(label.as_deref())
             .map(|i| (i.label.clone(), i.path.clone()));
         let found = if n.is_some() { chip.or(shown) } else { shown.or(chip) };
@@ -965,43 +1007,39 @@ impl App {
             return false;
         };
         self.gallery.request(&path, None);
-        self.overlay = Some(Box::new(ExpandedImage { label, path }));
+        self.set_overlay(Some(Box::new(ExpandedImage { label, path })));
         true
     }
 
-    fn restore_steers(&mut self) {
+    fn restore_steers(&mut self, include_followup: bool) {
         let taken = self.handle.take_queued_steers();
         let mut pending = self.root().queue.remove_steers(&taken);
-        if !pending.is_empty() {
-            // The root owns these chips even if a subagent is focused on interruption.
-            let composer = &mut self.stack[0].composer.model;
-            if !composer.draft.text.is_empty() {
-                pending.push(composer.take());
+        let message = if pending.is_empty() {
+            if !include_followup {
+                return;
             }
+            // No pending steers: pull back the newest explicit Alt+Enter follow-up instead.
+            let Some(raw) = self.followups.pop_back() else { return };
+            let items = &mut self.root().queue.items;
+            if let Some(i) = items.iter().rposition(|q| q.kind == QueueKind::NextTurn) {
+                items.remove(i);
+            }
+            pending.push(raw);
+            "↳ Follow-up returned to draft"
+        } else {
+            "↳ Unsent notes returned to draft"
+        };
+        // The root owns these chips even if a subagent is focused on interruption.
+        let composer = &mut self.stack[0].composer.model;
+        if !composer.draft.text.is_empty() {
+            pending.push(composer.take());
+        }
+        if let [one] = pending.as_slice() {
+            composer.set(one);
+        } else {
             composer.set(&pending.join("\n\n"));
-            self.show_toast("↳ Unsent notes returned to draft");
-            return;
         }
-        // No pending steers: if an explicit Alt+Enter follow-up is queued, pull the newest back.
-        if let Some(raw) = self.followups.pop_back() {
-            if let Some(i) = self
-                .root()
-                .queue
-                .items
-                .iter()
-                .rposition(|q| q.kind == QueueKind::NextTurn)
-            {
-                self.root().queue.items.remove(i);
-            }
-            let composer = &mut self.stack[0].composer.model;
-            let combined = if composer.draft.text.is_empty() {
-                raw
-            } else {
-                format!("{raw}\n\n{}", composer.take())
-            };
-            composer.set(&combined);
-            self.show_toast("↳ Follow-up returned to draft");
-        }
+        self.show_toast(message);
     }
 
     /// Enter during a turn: steer it, or queue the draft as the next turn.
@@ -1048,21 +1086,11 @@ impl App {
     fn theme_command(&mut self, arg: &str) {
         use std::sync::atomic::Ordering;
         match arg.trim().to_ascii_lowercase().as_str() {
-            "" => {
-                let next = !crate::ui::theme::is_light();
+            mode @ ("" | "light" | "dark") => {
+                let light = if mode.is_empty() { !crate::ui::theme::is_light() } else { mode == "light" };
                 self.follow_os_theme.store(false, Ordering::Relaxed);
-                crate::ui::theme::set_light(next);
-                self.show_toast(if next { "Theme: light" } else { "Theme: dark" });
-            }
-            "light" => {
-                self.follow_os_theme.store(false, Ordering::Relaxed);
-                crate::ui::theme::set_light(true);
-                self.show_toast("Theme: light");
-            }
-            "dark" => {
-                self.follow_os_theme.store(false, Ordering::Relaxed);
-                crate::ui::theme::set_light(false);
-                self.show_toast("Theme: dark");
+                crate::ui::theme::set_light(light);
+                self.show_toast(if light { "Theme: light" } else { "Theme: dark" });
             }
             "auto" => {
                 self.follow_os_theme.store(true, Ordering::Relaxed);
@@ -1079,49 +1107,37 @@ impl App {
         }
     }
 
-    /// `/yolo` toggles the local credential fence mid-session; `/yolo on|off`.
-    fn yolo_command(&mut self, arg: &str) {
-        let next = match arg.trim().to_ascii_lowercase().as_str() {
-            "" => !self.handle.yolo(),
-            "on" => true,
-            "off" => false,
-            _ => {
-                self.note(
-                    format!("Unknown “{arg}” · /yolo, /yolo on or /yolo off"),
-                    Tone::Muted,
-                );
-                return;
-            }
-        };
-        self.handle.set_yolo(next);
-        self.show_toast(if next {
-            "YOLO mode on (credential fence off)"
-        } else {
-            "YOLO mode off (credential fence on)"
-        });
-    }
-
-    /// `/fast` toggles fast mode (the `priority` service tier, billed higher); `/fast on|off`
-    /// sets it. Like effort, it takes effect with the next request.
-    fn fast_command(&mut self, arg: &str) {
-        let fast = match arg.to_ascii_lowercase().as_str() {
+    /// Bare `/yolo` (credential fence) and `/fast` (priority tier) toggle; on/off set them.
+    fn toggle_command(&mut self, name: &str, arg: &str) {
+        let enabled = match arg.to_ascii_lowercase().as_str() {
+            "" if name == "/yolo" => !self.handle.yolo(),
             "" => !self.handle.settings().fast,
             "on" => true,
             "off" => false,
             _ => {
-                self.note(format!("Unknown “{arg}” · /fast, /fast on or /fast off"), Tone::Muted);
+                self.note(format!("Unknown “{arg}” · {name}, {name} on or {name} off"), Tone::Muted);
                 return;
             }
         };
-        self.handle.update_settings(|s| s.fast = fast);
+        if name == "/yolo" {
+            self.handle.set_yolo(enabled);
+            self.show_toast(if enabled {
+                "YOLO mode on (credential fence off)"
+            } else {
+                "YOLO mode off (credential fence on)"
+            });
+            return;
+        }
+        // Like effort, fast mode takes effect with the next request.
+        self.handle.update_settings(|s| s.fast = enabled);
         let model = self.handle.model();
-        if fast && !model.fast {
+        if enabled && !model.fast {
             self.note(
                 format!("↳ {} has no fast tier; requests go out at normal speed", model.display_name),
                 Tone::Muted,
             );
         } else {
-            self.show_toast(if fast { "Fast mode on" } else { "Fast mode off" });
+            self.show_toast(if enabled { "Fast mode on" } else { "Fast mode off" });
         }
     }
 
@@ -1137,87 +1153,67 @@ impl App {
     /// `Ctrl+S`: stash a typed draft, pop the top stash when empty, or cycle through remaining
     /// stashed prompts on repeated `Ctrl+S` while the restored draft is untouched.
     /// Stashes stay parked across turns, quits, and `/resume` until explicitly restored.
-    fn stash_or_pop(&mut self) {
-        let draft_text = self.pane().composer.model.draft.text.clone();
-        let has_draft = !draft_text.trim().is_empty();
-        if has_draft {
-            if let Some((saved, remaining)) = self.stash_browse.take()
-                && saved == draft_text
-            {
-                let current = self.take_draft_as_stash();
-                if remaining > 0
-                    && let Some(next) = self.stash.pop()
-                {
-                    self.stash.insert(0, current);
-                    self.restore_stashed_prompt(next);
-                    let next_text = self.pane().composer.model.draft.text.clone();
-                    let left = remaining - 1;
-                    self.stash_browse = Some((next_text, left));
-                    self.persist_stash();
-                    self.show_toast(if left > 0 {
-                        format!("Restored stash ({left} more · Ctrl+S next)")
-                    } else {
-                        "Restored oldest stash · Ctrl+S to re-stash".into()
-                    });
-                    return;
-                }
-                // Walked through every stashed item: put it back cleanly in original order.
-                self.stash.insert(0, current);
-                self.persist_stash();
-                let n = self.stash.len();
-                self.show_toast(if n > 1 {
-                    format!("Returned to stash ({n})")
-                } else {
-                    "Stashed prompt".into()
-                });
-                return;
-            }
-            self.stash_browse = None;
-            let entry = self.take_draft_as_stash();
-            self.stash.push(entry);
-            self.persist_stash();
-            let n = self.stash.len();
-            self.show_toast(if n > 1 {
-                format!("Stashed prompt ({n})")
-            } else {
-                "Stashed prompt".into()
-            });
-        } else if let Some(entry) = self.stash.pop() {
-            let left = self.stash.len();
-            self.restore_stashed_prompt(entry);
-            let restored_text = self.pane().composer.model.draft.text.clone();
-            self.stash_browse = Some((restored_text, left));
-            self.persist_stash();
-            self.show_toast(if left > 0 {
-                format!("Restored stash ({left} more · Ctrl+S next)")
-            } else {
-                "Restored stashed prompt".into()
-            });
-        } else {
-            self.stash_browse = None;
-            self.show_toast("Nothing to stash");
-        }
+    fn is_pasting(&self) -> bool {
+        self.gallery
+            .pasting(&self.stack.last().expect("root pane").composer.model)
     }
 
-    /// Clicking the `› Stashed:` line pops the top stash (parking any draft at the bottom of the
-    /// stash so repeated clicks cycle through every stashed prompt without losing anything).
-    fn click_stash(&mut self) {
-        let Some(top) = self.stash.pop() else {
+    fn stash_or_pop(&mut self) {
+        if self.is_pasting() {
+            self.show_toast("Finishing image paste…");
             return;
+        }
+        let draft = &self.stack.last().expect("root pane").composer.model.draft.text;
+        let browse = self.stash_browse.take().filter(|(saved, _)| saved == draft);
+        if draft.trim().is_empty() {
+            if self.stash.is_empty() {
+                self.show_toast("Nothing to stash");
+            } else {
+                self.click_stash();
+            }
+            return;
+        }
+        let current = self.take_draft_as_stash();
+        let message = if let Some((_, remaining)) = browse {
+            // Rotate restored prompts back to the bottom so the original order returns.
+            if remaining > 0 && let Some(next) = self.stash.pop() {
+                self.stash.insert(0, current);
+                self.restore_stash(next, remaining - 1, "Restored oldest stash · Ctrl+S to re-stash");
+                return;
+            }
+            self.stash.insert(0, current);
+            "Returned to stash"
+        } else {
+            self.stash.push(current);
+            "Stashed prompt"
         };
+        self.persist_stash();
+        let n = self.stash.len();
+        self.show_toast(if n > 1 { format!("{message} ({n})") } else { "Stashed prompt".into() });
+    }
+
+    /// Clicking the `› Stashed:` line parks any draft at the bottom so clicks cycle indefinitely.
+    fn click_stash(&mut self) {
+        if self.is_pasting() {
+            self.show_toast("Finishing image paste…");
+            return;
+        }
+        let Some(top) = self.stash.pop() else { return };
         if !self.pane().composer.model.draft.text.trim().is_empty() {
             let current = self.take_draft_as_stash();
             self.stash.insert(0, current);
         }
-        let left = self.stash.len();
-        self.restore_stashed_prompt(top);
-        let restored_text = self.pane().composer.model.draft.text.clone();
-        self.stash_browse = Some((restored_text, left));
+        self.restore_stash(top, self.stash.len(), "Restored stashed prompt");
+    }
+
+    fn restore_stash(&mut self, entry: StashedPrompt, left: usize, last_message: &str) {
+        self.restore_stashed_prompt(entry);
+        self.stash_browse = Some((self.pane().composer.model.draft.text.clone(), left));
         self.persist_stash();
         self.show_toast(if left > 0 {
             format!("Restored stash ({left} more · Ctrl+S next)")
         } else {
-            "Restored stashed prompt".into()
+            last_message.into()
         });
     }
 
@@ -1226,11 +1222,7 @@ impl App {
         let raw = composer.take();
         let mut media = Vec::new();
         for img in composer.images_in(&raw) {
-            let path = if img.saved.is_file() {
-                img.saved.clone()
-            } else {
-                img.src.clone()
-            };
+            let path = if img.saved.is_file() { img.saved } else { img.src };
             media.push(StashedMedia {
                 label: format!("[Image #{}]", img.n),
                 kind: "image".into(),
@@ -1256,61 +1248,49 @@ impl App {
 
     fn restore_stashed_prompt(&mut self, entry: StashedPrompt) {
         let mut text = entry.text;
-        let mut thumb_paths = Vec::new();
-        {
-            let composer = &mut self.pane().composer.model;
-            composer.set("");
-            for m in entry.media {
-                let p = PathBuf::from(&m.path);
-                if !p.is_file() {
-                    continue;
-                }
-                let chip_idx = match m.kind.as_str() {
-                    "image" => {
-                        let mime = images::mime_for(&p).unwrap_or("image/png");
-                        thumb_paths.push(p.clone());
-                        Some(composer.add_image(p.clone(), p, mime))
-                    }
-                    "audio" => Some(composer.add_audio(p, m.duration_ms, m.bytes)),
-                    _ => None,
-                };
-                if let Some(idx) = chip_idx {
-                    let marker = char::from_u32(0xF0000 + idx as u32)
-                        .map(|c| c.to_string())
-                        .unwrap_or_default();
-                    if text.contains(&m.label) {
-                        text = text.replacen(&m.label, &marker, 1);
-                    } else {
-                        if !text.is_empty() && !text.ends_with(' ') {
-                            text.push(' ');
-                        }
-                        text.push_str(&marker);
-                    }
-                }
+        let composer = &mut self.stack.last_mut().expect("root pane").composer.model;
+        composer.set("");
+        for m in entry.media {
+            let path = PathBuf::from(m.path);
+            if !path.is_file() {
+                continue;
             }
-            composer.set(&text);
+            let idx = match m.kind.as_str() {
+                "image" => {
+                    let mime = images::mime_for(&path).unwrap_or("image/png");
+                    self.gallery.request(&path, None);
+                    composer.add_image(path.clone(), path, mime)
+                }
+                "audio" => composer.add_audio(path, m.duration_ms, m.bytes),
+                _ => continue,
+            };
+            let marker = char::from_u32(0xF0000 + idx as u32)
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            if let Some(i) = text.find(&m.label) {
+                text.replace_range(i..i + m.label.len(), &marker);
+            } else {
+                if !text.is_empty() && !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                text.push_str(&marker);
+            }
         }
-        for p in thumb_paths {
-            self.gallery.request(&p, None);
-        }
+        composer.set(&text);
     }
 
     /// The one place actions take effect.
     fn act(&mut self, action: Action) -> Next {
         self.dirty = true;
         match action {
-            Action::Submit { raw, .. } if commands::parse(&raw).is_some() => {
-                let (cmd, args) = commands::parse(&raw).expect("checked");
-                let args = args.to_owned();
-                return self.run_command(cmd.name, &args, raw);
-            }
-            Action::Submit { raw, .. } if self.pane().agent.is_some() => {
-                self.pane().transcript.scroll = 0;
-                let id = self.pane().agent.clone().unwrap_or_default();
-                return self.submit_to_agent(&id, &raw);
-            }
             Action::Submit { raw, later } => {
+                if let Some((cmd, args)) = commands::parse(&raw) {
+                    return self.run_command(cmd.name, args, &raw);
+                }
                 self.pane().transcript.scroll = 0;
+                if let Some(id) = self.pane().agent.clone() {
+                    return self.submit_to_agent(&id, &raw);
+                }
                 if self.root().is_running() {
                     self.submit_running(raw, later);
                 } else {
@@ -1318,14 +1298,23 @@ impl App {
                 }
             }
             Action::RestoreSteers if self.pane().agent.is_some() => {}
-            Action::RestoreSteers => self.restore_steers(),
-            Action::EditDraft => return Next::EditDraft,
+            Action::RestoreSteers => self.restore_steers(true),
+            Action::EditDraft => {
+                if self.is_pasting() {
+                    self.show_toast("Finishing image paste…");
+                    return Next::Stay;
+                }
+                return Next::EditDraft;
+            }
             Action::StashOrPop => self.stash_or_pop(),
             Action::PasteImage => {
-                let dir = self.attachments.clone();
-                let n = self.pane().composer.model.next_image_number();
-                self.gallery
-                    .read_clipboard(images::attachment_path(&dir, n, "png"));
+                if self.pane().agent.is_some() {
+                    self.show_toast("Images can only be pasted in main chat");
+                } else {
+                    let dir = self.attachments.clone();
+                    self.gallery
+                        .read_clipboard(&mut self.stack[0].composer.model, &dir);
+                }
             }
             Action::ToggleDetails => self.details = !self.details,
             Action::ExpandImage(n) => {
@@ -1344,45 +1333,28 @@ impl App {
                 }
             }
             Action::PickModel(m, effort) => {
-                self.overlay = None;
+                self.set_overlay(None);
                 let model_changed = m.slug != self.handle.model().slug;
                 let clamped = m.clamp_effort(effort);
                 let effort_changed = clamped != self.handle.settings().effort;
                 if model_changed {
                     let display = m.display_name.clone();
                     self.handle.set_model(m);
-                    self.handle.update_settings(|s| s.effort = clamped);
+                    self.set_effort(clamped);
                     self.show_toast(format!("{display} · {}", clamped.as_wire()));
-                    self.remember();
                 } else if effort_changed {
                     self.set_effort(clamped);
                     self.show_toast(format!("Effort: {}", clamped.as_wire()));
                 }
             }
             Action::AnswerQuestion { id, response } => {
-                if self.question.as_ref().is_some_and(|q| q.id == id) {
-                    self.question = self.question_queue.pop_front();
-                } else {
-                    self.question_queue.retain(|q| q.id != id);
-                }
+                self.finish_question(&id);
                 self.handle.answer_question(&id, response);
             }
             Action::RefreshUsage => self.refresh_account_usage(),
-            Action::CopyText(text) => {
-                let lines = text.trim_end().lines().count();
-                match term::copy_to_clipboard(&text) {
-                    Ok(()) => self.show_toast(if lines > 1 {
-                        format!("✓ Copied {lines} lines")
-                    } else {
-                        "✓ Copied".into()
-                    }),
-                    Err(e) => self.note(format!("! Copy: {e:#}"), Tone::Error),
-                }
-            }
+            Action::CopyText(text) => self.copy_text(&text, false),
             Action::Back => {
-                if let Some(cancel) = self.btw_cancel.take() {
-                    let _ = cancel.send(true);
-                }
+                self.cancel_btw();
                 if self.overlay.take().is_none() && self.stack.len() > 1 {
                     self.select_main();
                 }
@@ -1390,14 +1362,13 @@ impl App {
             Action::OpenJob(id) => {
                 let jobs = &self.stack[0].session.jobs;
                 if !jobs.is_empty() {
-                    self.overlay = Some(Box::new(JobLog::for_id(jobs, id.as_deref())));
+                    let overlay = Box::new(JobLog::for_id(jobs, id.as_deref()));
+                    self.set_overlay(Some(overlay));
                 }
             }
             Action::KillJobs => {
-                self.overlay = None;
-                let handle = self.handle.clone();
-                tokio::spawn(async move { handle.kill_background_jobs().await });
-                self.note("Stopping background commands", Tone::Accent);
+                self.set_overlay(None);
+                self.stop_jobs();
             }
             a @ (Action::FocusDock
             | Action::UnfocusDock
@@ -1419,7 +1390,7 @@ impl App {
                 self.quit_until = None;
                 self.selection = None;
                 if self.overlay.is_none()
-                    && let Some(q) = &mut self.question
+                    && let Some(q) = self.questions.front_mut()
                     && q.paste(&s)
                 {
                     self.dirty = true;
@@ -1430,23 +1401,20 @@ impl App {
             }
             Event::Mouse(m) => {
                 match m.kind {
-                    MouseEventKind::ScrollUp => {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         self.selection = None;
-                        if self.overlay.as_mut().is_some_and(|o| o.scroll(WHEEL_ROWS)) {
-                            self.dirty = true;
-                            return Next::Stay;
+                        let delta = if m.kind == MouseEventKind::ScrollUp {
+                            WHEEL_ROWS
+                        } else {
+                            -WHEEL_ROWS
+                        };
+                        let handled = match self.overlay.as_mut() {
+                            Some(o) => o.scroll(delta),
+                            None => self.questions.front_mut().is_some_and(|q| q.scroll_at(m.row, delta)),
+                        };
+                        if !handled {
+                            self.pane().transcript.scroll_by(delta);
                         }
-                        self.pane().transcript.scroll_by(WHEEL_ROWS);
-                        self.dirty = true;
-                        return Next::Stay;
-                    }
-                    MouseEventKind::ScrollDown => {
-                        self.selection = None;
-                        if self.overlay.as_mut().is_some_and(|o| o.scroll(-WHEEL_ROWS)) {
-                            self.dirty = true;
-                            return Next::Stay;
-                        }
-                        self.pane().transcript.scroll_by(-WHEEL_ROWS);
                         self.dirty = true;
                         return Next::Stay;
                     }
@@ -1475,22 +1443,16 @@ impl App {
                         sel.dragging = false;
                         // Drag selection: keep highlight and copy to clipboard.
                         if sel.anchor != sel.focus {
-                            let text = &self.selected_text;
                             self.selection = Some(sel);
-                            if !text.is_empty() && term::copy_to_clipboard(text).is_ok() {
-                                let n = text.lines().count();
-                                let msg = if n > 1 {
-                                    format!("✓ Copied {n} lines")
-                                } else {
-                                    "✓ Copied".into()
-                                };
-                                self.show_toast(msg);
-                            }
+                            self.copy_selection();
                             self.dirty = true;
                             return Next::Stay;
                         }
                         // Plain click (no drag): overlay first, then transcript / chrome targets.
                         self.dirty = true;
+                        if self.quit_confirm {
+                            return Next::Stay;
+                        }
                         if let Some(o) = &mut self.overlay {
                             match o.click(m.column, m.row) {
                                 Outcome::Act(a) => return self.act(a),
@@ -1498,12 +1460,8 @@ impl App {
                                 Outcome::Ignored => {
                                     // Clicking outside a bottom-anchored overlay (including clicking
                                     // the jobs line again) cleanly dismisses it.
-                                    let inside = self.overlay_rect.is_some_and(|r| {
-                                        m.column >= r.x
-                                            && m.column < r.right()
-                                            && m.row >= r.y
-                                            && m.row < r.bottom()
-                                    });
+                                    let inside = self.overlay_rect
+                                        .is_some_and(|r| r.contains((m.column, m.row).into()));
                                     if !o.fullscreen() && !inside {
                                         return self.act(Action::Back);
                                     }
@@ -1512,7 +1470,7 @@ impl App {
                             }
                         }
                         // Click on an active `ask` question card.
-                        if let Some(q) = &mut self.question {
+                        if let Some(q) = self.questions.front_mut() {
                             match q.click(m.column, m.row) {
                                 Outcome::Act(a) => return self.act(a),
                                 Outcome::Handled => return Next::Stay,
@@ -1525,16 +1483,17 @@ impl App {
                             Outcome::Handled => return Next::Stay,
                             Outcome::Ignored => {}
                         }
-                        // Click on an open `/` command menu row.
-                        match self.pane().menu.click(m.row) {
-                            Outcome::Act(a) => return self.act(a),
-                            Outcome::Handled => return Next::Stay,
-                            Outcome::Ignored => {}
-                        }
-                        // Unified bottom bar beneath the composer rule.
-                        if self.stash_row == Some(m.row) {
-                            self.click_stash();
-                            return Next::Stay;
+                        // Click on an open `/` command menu row or stash line (hidden during questions).
+                        if self.questions.is_empty() {
+                            match self.pane().menu.click(m.row) {
+                                Outcome::Act(a) => return self.act(a),
+                                Outcome::Handled => return Next::Stay,
+                                Outcome::Ignored => {}
+                            }
+                            if self.stash_row == Some(m.row) {
+                                self.click_stash();
+                                return Next::Stay;
+                            }
                         }
                         if self.bottom_row == Some(m.row) {
                             if let Some((x0, x1)) = self.footer_cols
@@ -1547,7 +1506,7 @@ impl App {
                             if let Some(cols) = &self.pane().status.context_cols
                                 && cols.contains(&m.column)
                             {
-                                self.overlay = Some(Box::new(StatsPanel));
+                                self.set_overlay(Some(Box::new(StatsPanel)));
                                 return Next::Stay;
                             }
                             if self.pane().transcript.scroll > 0 {
@@ -1577,14 +1536,10 @@ impl App {
                             self.pane().transcript.image_at(m.column, m.row)
                         {
                             let label = label.to_owned();
-                            let raw_path = path.to_path_buf();
-                            let path = if raw_path.is_absolute() {
-                                raw_path
-                            } else {
-                                self.cwd.join(raw_path)
-                            };
+                            let path = path.to_path_buf();
+                            let path = self.cwd.join(path);
                             self.gallery.request(&path, None);
-                            self.overlay = Some(Box::new(ExpandedImage { label, path }));
+                            self.set_overlay(Some(Box::new(ExpandedImage { label, path })));
                             return Next::Stay;
                         }
                         self.pane().transcript.toggle_stretch_at(m.row);
@@ -1615,15 +1570,7 @@ impl App {
             && let Some(sel) = self.selection
             && sel.anchor != sel.focus
         {
-            let text = &self.selected_text;
-            if !text.is_empty() && term::copy_to_clipboard(text).is_ok() {
-                let n = text.lines().count();
-                self.show_toast(if n > 1 {
-                    format!("✓ Copied {n} lines")
-                } else {
-                    "✓ Copied".into()
-                });
-            }
+            self.copy_selection();
             return Next::Stay;
         }
         self.selection = None;
@@ -1662,7 +1609,7 @@ impl App {
         // Typing into the composer follows the transcript again.
         let typing = matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace)
             && !key.modifiers.contains(KeyModifiers::CONTROL);
-        if typing && self.overlay.is_none() && !self.dock.focused {
+        if typing && self.overlay.is_none() && self.questions.is_empty() && !self.dock.focused {
             self.pane().transcript.scroll = 0;
         }
         // The first keystroke of a message is the earliest sign a request is coming.
@@ -1685,10 +1632,12 @@ impl App {
     /// `c` on an empty draft answers a context-full notice.
     fn context_choice(&mut self, key: &KeyEvent) -> Option<Next> {
         let root = &self.stack[0];
-        if !root.session.context_full
+        if self.stack.len() > 1
+            || !root.session.context_full
             || root.session.is_running()
             || !root.composer.model.draft.text.is_empty()
             || self.overlay.is_some()
+            || !self.questions.is_empty()
             || self.dock.focused
             || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
         {
@@ -1702,59 +1651,23 @@ impl App {
 
     /// Overlay first, then the focused composer.
     fn route(&mut self, key: &KeyEvent) -> Outcome {
-        let now = Instant::now();
-        let settings = self.handle.settings();
         let model = self.handle.model();
-        let yolo = self.handle.yolo();
-        let height = self.screen_height.max(1);
-        let Self {
-            term,
-            stack,
-            dock,
-            question,
-            overlay,
-            gallery,
-            details,
-            reduced_motion,
-            mouse,
-            stash,
-            ..
-        } = self;
-        let (pane, root_session) = agents::focus(stack);
-        let (session, root, agent) =
-            agents::shown(&pane.session, pane.agent.as_deref(), root_session);
-        let cx = Cx {
-            now,
-            session,
-            settings,
-            model: &model,
-            gallery,
-            graphics: term.graphics(),
-            details: *details,
-            yolo,
-            dock_focused: dock.focused,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: stash.as_slice(),
-            reduced_motion: *reduced_motion,
-            screen_height: height,
-            scrolled: pane.transcript.scroll > 0,
-            mouse: *mouse,
-            root,
-            agent,
-        };
-        match overlay {
-            Some(o) => o.key(key, &cx),
-            None if question.is_some() => question.as_mut().unwrap().key(key, &cx),
-            None if dock.focused => dock.key(key, &cx),
-            None => {
-                pane.menu.draft.clone_from(&pane.composer.model.draft.text);
-                match pane.menu.key(key, &cx) {
-                    Outcome::Ignored => pane.composer.key(key, &cx),
-                    taken => taken,
-                }
-            }
+        let Focused { mut cx, overlay, question, dock, menu, composer, .. } =
+            self.components(Instant::now(), &model);
+        cx.screen_height = cx.screen_height.max(1);
+        if let Some(o) = overlay {
+            return o.key(key, &cx);
+        }
+        if let Some(q) = question {
+            return q.key(key, &cx);
+        }
+        if dock.focused {
+            return dock.key(key, &cx);
+        }
+        menu.draft.clone_from(&composer.model.draft.text);
+        match menu.key(key, &cx) {
+            Outcome::Ignored => composer.key(key, &cx),
+            taken => taken,
         }
     }
 
@@ -1778,20 +1691,14 @@ impl App {
             {
                 self.pane().transcript.scroll = 0;
             }
-            KeyCode::Char('d') if ctrl => {
-                if armed == Some('d') {
+            KeyCode::Char(c @ ('c' | 'd')) if ctrl => {
+                if armed == Some(c) {
                     return self.request_quit();
                 }
-                self.quit_until = Some(('d', Instant::now() + QUIT_WINDOW));
-            }
-            KeyCode::Char('c') if ctrl => {
-                if armed == Some('c') {
-                    return self.request_quit();
-                }
-                if running {
+                if c == 'c' && running {
                     self.handle.cancel();
                 }
-                self.quit_until = Some(('c', Instant::now() + QUIT_WINDOW));
+                self.quit_until = Some((c, Instant::now() + QUIT_WINDOW));
             }
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => self.step_effort(1),
@@ -1809,6 +1716,10 @@ impl App {
             // Some terminals paste nothing when the clipboard holds only an image.
             self.act(Action::PasteImage);
         } else if let Some(paths) = images::pasted_image_paths(s, &self.cwd) {
+            if self.pane().agent.is_some() {
+                self.show_toast("Images can only be attached in main chat");
+                return;
+            }
             for path in paths {
                 self.attach_file(path);
             }
@@ -1848,7 +1759,8 @@ impl App {
     fn finish_turn(&mut self, result: &Result<TurnReport>) {
         self.root()
             .end_turn(result.as_ref().err().map(|e| format!("{e:#}")));
-        self.restore_steers();
+        // Only restore unsent mid-turn steers here; keep Alt+Enter follow-ups intact for clean_end.
+        self.restore_steers(false);
         self.root().queue.clear_steers();
         let clean_end = result.as_ref().is_ok_and(|r| !r.cancelled && !r.context_full);
         if !clean_end && !self.followups.is_empty() {
@@ -1877,21 +1789,17 @@ impl App {
         self.dirty = true;
     }
 
-    /// Run a slash command (`None`), or turn the draft into a user turn.
+    /// Run a slash command (`None`), or turn the draft into a user turn (always on main).
     async fn command(&mut self, raw: &str) -> Option<Start> {
-        let prompt = self.pane().composer.model.expand(raw);
-        let cmd = prompt.trim();
+        let prompt = self.stack[0].composer.model.expand(raw);
         self.dirty = true;
-        match cmd {
-            "/kill" => {
-                let n = self.handle.kill_background_jobs().await;
-                self.note(format!("Stopped {n} background commands"), Tone::Accent);
-                return None;
-            }
-            _ => {}
+        if prompt.trim() == "/kill" {
+            let n = self.handle.kill_background_jobs().await;
+            self.note(format!("Stopped {n} background commands"), Tone::Accent);
+            return None;
         }
         let media = self.prepare_attachments(raw)?;
-        self.pane().transcript.scroll = 0;
+        self.stack[0].transcript.scroll = 0;
         self.root().push_user(&prompt, media.shown);
         self.maybe_generate_title(&prompt);
         Some(Start::User(prompt, media.images, media.audio))
@@ -1900,7 +1808,7 @@ impl App {
     /// New messages and steers use the same encoding and modality checks. Never send
     /// just a label if an attachment can't be read: keep the entire editable draft.
     fn prepare_attachments(&mut self, raw: &str) -> Option<Attachments> {
-        let composer = &self.pane().composer.model;
+        let composer = &self.stack[0].composer.model;
         let images = composer.images_in(raw);
         let audio = composer.audio_in(raw);
         let mut media = Attachments::default();
@@ -1913,7 +1821,7 @@ impl App {
             ("audio", "audio", !audio.is_empty()),
         ] {
             if present && !model.accepts(kind) {
-                self.pane().composer.model.set(raw);
+                self.stack[0].composer.model.set(raw);
                 self.note(
                     format!("↳ {} doesn't take {what} · /model to switch, or remove it · draft kept", model.display_name),
                     Tone::Accent,
@@ -1933,7 +1841,7 @@ impl App {
                     });
                 }
                 Err(e) => {
-                    self.pane().composer.model.set(raw);
+                    self.stack[0].composer.model.set(raw);
                     self.note(format!("! [Image #{}] {e:#} · draft kept", chip.n), Tone::Error);
                     return None;
                 }
@@ -1943,7 +1851,7 @@ impl App {
             match voice::encode_audio(&chip) {
                 Ok(att) => media.audio.push(att),
                 Err(e) => {
-                    self.pane().composer.model.set(raw);
+                    self.stack[0].composer.model.set(raw);
                     self.note(format!("! [Audio #{}] {e:#} · draft kept", chip.n), Tone::Error);
                     return None;
                 }
@@ -1967,32 +1875,6 @@ fn cwd_label(cwd: &Path) -> String {
     clean(&label.to_string_lossy()).replace('\n', " ")
 }
 
-/// Apply a warm selection background across cells between `(col, row)` endpoints.
-fn paint_selection(buf: &mut ratatui::buffer::Buffer, area: Rect, a: (u16, u16), b: (u16, u16)) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let clamp = |(c, r): (u16, u16)| {
-        (
-            c.clamp(area.x, area.right() - 1),
-            r.clamp(area.y, area.bottom() - 1),
-        )
-    };
-    let (a, b) = (clamp(a), clamp(b));
-    let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let style = ratatui::style::Style::new().bg(crate::ui::theme::select_bg());
-    for row in r0..=r1 {
-        let start_c = if row == r0 { c0 } else { area.x };
-        let end_c = if row == r1 { c1 } else { area.right() - 1 };
-        let rect = Rect::new(start_c, row, end_c - start_c + 1, 1);
-        buf.set_style(rect, style);
-    }
-}
-
 async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -2000,22 +1882,11 @@ async fn sleep_until(at: Option<Instant>) {
     }
 }
 
-/// What ended the idle wait.
-enum Idle {
-    Send(String),
-    Wake(Wakeup),
-    Compact,
-    PastCeiling,
-    NewThread,
-    OpenThread(String),
-    Quit,
-}
-
 /// The interactive chat. Returns why it exited: quit, `/new`, or `/resume` / subagent thread.
 pub async fn chat(
     engine: &mut Engine,
     handle: EngineHandle,
-    mut events: mpsc::UnboundedReceiver<AgentEvent>,
+    mut events: UnboundedReceiver<AgentEvent>,
     opts: ChatOptions,
 ) -> Result<Exit> {
     let fresh_catalog = Arc::new(Mutex::new(None));
@@ -2067,6 +1938,7 @@ pub async fn chat(
     let (title_tx, mut titles) = mpsc::unbounded_channel();
     let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
     let cwd = std::env::current_dir()?;
+    let (diff, mut diff_rx) = DiffTracker::spawn(cwd.clone());
     let sid = engine.session_id().await;
     let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
     let saved_stash = if opts.demo {
@@ -2103,8 +1975,7 @@ pub async fn chat(
         stack: vec![root],
         agent_panes: HashMap::new(),
         dock: AgentDock::default(),
-        question: None,
-        question_queue: VecDeque::new(),
+        questions: VecDeque::new(),
         overlay: None,
         gallery: Gallery::new(loaded_tx),
         handle,
@@ -2143,78 +2014,110 @@ pub async fn chat(
         usage_tx,
         btw_cancel: None,
         follow_os_theme,
+        diff,
     };
     crate::ui::highlight::preload();
     let mut keys = EventStream::new();
-    loop {
-        let idle = match app.followups.pop_front() {
-            Some(raw) => {
-                app.root().queue.next_turn_sent();
-                Idle::Send(raw)
-            }
-            None => loop {
-                app.draw()?;
-                let deadline = app.deadline();
-                tokio::select! {
-                    biased;
-                    input = keys.next() => {
-                        let Some(Ok(input)) = input else { break Idle::Quit };
-                        match app.input(input) {
-                            Next::Stay => {}
-                            Next::Send(raw) => break Idle::Send(raw),
-                            Next::Quit => break Idle::Quit,
-                            Next::NewThread => break Idle::NewThread,
-                            Next::OpenThread(id) => break Idle::OpenThread(id),
-                            Next::Compact => break Idle::Compact,
-                            Next::PastCeiling => break Idle::PastCeiling,
-                            Next::EditDraft => {
-                                let text = app.draft_text();
-                                let result = app.term.suspend(term::vim(&text)).await?;
-                                app.edited(result);
-                            }
-                        }
-                    }
-                    // A background command exited or a subagent wrote: wake the model.
-                    wake = engine.next_wakeup() => break Idle::Wake(wake),
-                    Some(msg) = loaded.recv() => app.loaded(msg),
-                    Some(title) = titles.recv() => {
-                        app.thread_title = Some(title);
-                        app.dirty = true;
-                    }
-                    Some(()) = usage_rx.recv() => {
-                        app.dirty = true;
-                    }
-                    Some(light) = theme_rx.recv() => {
-                        if crate::ui::theme::set_light(light) {
-                            app.dirty = true;
-                        }
-                    }
-                    Some(ev) = events.recv() => app.event(ev),
-                    _ = sleep_until(deadline) => app.timer(),
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    // Both loops prioritize terminal input over background updates. While a turn is
+    // running, drain up to 64 engine events per frame to keep up with streaming text.
+    let mut background = async |app: &mut App, events: &mut UnboundedReceiver<AgentEvent>, batch: usize| -> Next {
+        tokio::select! {
+            biased;
+            _ = async {
+                #[cfg(unix)]
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                    return;
                 }
-            },
+                std::future::pending::<()>().await
+            } => return Next::Quit,
+            _ = async {
+                #[cfg(unix)]
+                if let Some(s) = sighup.as_mut() {
+                    s.recv().await;
+                    return;
+                }
+                std::future::pending::<()>().await
+            } => return Next::Quit,
+            Some(msg) = loaded.recv() => return app.loaded(msg),
+            Some(stat) = diff_rx.recv() => {
+                app.diff.stat = Some(stat);
+                app.dirty = true;
+            }
+            Some(title) = titles.recv() => {
+                app.thread_title = Some(title);
+                app.dirty = true;
+            }
+            Some(()) = usage_rx.recv() => app.dirty = true,
+            Some(light) = theme_rx.recv() => app.dirty |= crate::ui::theme::set_light(light),
+            Some(ev) = events.recv() => {
+                app.event(ev);
+                for _ in 1..batch {
+                    let Ok(ev) = events.try_recv() else { break };
+                    app.event(ev);
+                }
+            }
+            _ = sleep_until(app.deadline()) => app.timer(),
+        }
+        Next::Stay
+    };
+    loop {
+        let idle = if let Some(raw) = app.followups.pop_front() {
+            app.root().queue.next_turn_sent();
+            Next::Send(raw)
+        } else {
+            app.draw()?;
+            tokio::select! {
+                biased;
+                input = keys.next() => match input {
+                    Some(Ok(input)) => app.input(input),
+                    _ => Next::Quit,
+                },
+                // A background command exited or a subagent wrote: wake the model.
+                wake = engine.next_wakeup() => Next::Wake(wake),
+                next = background(&mut app, &mut events, 1) => next,
+            }
         };
-        app.stack[0].transcript.pose = mascot::CUES.len();
+        if !matches!(idle, Next::Stay | Next::EditDraft) {
+            app.stack[0].transcript.pose = mascot::CUES.len();
+        }
         let start = match idle {
-            Idle::Quit => {
+            Next::Stay => continue,
+            Next::EditDraft => {
+                let text = app.draft_text();
+                let result = app.term.suspend(term::vim(&text)).await?;
+                app.edited(result);
+                continue;
+            }
+            Next::Quit => {
                 app.shutdown_background().await;
                 return Ok(Exit::Quit);
             }
-            Idle::NewThread => return Ok(Exit::NewThread),
-            Idle::OpenThread(id) => return Ok(Exit::OpenThread(id)),
-            Idle::Send(raw) if matches!(raw.trim(), "/quit" | "/exit") => {
+            Next::NewThread => {
+                app.shutdown_background().await;
+                return Ok(Exit::NewThread);
+            }
+            Next::OpenThread(id) => {
+                app.shutdown_background().await;
+                return Ok(Exit::OpenThread(id));
+            }
+            Next::Send(raw) if matches!(raw.trim(), "/quit" | "/exit") => {
                 app.shutdown_background().await;
                 return Ok(Exit::Quit);
             }
-            Idle::Send(raw) => match app.command(&raw).await {
+            Next::Send(raw) => match app.command(&raw).await {
                 Some(start) => start,
                 None => continue,
             },
-            Idle::Wake(wake) => {
+            Next::Wake(wake) => {
                 app.root().apply_wakeup(&wake);
                 Start::Wake(wake)
             }
-            Idle::Compact => {
+            Next::Compact => {
                 app.show_toast("Compacting context…");
                 app.draw()?;
                 let res = engine.compact().await;
@@ -2232,7 +2135,7 @@ pub async fn chat(
                 continue;
             }
             // The last request never went out; ask the model to carry on from its history.
-            Idle::PastCeiling => {
+            Next::PastCeiling => {
                 engine.allow_past_ceiling();
                 app.note("↳ Continuing past the ceiling at 2× cost", Tone::Muted);
                 Start::User("Continue.".into(), Vec::new(), Vec::new())
@@ -2240,97 +2143,52 @@ pub async fn chat(
         };
         app.root().begin_turn(Instant::now());
         app.dirty = true;
-        let result = match start {
-            Start::User(prompt, images, audio) => {
-                let run = engine.run_turn_media(&prompt, images, audio);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut usage_rx, &mut theme_rx).await?
-            }
-            Start::Wake(wake) => {
-                let run = engine.run_wakeup_turn(&wake);
-                drive(&mut app, Box::pin(run), &mut keys, &mut events, &mut loaded, &mut titles, &mut usage_rx, &mut theme_rx).await?
-            }
+        let mut run: Pin<Box<dyn Future<Output = Result<TurnReport>> + '_>> = match start {
+            Start::User(ref prompt, images, audio) => Box::pin(engine.run_turn_media(prompt, images, audio)),
+            Start::Wake(ref wake) => Box::pin(engine.run_wakeup_turn(wake)),
         };
-        let Some(result) = result else { return Ok(Exit::Quit) };
-        app.finish_turn(&result);
-    }
-}
-
-type Run<'a> = Pin<Box<dyn Future<Output = Result<TurnReport>> + 'a>>;
-
-/// Drive one turn with live input: steers, Esc, scrolling and Vim keep working. `None`: the
-/// user quit mid-turn.
-async fn drive(
-    app: &mut App,
-    mut run: Run<'_>,
-    keys: &mut EventStream,
-    events: &mut mpsc::UnboundedReceiver<AgentEvent>,
-    loaded: &mut mpsc::UnboundedReceiver<Loaded>,
-    titles: &mut mpsc::UnboundedReceiver<String>,
-    usage_rx: &mut mpsc::UnboundedReceiver<()>,
-    theme_rx: &mut mpsc::UnboundedReceiver<bool>,
-) -> Result<Option<Result<TurnReport>>> {
-    let result = loop {
-        app.draw()?;
-        let deadline = app.deadline();
-        tokio::select! {
-            biased;
-            result = &mut run => break result,
-            input = keys.next() => {
-                let next = match input {
+        // Keep steers, Esc, scrolling and Vim live during a turn.
+        let result = loop {
+            app.draw()?;
+            let next = tokio::select! {
+                biased;
+                result = &mut run => break result,
+                input = keys.next() => match input {
                     Some(Ok(input)) => app.input(input),
                     _ => Next::Quit,
-                };
-                match next {
-                    Next::Quit => {
-                        app.handle.cancel();
-                        app.shutdown_background().await;
-                        let _ = run.await;
-                        return Ok(None);
-                    }
-                    Next::EditDraft => {
-                        let text = app.draft_text();
-                        // Vim owns the TTY, but the model and its tools keep going.
-                        let (edited, done) = {
-                            let edit = app.term.suspend(term::vim(&text));
-                            tokio::pin!(edit);
-                            tokio::select! {
-                                edited = &mut edit => (edited?, None),
-                                result = &mut run => (edit.await?, Some(result)),
-                            }
-                        };
-                        app.edited(edited);
-                        if let Some(result) = done {
-                            break result;
+                },
+                next = background(&mut app, &mut events, 64) => next,
+            };
+            match next {
+                Next::Quit => {
+                    app.handle.cancel();
+                    app.shutdown_background().await;
+                    let _ = run.await;
+                    return Ok(Exit::Quit);
+                }
+                Next::EditDraft => {
+                    let text = app.draft_text();
+                    // Vim owns the TTY, but the model and its tools keep going.
+                    let (edited, done) = {
+                        let edit = app.term.suspend(term::vim(&text));
+                        tokio::pin!(edit);
+                        tokio::select! {
+                            edited = &mut edit => (edited?, None),
+                            result = &mut run => (edit.await?, Some(result)),
                         }
+                    };
+                    app.edited(edited);
+                    if let Some(result) = done {
+                        break result;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            Some(msg) = loaded.recv() => app.loaded(msg),
-            Some(title) = titles.recv() => {
-                app.thread_title = Some(title);
-                app.dirty = true;
-            }
-            Some(()) = usage_rx.recv() => {
-                app.dirty = true;
-            }
-            Some(light) = theme_rx.recv() => {
-                if crate::ui::theme::set_light(light) {
-                    app.dirty = true;
-                }
-            }
-            Some(ev) = events.recv() => {
-                app.event(ev);
-                for _ in 0..63 {
-                    let Ok(ev) = events.try_recv() else { break };
-                    app.event(ev);
-                }
-            }
-            _ = sleep_until(deadline) => app.timer(),
+        };
+        drop(run);
+        while let Ok(ev) = events.try_recv() {
+            app.event(ev);
         }
-    };
-    while let Ok(ev) = events.try_recv() {
-        app.event(ev);
+        app.finish_turn(&result);
     }
-    Ok(Some(result))
 }

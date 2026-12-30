@@ -179,7 +179,7 @@ impl TokenUsage {
     /// Output tokens per second while generating, if this response was timed.
     pub fn output_rate(&self) -> Option<f64> {
         (self.generation_ms > 0 && self.output_tokens > 0)
-            .then(|| self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
+            .then_some(self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
     }
 
     pub fn cache_hit_ratio(&self) -> f64 {
@@ -465,7 +465,7 @@ pub fn clamp_id(id: &str) -> String {
     if id.len() <= 64 {
         id.to_string()
     } else {
-        id[..64].to_string()
+        id[..id.floor_char_boundary(64)].to_string()
     }
 }
 
@@ -503,6 +503,10 @@ pub enum AgentEvent {
     ModelRequestStarted {
         /// Counts model calls within this engine, across turns.
         model_call: u64,
+    },
+    /// The stream went quiet for a while (`waiting: true`) or resumed (`waiting: false`).
+    ModelWaiting {
+        waiting: bool,
     },
     /// Reasoning began and ended. Usually under a second for Astra, often with no summary.
     ReasoningStarted {
@@ -584,6 +588,11 @@ pub enum AgentEvent {
         duration_ms: u64,
     },
     SteerInjected {
+        text: String,
+    },
+    /// A `message` sent successfully, including from inside a `code` program.
+    MessageSent {
+        to: String,
         text: String,
     },
     /// A subagent started under the parent's `Agent` activity. Its thread can be resumed by

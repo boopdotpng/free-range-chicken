@@ -177,35 +177,17 @@ fn alias(token: &str) -> &str {
 
 /// Built-in Lean 4 syntax highlighter (syntect's default syntax set doesn't ship Lean).
 fn highlight_lean(code: &str, light: bool) -> Highlighted {
-    let (plain, keyword, command, ty, ctor, string, number, comment, op) = if light {
-        (
-            Style::new().fg(Color::Rgb(51, 51, 51)),
-            Style::new().fg(Color::Rgb(167, 29, 93)),
-            Style::new().fg(Color::Rgb(121, 93, 163)),
-            Style::new().fg(Color::Rgb(0, 134, 179)),
-            Style::new().fg(Color::Rgb(0, 92, 197)),
-            Style::new().fg(Color::Rgb(24, 54, 145)),
-            Style::new().fg(Color::Rgb(0, 134, 179)),
-            Style::new()
-                .fg(Color::Rgb(150, 152, 150))
-                .add_modifier(Modifier::ITALIC),
-            Style::new().fg(Color::Rgb(167, 29, 93)),
-        )
-    } else {
-        (
-            Style::new().fg(Color::Rgb(192, 197, 206)),
-            Style::new().fg(Color::Rgb(180, 142, 173)),
-            Style::new().fg(Color::Rgb(208, 135, 112)),
-            Style::new().fg(Color::Rgb(235, 203, 139)),
-            Style::new().fg(Color::Rgb(143, 161, 179)),
-            Style::new().fg(Color::Rgb(163, 190, 140)),
-            Style::new().fg(Color::Rgb(208, 135, 112)),
-            Style::new()
-                .fg(Color::Rgb(101, 115, 126))
-                .add_modifier(Modifier::ITALIC),
-            Style::new().fg(Color::Rgb(143, 161, 179)),
-        )
-    };
+    let style = |dark, bright| Style::new().fg(if light { bright } else { dark });
+    let plain = style(Color::Rgb(192, 197, 206), Color::Rgb(51, 51, 51));
+    let keyword = style(Color::Rgb(180, 142, 173), Color::Rgb(167, 29, 93));
+    let command = style(Color::Rgb(208, 135, 112), Color::Rgb(121, 93, 163));
+    let ty = style(Color::Rgb(235, 203, 139), Color::Rgb(0, 134, 179));
+    let ctor = style(Color::Rgb(143, 161, 179), Color::Rgb(0, 92, 197));
+    let string = style(Color::Rgb(163, 190, 140), Color::Rgb(24, 54, 145));
+    let number = style(Color::Rgb(208, 135, 112), Color::Rgb(0, 134, 179));
+    let comment = style(Color::Rgb(101, 115, 126), Color::Rgb(150, 152, 150))
+        .add_modifier(Modifier::ITALIC);
+    let op = style(Color::Rgb(143, 161, 179), Color::Rgb(167, 29, 93));
 
     let push = |runs: &mut Vec<(Style, String)>, style: Style, text: &str| {
         if text.is_empty() {
@@ -230,40 +212,24 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
         let mut i = 0;
 
         while i < line.len() {
-            // Inside a nested `/- ... -/` block comment.
-            if block_depth > 0 {
-                let start = i;
-                while i < line.len() && block_depth > 0 {
-                    if line[i..].starts_with("/-") {
-                        block_depth += 1;
-                        i += 2;
-                    } else if line[i..].starts_with("-/") {
-                        block_depth -= 1;
-                        i += 2;
-                    } else {
-                        i += line[i..].chars().next().map_or(1, char::len_utf8);
-                    }
-                }
-                push(&mut runs, comment, &line[start..i]);
-                continue;
-            }
             // Line comment `-- ...`
-            if line[i..].starts_with("--") {
+            if block_depth == 0 && line[i..].starts_with("--") {
                 push(&mut runs, comment, &line[i..]);
                 break;
             }
-            // Block comment open `/-`
-            if line[i..].starts_with("/-") {
+            // Nested `/- ... -/` comments can span multiple lines.
+            if block_depth > 0 || line[i..].starts_with("/-") {
                 let start = i;
-                block_depth = 1;
-                i += 2;
-                while i < line.len() && block_depth > 0 {
+                while i < line.len() {
                     if line[i..].starts_with("/-") {
                         block_depth += 1;
                         i += 2;
                     } else if line[i..].starts_with("-/") {
                         block_depth -= 1;
                         i += 2;
+                        if block_depth == 0 {
+                            break;
+                        }
                     } else {
                         i += line[i..].chars().next().map_or(1, char::len_utf8);
                     }
@@ -276,8 +242,11 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
                 let start = i;
                 i += 1;
                 while i < line.len() {
-                    if bytes[i] == b'\\' && i + 1 < line.len() {
-                        i += 2;
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < line.len() {
+                            i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        }
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;
@@ -292,35 +261,17 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
             if bytes[i] == b'#' {
                 let start = i;
                 i += 1;
-                while i < line.len() {
-                    let ch = line[i..].chars().next().unwrap();
-                    if ch.is_alphanumeric() || ch == '_' {
-                        i += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
+                i += line[i..]
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(line.len() - i);
                 let style = if i > start + 1 { command } else { op };
                 push(&mut runs, style, &line[start..i]);
                 continue;
             }
             // Dot-constructor / projection like `.light`, `.dark`
-            if bytes[i] == b'.'
-                && line[i + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic() || c == '_')
-            {
+            if bytes[i] == b'.' && line[i + 1..].starts_with(is_lean_ident_start) {
                 let start = i;
-                i += 1;
-                while i < line.len() {
-                    let ch = line[i..].chars().next().unwrap();
-                    if is_lean_ident_cont(ch) {
-                        i += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
+                i = lean_ident_end(line, i + 1);
                 push(&mut runs, ctor, &line[start..i]);
                 continue;
             }
@@ -342,21 +293,11 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
             // Identifier or keyword (including Unicode Greek/math idents like `α`, `β`)
             if is_lean_ident_start(ch) {
                 let start = i;
-                i += ch.len_utf8();
-                while i < line.len() {
-                    let next = line[i..].chars().next().unwrap();
-                    if is_lean_ident_cont(next) {
-                        i += next.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
+                i = lean_ident_end(line, i + ch.len_utf8());
                 let word = &line[start..i];
                 let style = if is_lean_keyword(word) {
                     keyword
-                } else if is_lean_builtin_type(word)
-                    || word.chars().next().is_some_and(char::is_uppercase)
-                {
+                } else if is_lean_builtin_type(word) || ch.is_uppercase() {
                     ty
                 } else {
                     plain
@@ -392,8 +333,10 @@ fn is_lean_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
 
-fn is_lean_ident_cont(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?')
+fn lean_ident_end(line: &str, start: usize) -> usize {
+    let tail = &line[start..];
+    let ends = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '\'' | '!' | '?');
+    start + tail.find(ends).unwrap_or(tail.len())
 }
 
 fn is_lean_builtin_type(w: &str) -> bool {
@@ -525,6 +468,10 @@ mod tests {
         let comment_style = lines[3].iter().find(|(_, t)| t.starts_with("--")).unwrap().0;
         assert_ne!(cmd_style, ctor_style);
         assert!(comment_style.add_modifier.contains(Modifier::ITALIC));
+        // Multi-byte UTF-8 character immediately after backslash in string literal must not panic.
+        let utf8 = "def s := \"\\λ\\→\\é\" -- ok\n";
+        let lines = highlight("lean", utf8).expect("lean utf8 escape");
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]

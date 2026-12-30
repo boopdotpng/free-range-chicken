@@ -19,6 +19,12 @@ fn replay(events: &[Value]) -> Session {
     s
 }
 
+fn restore(history: Value) -> Session {
+    let mut s = Session::new();
+    s.restore(&serde_json::from_value::<Vec<_>>(history).unwrap());
+    s
+}
+
 fn call(id: &str, name: &str) -> Value {
     json!({"type": "tool_call_started", "call_id": id, "name": name})
 }
@@ -61,7 +67,10 @@ fn labels(s: &Session) -> Vec<String> {
             Block::Note(t, _) => format!("N: {t}"),
             Block::Status { text, .. } => format!("J: {text}"),
             Block::Job { text, .. } => format!("B: {text}"),
-            Block::Message { from, text } => format!("M {from}: {text}"),
+            Block::Message { peer, outgoing, text } => {
+                let arrow = if *outgoing { "→" } else { "←" };
+                format!("M {arrow} {peer}: {text}")
+            }
             Block::Image(i) => format!("I: {}", i.label),
             Block::Divider { text, .. } => format!("D: {text}"),
             Block::Question { entries, outcome } => match outcome {
@@ -379,22 +388,17 @@ fn agent_status_follows_the_child_and_the_parent_call() {
 
 #[test]
 fn messages_flow_both_ways() {
-    let msg = |id: &str, to: &str, text: &str| {
-        vec![
+    let msg = |id: &str, aid: &str, to: &str, text: &str| {
+        let mut sent = finish(aid, "agent", true, &format!("Messaged {to}"), "ok");
+        sent["call_id"] = json!(id);
+        [
             call(id, "message"),
-            json!({"type": "tool_input_delta", "call_id": id,
-                "delta": format!("{{\"to\":\"{to}\",")}),
-            json!({"type": "tool_input_delta", "call_id": id,
-                "delta": format!("\"text\":\"{text}\"}}")}),
+            json!({"type": "tool_input_delta", "call_id": id, "delta": format!("{{\"to\":\"{to}\",")}),
+            json!({"type": "tool_input_delta", "call_id": id, "delta": format!("\"text\":\"{text}\"}}")}),
+            json!({"type": "tool_activity_started", "activity_id": aid, "call_id": id,
+                "category": "agent", "label": "Message", "target": to, "from_code_mode": false}),
+            sent,
         ]
-    };
-    let with_call = |mut v: Value, call: &str| {
-        v["call_id"] = json!(call);
-        v
-    };
-    let message_start = |aid: &str, call: &str, to: &str| {
-        json!({"type": "tool_activity_started", "activity_id": aid, "call_id": call,
-            "category": "agent", "label": "Message", "target": to, "from_code_mode": false})
     };
     let mut events = vec![
         call("c1", "agent"),
@@ -404,32 +408,23 @@ fn messages_flow_both_ways() {
         finish("ag1", "agent", true, "Subagent done", "Started agent-1"),
         text("Asking it. "),
     ];
-    events.extend(msg("m1", "agent-1", "also run tests"));
-    events.push(message_start("ma", "m1", "agent-1"));
-    events.push(with_call(
-        finish("ma", "agent", true, "Messaged agent-1", "ok"),
-        "m1",
-    ));
-    for e in msg("k1", "parent", "tests pass") {
-        events.push(sub("ag1", e));
-    }
-    events.push(sub("ag1", message_start("kma", "k1", "parent")));
-    events.push(sub(
-        "ag1",
-        with_call(finish("kma", "agent", true, "Messaged parent", "ok"), "k1"),
-    ));
+    events.extend(msg("m1", "ma", "agent-1", "also run tests"));
+    let reply = msg("k1", "kma", "parent", "tests pass");
+    events.extend(reply.into_iter().map(|e| sub("ag1", e)));
     let mut s = replay(&events);
     let l = labels(&s);
     assert_eq!(l[2], "[Messaged Pip]");
-    assert_eq!(l[3], "M agent-1: tests pass");
+    assert_eq!(l[3], "M → agent-1: also run tests");
+    assert_eq!(l[4], "M ← agent-1: tests pass");
     assert_eq!(stretch(&s, 2).steps[0].targets, ["agent-1"]);
     let child = &s.agents["ag1"].session;
     assert_eq!(
         labels(child),
         [
             "U: watch the build",
-            "M parent: also run tests",
-            "[Messaged parent]"
+            "M ← parent: also run tests",
+            "[Messaged parent]",
+            "M → parent: tests pass",
         ]
     );
     // Inbox mail already shown isn't repeated; reports and failures add rows.
@@ -447,8 +442,8 @@ fn messages_flow_both_ways() {
             },
         ],
     });
-    assert_eq!(labels(&s).len(), 5);
-    assert_eq!(labels(&s)[4], "J: agent-1 failed: boom");
+    assert_eq!(labels(&s).len(), 6);
+    assert_eq!(labels(&s)[5], "J: agent-1 failed: boom");
     assert!(matches!(s.agents["ag1"].status(), AgentStatus::Failed(_)));
 }
 
@@ -503,7 +498,7 @@ fn restore_rebuilds_stretches_with_targets() {
 
 #[test]
 fn resume_omits_old_job_batches_without_splitting_receipts() {
-    let history = serde_json::from_value::<Vec<_>>(json!([
+    let s = restore(json!([
         {"kind":"user", "text":"[Background job job_13 (build)] what does this mean?"},
         {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"read", "is_custom":false,
             "arguments":"{\"path\":\"a.rs\"}"},
@@ -513,9 +508,7 @@ fn resume_omits_old_job_batches_without_splitting_receipts() {
         {"kind":"tool_call", "id":"fc_2", "call_id":"c2", "name":"read", "is_custom":false,
             "arguments":"{\"path\":\"b.rs\"}"},
         {"kind":"assistant_message", "text":"Done."}
-    ])).unwrap();
-    let mut s = Session::new();
-    s.restore(&history);
+    ]));
     assert_eq!(labels(&s), [
         "U: [Background job job_13 (build)] what does this mean?",
         "[Read a.rs, b.rs]",
@@ -532,12 +525,10 @@ fn resume_folds_context_into_a_link_to_the_previous_thread() {
         (HANDOFF_HEADER, "continued from an earlier thread"),
     ] {
         let facts = format!("{header}\n\nOriginal request (11:29):\nhelp\n\nEarlier conversation, messages only: /s/conversation.md\nEvery tool call and output: /s/transcript.md");
-        let history = serde_json::from_value::<Vec<_>>(json!([
+        let s = restore(json!([
             {"kind":"user", "text":facts},
             {"kind":"user", "source":"human", "text":"keep going"}
-        ])).unwrap();
-        let mut s = Session::new();
-        s.restore(&history);
+        ]));
         assert_eq!(labels(&s), [format!("D: {label}"), "U: keep going".into()]);
         assert!(matches!(&s.items[0].block, Block::Divider { detail, .. } if detail == "/s/transcript.md"));
     }
@@ -545,7 +536,7 @@ fn resume_folds_context_into_a_link_to_the_previous_thread() {
 
 #[test]
 fn restored_checks_only_show_a_pass_for_a_recorded_success() {
-    let history: Vec<chicken_core::types::HistoryItem> = serde_json::from_value(json!([
+    let s = restore(json!([
         {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"bash", "is_custom":false,
             "arguments":"{\"command\":\"cargo test\"}"},
         {"kind":"tool_call", "id":"fc_2", "call_id":"c2", "name":"bash", "is_custom":false,
@@ -555,9 +546,7 @@ fn restored_checks_only_show_a_pass_for_a_recorded_success() {
         {"kind":"assistant_message", "text":"Retrying."},
         {"kind":"tool_call", "id":"fc_3", "call_id":"c3", "name":"bash", "is_custom":false,
             "arguments":"{\"command\":\"cargo test\"}"}
-    ])).unwrap();
-    let mut s = Session::new();
-    s.restore(&history);
+    ]));
     assert_eq!(stretch(&s, 0).summary(), "Ran cargo test ✗ exit 101, cargo check ✓");
     assert_eq!(stretch(&s, 2).summary(), "Ran cargo test");
     assert_eq!(stretch(&s, 2).beats(false)[0].ok, None);
@@ -688,11 +677,59 @@ fn a_job_that_wakes_the_model_gets_one_compact_row() {
 }
 
 #[test]
+fn session_diffstat_keeps_closed_and_nested_agent_edits_once() {
+    let mut s = replay(&[
+        call("e", "edit"),
+        start("a", "e", "edit", None, false),
+        finish("a", "edit", true, "Edited", "updated a (+2 -1)"),
+        sub("child", call("e", "code")),
+        sub("child", start("a", "e", "edit", None, true)),
+        sub("child", finish("a", "edit", true, "Edited", "updated b (+3 -4)")),
+        sub("child", start("b", "e", "edit", None, true)),
+        sub("child", finish("b", "edit", false, "Failed", "updated c (+7 -9)")),
+        sub("child", sub("nested", start("a", "e", "write", None, false))),
+        sub("child", sub("nested", finish("a", "write", true, "Wrote", r#"{"path":"d","lines":6}"#))),
+    ]);
+    assert_eq!(s.session_diffstat(), Some((11, 5)));
+    assert!(s.remove_agent("nested"));
+    assert_eq!(s.session_diffstat(), Some((11, 5)));
+    assert!(s.remove_agent("child"));
+    assert_eq!(s.session_diffstat(), Some((11, 5)));
+}
+
+#[test]
+fn recent_edits_roll_across_prose_but_not_across_turns() {
+    let mut session = replay(&[
+        call("e1", "edit"),
+        start("a1", "e1", "edit", None, false),
+        finish("a1", "edit", true, "Edited", "update src/main.rs (+1 -0)\nupdate a/lib.rs (+2 -1)"),
+        done("Now checking the other library."),
+        call("e2", "edit"),
+        start("a2", "e2", "edit", None, false),
+        finish("a2", "edit", true, "Edited", "update b/lib.rs (+1 -0)"),
+        call("e3", "edit"),
+        start("a3", "e3", "edit", None, false),
+        finish("a3", "edit", true, "Edited", "update a/lib.rs (+1 -0)"),
+        call("e4", "edit"),
+        start("a4", "e4", "edit", None, false),
+        finish("a4", "edit", false, "Failed", "update ignored.rs"),
+    ]);
+    assert_eq!(
+        session.turn.as_ref().unwrap().edited_summary(),
+        Some("a/lib.rs, b/lib.rs +1")
+    );
+    session.end_turn(None);
+    session.begin_turn(Instant::now());
+    assert_eq!(session.turn.as_ref().unwrap().edited_summary(), None);
+}
+
+#[test]
 fn streaming_edit_accumulates_live_plus_minus_and_shell_tail_clears_on_finish() {
     let s = replay(&[
         call("e1", "edit"),
         json!({"type": "tool_input_delta", "call_id": "e1", "delta": "*** Begin Patch\n*** Update File: src/app.rs\n@@\n-old1\n-old2\n+new1\n"}),
         json!({"type": "tool_input_delta", "call_id": "e1", "delta": "+new2\n+new3\n*** Update File: src/ui.rs\n+hi\n"}),
+        json!({"type": "tool_input_delta", "call_id": "e1", "delta": " unchanged context\n"}),
     ]);
     let step = &stretch(&s, 0).steps[0];
     assert_eq!(step.live_diffstat, Some((4, 2)));
@@ -735,72 +772,24 @@ fn standalone_image_closes_open_stretch_so_subsequent_work_goes_below() {
 
 #[test]
 fn restores_persisted_question_blocks_on_resume() {
-    use chicken_core::types::{HistoryItem, QuestionAnswer, QuestionResponse, UserSource};
-
-    let history = vec![
-        HistoryItem::User {
-            source: UserSource::Human,
-            text: "ask me".into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![],
-        },
-        HistoryItem::ToolCall {
-            id: "fc_1".into(),
-            call_id: "c1".into(),
-            name: "ask".into(),
-            is_custom: false,
-            arguments: "{}".into(),
-        },
-        HistoryItem::ToolOutput {
-            call_id: "c1".into(),
-            is_custom: false,
-            output: "Question sent to the user (q_1). Their answer will arrive when they respond."
-                .into(),
-            images: vec![],
-        },
-        HistoryItem::User {
-            source: UserSource::Wakeup,
-            text: "[question q_1 answered]\nStorage: SQLite".into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![QuestionResponse {
-                answers: vec![QuestionAnswer {
-                    header: Some("Storage".into()),
-                    question: "Where should sessions live?".into(),
-                    selected: vec!["SQLite".into()],
-                    other: None,
-                }],
-                cancelled: false,
-                timed_out: false,
-            }],
-        },
-        HistoryItem::User {
-            source: UserSource::Wakeup,
-            text: "[question q_2] The user did not answer.".into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![QuestionResponse {
-                answers: vec![QuestionAnswer {
-                    header: None,
-                    question: "Deploy now?".into(),
-                    selected: vec![],
-                    other: None,
-                }],
-                cancelled: true,
-                timed_out: true,
-            }],
-        },
-    ];
-    let mut s = Session::new();
-    s.restore(&history);
+    let s = restore(json!([
+        {"kind":"user", "source":"human", "text":"ask me"},
+        {"kind":"tool_call", "id":"fc_1", "call_id":"c1", "name":"ask", "is_custom":false, "arguments":"{}"},
+        {"kind":"tool_output", "call_id":"c1", "is_custom":false,
+            "output":"Question sent to the user (q_1). Their answer will arrive when they respond."},
+        {"kind":"user", "source":"wakeup", "text":"[question q_1 answered]\nStorage: SQLite",
+            "questions":[{"answers":[{"header":"Storage", "question":"Where should sessions live?",
+                "selected":["SQLite"]}]}]},
+        {"kind":"user", "source":"wakeup", "text":"[question q_2] The user did not answer.",
+            "questions":[{"answers":[{"question":"Deploy now?", "selected":[]}],
+                "cancelled":true, "timed_out":true}]}
+    ]));
     assert_eq!(labels(&s), ["U: ask me", "Q: Storage=SQLite", "Q: unanswered"]);
 }
 
 #[test]
 fn yolo_fence_transitions_render_as_dividers_live_and_on_restore() {
     use chicken_core::engine::{YOLO_DISABLED_NOTICE, YOLO_ENABLED_NOTICE};
-    use chicken_core::types::{HistoryItem, UserSource};
 
     let mut live = Session::new();
     live.apply(&AgentEvent::FenceChanged { yolo: true });
@@ -813,31 +802,11 @@ fn yolo_fence_transitions_render_as_dividers_live_and_on_restore() {
         ]
     );
 
-    let history = vec![
-        HistoryItem::User {
-            source: UserSource::Context,
-            text: YOLO_ENABLED_NOTICE.into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![],
-        },
-        HistoryItem::User {
-            source: UserSource::Human,
-            text: "retry".into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![],
-        },
-        HistoryItem::User {
-            source: UserSource::Context,
-            text: YOLO_DISABLED_NOTICE.into(),
-            images: vec![],
-            audio: vec![],
-            questions: vec![],
-        },
-    ];
-    let mut restored = Session::new();
-    restored.restore(&history);
+    let restored = restore(json!([
+        {"kind":"user", "source":"context", "text":YOLO_ENABLED_NOTICE},
+        {"kind":"user", "source":"human", "text":"retry"},
+        {"kind":"user", "source":"context", "text":YOLO_DISABLED_NOTICE}
+    ]));
     assert_eq!(
         labels(&restored),
         [

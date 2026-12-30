@@ -69,6 +69,7 @@ impl Component for ImagePreview {
             .is_some_and(|(p, t, g, _)| p == path && *t == tag && *g == cx.graphics);
         if !hit {
             let note = match cx.gallery.get(path) {
+                Some(Slot::Pasting) => "pasting…",
                 Some(Slot::Failed(_)) => "can't preview",
                 _ => "loading…",
             };

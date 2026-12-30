@@ -39,6 +39,7 @@ const MAX_SAMPLES: u64 = SAMPLE_RATE as u64 * MAX_DURATION.as_secs();
 const PERMISSION_HINT: &str = "allow microphone access for your terminal app in System Settings > \
      Privacy & Security > Microphone, then restart the terminal";
 
+#[derive(Default)]
 struct Shared {
     /// f32 bits of the RMS of the most recent buffer, 0..1.
     level: AtomicU32,
@@ -70,24 +71,8 @@ impl Recording {
             .map_err(|e| describe(e, "could not read the microphone's input format"))?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
-        let channels = config.channels as usize;
-        let rate = config.sample_rate;
-
-        let shared = Arc::new(Shared {
-            level: AtomicU32::new(0),
-            samples: AtomicU64::new(0),
-            capped: AtomicBool::new(false),
-            error: Mutex::new(None),
-        });
-        let (tx, rx) = mpsc::channel();
-        let sink = Sink {
-            shared: shared.clone(),
-            tx,
-            channels,
-            resampler: Resampler::new(rate, SAMPLE_RATE),
-            mono: Vec::new(),
-            resampled: Vec::new(),
-        };
+        let (sink, rx) = Sink::new(config.channels as usize, config.sample_rate);
+        let shared = sink.shared.clone();
         let stream = match format {
             SampleFormat::I8 => build::<i8>(&device, config, sink, &shared),
             SampleFormat::I16 => build::<i16>(&device, config, sink, &shared),
@@ -144,6 +129,16 @@ pub struct RemoteRecording {
     started: Instant,
 }
 
+impl Drop for RemoteRecording {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl RemoteRecording {
     pub fn start(addr: &str) -> Result<Self> {
         let mut stream = BridgeStream::connect(addr).map_err(|_| {
@@ -156,30 +151,12 @@ impl RemoteRecording {
             .write_all(bridge::OP_MIC)
             .context("sending mic bridge handshake")?;
         stream.flush()?;
-        let mut status = [0u8; 1];
-        stream
-            .read_exact(&mut status)
-            .context("reading mic bridge handshake")?;
-        if status[0] != 0 {
-            let mut msg = String::new();
-            let _ = stream.read_to_string(&mut msg);
-            bail!(
-                "remote mic error: {}",
-                if msg.trim().is_empty() {
-                    "failed to open microphone on host"
-                } else {
-                    msg.trim()
-                }
-            );
+        if stream.read_array().context("reading mic bridge handshake")? != [0] {
+            bail!("remote mic error: {}", stream.read_error("failed to open microphone on host"));
         }
         let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
         let mut rx_stream = stream.try_clone()?;
-        let shared = Arc::new(Shared {
-            level: AtomicU32::new(0),
-            samples: AtomicU64::new(0),
-            capped: AtomicBool::new(false),
-            error: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::default());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_t = shared.clone();
         let stop_t = stop_flag.clone();
@@ -187,34 +164,25 @@ impl RemoteRecording {
             .name("chicken-remote-mic".into())
             .spawn(move || {
                 let mut collected = Vec::<i16>::new();
-                let mut buf = [0u8; 4096];
-                let mut carry: Option<u8> = None;
+                // Reserve one byte for samples split across two reads.
+                let mut buf = [0u8; 4097];
+                let mut carry = 0;
                 let mut floats = Vec::<f32>::with_capacity(2048);
                 while !stop_t.load(Ordering::Relaxed) {
-                    match rx_stream.read(&mut buf) {
+                    match rx_stream.read(&mut buf[carry..carry + 4096]) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let mut idx = 0usize;
+                            let len = carry + n;
                             floats.clear();
-                            if let Some(prev) = carry.take() {
-                                let s = i16::from_le_bytes([prev, buf[0]]);
+                            for pair in buf[..len].as_chunks::<2>().0 {
+                                let s = i16::from_le_bytes(*pair);
                                 floats.push(s as f32 / i16::MAX as f32);
                                 if (collected.len() as u64) < MAX_SAMPLES {
                                     collected.push(s);
                                 }
-                                idx = 1;
                             }
-                            while idx + 1 < n {
-                                let s = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
-                                floats.push(s as f32 / i16::MAX as f32);
-                                if (collected.len() as u64) < MAX_SAMPLES {
-                                    collected.push(s);
-                                }
-                                idx += 2;
-                            }
-                            if idx < n {
-                                carry = Some(buf[idx]);
-                            }
+                            carry = len % 2;
+                            buf[0] = buf[len - 1];
                             shared_t
                                 .samples
                                 .store(collected.len() as u64, Ordering::Relaxed);
@@ -230,7 +198,9 @@ impl RemoteRecording {
                         Err(e)
                             if matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
                             ) =>
                         {
                             continue;
@@ -283,31 +253,18 @@ impl RemoteRecording {
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 pub fn serve_mic_stream(mut stream: BridgeStream) {
     let rec = match Recording::start() {
-        Ok(r) => {
-            if stream.write_all(&[0u8]).is_err() {
-                return;
-            }
-            let _ = stream.flush();
-            r
-        }
-        Err(e) => {
-            let _ = stream.write_all(&[1u8]);
-            let _ = stream.write_all(e.to_string().as_bytes());
-            let _ = stream.flush();
-            return;
-        }
+        Ok(r) => r,
+        Err(e) => return stream.send_error(&e.to_string()),
     };
-    let Recording {
-        stream: audio_stream,
-        rx,
-        ..
-    } = rec;
+    if stream.write_all(&[0]).is_err() {
+        return;
+    }
+    let _ = stream.flush();
     let mut bytes = Vec::<u8>::with_capacity(4096);
     // Check periodically whether the remote client closed the socket (recording stopped).
     let _ = stream.set_nonblocking(true);
-    let mut peer_closed = false;
-    while !peer_closed {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+    loop {
+        match rec.rx.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
                 bytes.clear();
                 for s in chunk {
@@ -315,31 +272,28 @@ pub fn serve_mic_stream(mut stream: BridgeStream) {
                 }
                 let _ = stream.set_nonblocking(false);
                 if stream.write_all(&bytes).is_err() {
-                    peer_closed = true;
+                    break;
                 }
                 let _ = stream.set_nonblocking(true);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut probe = [0u8; 1];
                 match stream.read(&mut probe) {
-                    Ok(0) => peer_closed = true,
+                    Ok(0) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => peer_closed = true,
+                    Err(_) => break,
                     Ok(_) => {}
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let _ = audio_stream.pause();
-    drop(audio_stream);
+    let _ = rec.stream.pause();
 }
 
 #[cfg(not(any(target_os = "macos", feature = "local-mic")))]
 pub fn serve_mic_stream(mut stream: BridgeStream) {
-    let _ = stream.write_all(&[1u8]);
-    let _ = stream.write_all(b"local microphone capture is not compiled on this host");
-    let _ = stream.flush();
+    stream.send_error("local microphone capture is not compiled on this host");
 }
 
 /// Serve the local microphone and clipboard over loopback TCP (`chicken mic-serve`).
@@ -585,6 +539,19 @@ struct Sink {
 
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 impl Sink {
+    fn new(channels: usize, rate: u32) -> (Self, Receiver<Vec<i16>>) {
+        let (tx, rx) = mpsc::channel();
+        let sink = Self {
+            shared: Arc::new(Shared::default()),
+            tx,
+            channels,
+            resampler: Resampler::new(rate, SAMPLE_RATE),
+            mono: Vec::new(),
+            resampled: Vec::new(),
+        };
+        (sink, rx)
+    }
+
     fn push<T>(&mut self, data: &[T])
     where
         T: Sample,
@@ -862,21 +829,9 @@ mod tests {
     #[cfg(any(target_os = "macos", feature = "local-mic"))]
     #[test]
     fn sink_caps_and_reports_level() {
-        let shared = Arc::new(Shared {
-            level: AtomicU32::new(0),
-            samples: AtomicU64::new(MAX_SAMPLES - 10),
-            capped: AtomicBool::new(false),
-            error: Mutex::new(None),
-        });
-        let (tx, rx) = mpsc::channel();
-        let mut sink = Sink {
-            shared: shared.clone(),
-            tx,
-            channels: 1,
-            resampler: Resampler::new(SAMPLE_RATE, SAMPLE_RATE),
-            mono: Vec::new(),
-            resampled: Vec::new(),
-        };
+        let (mut sink, rx) = Sink::new(1, SAMPLE_RATE);
+        let shared = sink.shared.clone();
+        shared.samples.store(MAX_SAMPLES - 10, Ordering::Relaxed);
         sink.push(&[0.5f32; 100]);
         assert!((f32::from_bits(shared.level.load(Ordering::Relaxed)) - 0.5).abs() < 1e-6);
         assert!(shared.capped.load(Ordering::Relaxed));
@@ -920,20 +875,7 @@ mod tests {
 #[ignore]
 fn perf_audio() {
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let mut sink = Sink {
-        shared: Arc::new(Shared {
-            level: AtomicU32::new(0),
-            samples: AtomicU64::new(0),
-            capped: AtomicBool::new(false),
-            error: Mutex::new(None),
-        }),
-        tx,
-        channels: 2,
-        resampler: Resampler::new(48_000, SAMPLE_RATE),
-        mono: vec![],
-        resampled: vec![],
-    };
+    let (mut sink, rx) = Sink::new(2, 48_000);
     let stereo = [0.25f32; 960]; // 10 ms buffers, fed without sleeping
     let mut samples = Vec::with_capacity(60_000);
     for _ in 0..60_000 {

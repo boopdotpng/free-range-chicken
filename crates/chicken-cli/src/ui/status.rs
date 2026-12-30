@@ -57,44 +57,22 @@ impl Component for StatusLine {
         let width = area.width.saturating_sub(BOTTOM_INSET * 2);
         let rect = Rect::new(area.x + BOTTOM_INSET, area.y, width, 1);
 
-        if let Some(n) = cx.quit_confirm {
+        let jobs = &cx.session.jobs;
+        let loops = &cx.root.loops;
+        let spans = if let Some(n) = cx.quit_confirm {
             let s = if n == 1 { "" } else { "s" };
-            let line = Line::from(truncate(
-                vec![
-                    Span::styled(
-                        format!("{n} background task{s} running · kill & exit? "),
-                        Style::new().fg(accent()).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("(y/n)", muted()),
-                ],
-                width as usize,
-            ));
-            line.render(rect, canvas.buf);
-            return;
-        }
-
-        if let Some(msg) = cx.toast {
-            Line::from(truncate(
-                vec![Span::styled(msg.to_owned(), green())],
-                width as usize,
-            ))
-            .render(rect, canvas.buf);
-            return;
-        }
-
-        if cx.dock_focused {
-            Line::from(truncate(
-                vec![Span::styled(
-                    "↑↓ select · ↵ switch · s stop · x close · esc composer",
-                    dim(),
-                )],
-                width as usize,
-            ))
-            .render(rect, canvas.buf);
-            return;
-        }
-
-        if cx.scrolled {
+            vec![
+                Span::styled(
+                    format!("{n} background task{s} running · kill & exit? "),
+                    Style::new().fg(accent()).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("(y/n)", muted()),
+            ]
+        } else if let Some(msg) = cx.toast {
+            vec![Span::styled(msg.to_owned(), green())]
+        } else if cx.dock_focused {
+            vec![Span::styled("↑↓ select · ↵ switch · s stop · x close · esc composer", dim())]
+        } else if cx.scrolled {
             let mut spans = vec![Span::styled(
                 if cx.mouse {
                     "↑ Scrolled · click to return"
@@ -103,17 +81,12 @@ impl Component for StatusLine {
                 },
                 muted(),
             )];
-            let nj = cx.session.jobs.len();
+            let nj = jobs.len();
             if nj > 0 {
                 spans.push(Span::styled(format!("  · {JOB_GLYPH} {nj} bg"), dim()));
             }
-            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
-            return;
-        }
-
-        let jobs = &cx.session.jobs;
-        let loops = &cx.root.loops;
-        if let Some(first) = jobs.first() {
+            spans
+        } else if let Some(first) = jobs.first() {
             let n = jobs.len();
             let ms = cx.now.saturating_duration_since(first.since).as_millis() as u64;
             let mut spans = vec![Span::styled(
@@ -138,11 +111,8 @@ impl Component for StatusLine {
             } else if cx.mouse {
                 spans.push(Span::styled(" · click to peek", dim()));
             }
-            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
-            return;
-        }
-
-        if let Some(first) = loops.first() {
+            spans
+        } else if let Some(first) = loops.first() {
             let countdown = chicken_core::loops::format_countdown(first.secs_until_next());
             let label = if loops.len() == 1 {
                 format!(
@@ -152,33 +122,25 @@ impl Component for StatusLine {
             } else {
                 format!("{} loops · next in {countdown}", loops.len())
             };
-            let spans = vec![
+            vec![
                 Span::styled("↻ ", accent()),
                 Span::styled(label, muted()),
                 Span::styled(" · /loop stop", dim()),
-            ];
-            Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
-            return;
-        }
-
-        if cx.quit_armed.is_none()
+            ]
+        } else if cx.quit_armed.is_none()
             && let Some(label) = context_label(cx.session, cx.model.context_window)
             && label.width() <= width as usize
         {
             self.context_cols = Some(rect.x..rect.x + label.width() as u16);
             label.render(rect, canvas.buf);
             return;
-        }
-
-        // The AgentDock directly below already shows every chick's live status; keep this bar
-        // to a quiet keyboard hint instead of repeating `◆ N chicks working`.
-        if !cx.root.all_agents().is_empty() {
-            Line::from(truncate(
-                vec![Span::styled("↓ to switch chats", dim())],
-                width as usize,
-            ))
-            .render(rect, canvas.buf);
-        }
+        } else if !cx.root.all_agents().is_empty() {
+            // The AgentDock below already shows every chick's live status.
+            vec![Span::styled("↓ to switch chats", dim())]
+        } else {
+            return;
+        };
+        Line::from(truncate(spans, width as usize)).render(rect, canvas.buf);
     }
 }
 

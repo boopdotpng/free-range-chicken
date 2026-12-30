@@ -12,10 +12,7 @@ pub fn is_default(slug: &str) -> bool {
 /// `gpt-6.2-sol` → `sol 6.2`; the default model is just `astra`. Anything not shaped like
 /// `gpt-<version>-<family>` stays as its slug.
 pub fn short_name(slug: &str) -> String {
-    let Some(rest) = slug.strip_prefix("gpt-") else {
-        return slug.to_owned();
-    };
-    let Some((version, family)) = rest.split_once('-') else {
+    let Some((version, family)) = slug.strip_prefix("gpt-").and_then(|s| s.split_once('-')) else {
         return slug.to_owned();
     };
     if is_default(slug) {
@@ -78,8 +75,7 @@ pub fn label(requested: &str, applied: Option<&str>, initial: &str) -> Shown<Str
 /// The levels Shift+Up/Down, Shift+Tab, and `/effort` move through on this model.
 /// Never Codex's harness modes (`ultra`, `persistent`): the API rejects them as efforts.
 pub fn efforts(model: &ModelInfo) -> Vec<ReasoningEffort> {
-    let listed: &[ReasoningEffort] = if model.efforts.is_empty() { &EFFORTS } else { &model.efforts };
-    let api: Vec<ReasoningEffort> = listed.iter().copied().filter(|e| e.is_api_level()).collect();
+    let api: Vec<_> = model.efforts.iter().copied().filter(|e| e.is_api_level()).collect();
     if api.is_empty() { EFFORTS.to_vec() } else { api }
 }
 
@@ -92,21 +88,10 @@ pub fn next_effort(current: ReasoningEffort, model: &ModelInfo) -> ReasoningEffo
 /// effort levels, clamping at the lowest and highest levels.
 pub fn step_effort(current: ReasoningEffort, model: &ModelInfo, delta: isize) -> ReasoningEffort {
     let levels = efforts(model);
-    if levels.is_empty() {
-        return current;
-    }
     let cur = model.clamp_effort(current);
-    let idx = levels
-        .iter()
-        .position(|&e| e == cur)
-        .or_else(|| {
-            levels
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (**e as i32 - cur as i32).abs())
-                .map(|(i, _)| i)
-        })
-        .unwrap_or(0) as isize;
+    let idx = levels.iter().enumerate()
+        .min_by_key(|(_, e)| (**e as i32 - cur as i32).abs())
+        .map_or(0, |(i, _)| i as isize);
     let next = (idx + delta).clamp(0, levels.len() as isize - 1) as usize;
     levels[next]
 }

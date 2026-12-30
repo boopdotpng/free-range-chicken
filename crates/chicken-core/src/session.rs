@@ -85,10 +85,7 @@ impl SessionStore {
                 &conversation_path,
                 format!("# chicken conversation `{session_id}`\nMessages only; tool calls are one line per stretch. Every call and output: {}\n\n", transcript_path.display()),
             )?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&events_path)?;
+            let mut f = append_file(&events_path)?;
             write_json_line(
                 &mut f,
                 &json!({
@@ -119,12 +116,8 @@ impl SessionStore {
 
     /// Appends something the user said (a message or steer) to `user_words.jsonl`.
     pub fn record_user_words(&self, w: &crate::handoff::UserWords) -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.session_dir.join("user_words.jsonl"))?;
-        write_json_line(&mut f, &json!({"time": w.time, "text": w.text}))?;
-        Ok(())
+        let mut f = append_file(self.session_dir.join("user_words.jsonl"))?;
+        write_json_line(&mut f, &json!({"time": w.time, "text": w.text}))
     }
 
     /// Everything the user said in this context, oldest first.
@@ -174,10 +167,7 @@ impl SessionStore {
             _ => return Ok(()),
         };
         let steps = std::mem::take(&mut *self.pending_steps.lock().unwrap());
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.conversation_path)?;
+        let mut f = append_file(&self.conversation_path)?;
         if !steps.is_empty() {
             writeln!(f, "_[{}]_\n", stretch_line(&steps))?;
         }
@@ -204,31 +194,19 @@ impl SessionStore {
         // Audio is stored as a WAV file under `attachments/`, never as base64 in events.jsonl.
         let offloaded;
         let item = match item {
-            HistoryItem::User {
-                source,
-                text,
-                images,
-                audio,
-                questions,
-            } if !audio.is_empty() => {
+            HistoryItem::User { source, text, images, audio, questions } if !audio.is_empty() => {
                 offloaded = HistoryItem::User {
                     source: *source,
                     text: text.clone(),
                     images: images.clone(),
-                    audio: audio
-                        .iter()
-                        .map(|a| self.offload_audio(a))
-                        .collect::<Result<_>>()?,
+                    audio: audio.iter().map(|a| self.offload_audio(a)).collect::<Result<_>>()?,
                     questions: questions.clone(),
                 };
                 &offloaded
             }
             other => other,
         };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.events_path)?;
+        let mut f = append_file(&self.events_path)?;
         #[derive(serde::Serialize)]
         struct HistoryLine<'a> {
             r#type: &'static str,
@@ -243,29 +221,16 @@ impl SessionStore {
 
         let _ = self.mirror_conversation(item);
         // Mirror human-readable transcript.md for free-range `/handoff` and `rg` lookup.
-        let mut tf = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.transcript_path)?;
+        let mut tf = append_file(&self.transcript_path)?;
         match item {
-            HistoryItem::User {
-                text,
-                images,
-                audio,
-                ..
-            } => {
+            HistoryItem::User { text, images, audio, .. } => {
                 writeln!(tf, "## User ({})\n", Utc::now().format("%H:%M:%S"))?;
                 for img in images {
                     writeln!(tf, "_[attached image: `{}`]_", img.path)?;
                 }
                 for a in audio {
                     let path = a.path.as_deref().unwrap_or(Path::new("unsaved"));
-                    writeln!(
-                        tf,
-                        "_[audio {} · `{}`]_",
-                        a.duration_label(),
-                        path.display()
-                    )?;
+                    writeln!(tf, "_[audio {} · `{}`]_", a.duration_label(), path.display())?;
                 }
                 writeln!(tf, "{text}\n")?;
             }
@@ -316,7 +281,7 @@ impl SessionStore {
                 )
             };
             let mut val: serde_json::Value = serde_json::from_str(line).with_context(location)?;
-            if val.get("type").and_then(|v| v.as_str()) == Some("history") {
+            if val["type"] == "history" {
                 let mut item = serde_json::from_value(val["item"].take()).with_context(location)?;
                 if let HistoryItem::User { source, text, audio, .. } = &mut item {
                     if *source == UserSource::Legacy
@@ -354,7 +319,8 @@ impl SessionStore {
         Ok(AudioAttachment {
             data_base64: String::new(),
             path: Some(path),
-            ..a.clone()
+            format: a.format.clone(),
+            duration_ms: a.duration_ms,
         })
     }
 
@@ -365,17 +331,14 @@ impl SessionStore {
             return;
         }
         let Some(path) = &a.path else { return };
-        let path = if path.is_relative() {
-            self.session_dir.join(path)
-        } else {
-            path.clone()
-        };
+        let path = self.session_dir.join(path);
         match fs::read(&path) {
             Ok(bytes) => a.data_base64 = BASE64.encode(bytes),
             Err(e) => tracing::warn!("audio attachment {} unreadable: {e}", path.display()),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_turn_telemetry(
         &self,
         model: &str,
@@ -434,17 +397,8 @@ impl SessionStore {
              GROUP BY 1
              ORDER BY 1",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, f64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })?;
+        type Stats = (String, i64, f64, i64, i64, i64, i64);
+        let rows = stmt.query_map([], |r| Stats::try_from(r))?;
 
         let mut out = String::from("Context-Rot & Cache Telemetry (by input token bucket):\n");
         out.push_str("  Bucket    | Calls | Cache% | Tools | Errs | DupReads | Aborts\n");
@@ -555,7 +509,11 @@ pub fn save_thread_title(home: &Path, session_id: &str, title: &str) -> Result<(
 
 /// Load a saved generated title for a session, if one exists.
 pub fn load_thread_title(home: &Path, session_id: &str) -> Option<String> {
-    let raw = fs::read_to_string(home.join("sessions").join(session_id).join("title.txt")).ok()?;
+    read_title(&home.join("sessions").join(session_id))
+}
+
+fn read_title(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("title.txt")).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -619,9 +577,18 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
     let Ok(conn) = Connection::open(&db) else {
         return (TokenUsage::default(), 0);
     };
-    let mut ids = vec![session_id.to_owned()];
-    if let Ok(children) = child_threads(home, session_id) {
-        ids.extend(children.into_iter().map(|c| c.id));
+    let mut queue = std::collections::VecDeque::from([session_id.to_owned()]);
+    let mut seen = std::collections::HashSet::from([session_id.to_owned()]);
+    let mut ids = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        if let Ok(children) = child_threads(home, &id) {
+            for c in children {
+                if seen.insert(c.id.clone()) {
+                    queue.push_back(c.id);
+                }
+            }
+        }
+        ids.push(id);
     }
     let mut total = TokenUsage::default();
     let mut calls = 0u64;
@@ -636,15 +603,7 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
              FROM turn_telemetry
              WHERE session_id = ?1",
             params![id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            },
+            |r| <(i64, i64, i64, i64, i64)>::try_from(r),
         ) else {
             continue;
         };
@@ -668,10 +627,7 @@ fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
         return Ok(None);
     }
     let modified = reader.get_ref().metadata()?.modified()?;
-    let saved_title = fs::read_to_string(path.join("title.txt"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let saved_title = read_title(path);
     // Stop at the opening user message. Tool outputs can dwarf the rest of a thread.
     for line in reader.lines() {
         let event: serde_json::Value = serde_json::from_str(&line?)?;
@@ -748,11 +704,12 @@ fn clip_for_transcript(s: &str) -> String {
     if s.len() <= MAX {
         return s.to_string();
     }
-    let mut cut = MAX;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = s.floor_char_boundary(MAX);
     format!("{}… [{} bytes]", &s[..cut], s.len())
+}
+
+fn append_file(path: impl AsRef<Path>) -> std::io::Result<fs::File> {
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
 // `writeln!(file, "{}", value)` writes individual JSON fragments to the OS.

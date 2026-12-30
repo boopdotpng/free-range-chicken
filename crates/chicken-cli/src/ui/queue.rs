@@ -6,7 +6,7 @@ use super::wrap::truncate;
 use super::{Canvas, Component, Cx};
 use chicken_view::controls::QueueKind;
 use chicken_view::format::one_line;
-use chicken_view::tuning::{QUEUE_GLYPH, QUEUE_ROWS};
+use chicken_view::tuning::{QUEUE_GLYPH, QUEUE_ROWS, TRANSCRIPT_MARGIN};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
@@ -30,20 +30,20 @@ impl Component for QueueLines {
         }
         let top = area.y + 1;
         let avail_rows = (area.height - 1) as usize;
-        // Steers first: they go out at the next tool boundary, next-turn messages after.
-        let mut items: Vec<_> = cx.session.queue.items.iter().collect();
-        items.sort_by_key(|q| q.kind == QueueKind::NextTurn);
-        let width = area.width.saturating_sub(2 * chicken_view::tuning::TRANSCRIPT_MARGIN);
+        // Show the newest drafts first, without changing delivery or ↑ restoration order.
+        let items = &cx.session.queue.items;
+        let visible = items.iter().rev().take(QUEUE_ROWS.min(avail_rows));
+        let edit = items.iter().rev().position(|q| q.kind == QueueKind::Steer);
+        let width = area.width.saturating_sub(2 * TRANSCRIPT_MARGIN);
+        let row = |r: usize| Rect::new(area.x + TRANSCRIPT_MARGIN, top + r as u16, width, 1);
         let w = width as usize;
-        for (r, q) in items.iter().take(QUEUE_ROWS).enumerate() {
-            if r >= avail_rows {
-                return;
-            }
-            let (tag, hint) = match q.kind {
-                QueueKind::Steer => ("queued · ", if r == 0 { "  · ↑ edit" } else { "" }),
-                QueueKind::NextTurn => ("next turn · ", ""),
+        for (r, q) in visible.enumerate() {
+            let tag = match q.kind {
+                QueueKind::Steer => "queued · ",
+                QueueKind::NextTurn => "next turn · ",
             };
-            let used = 2 + tag.len() + hint.len();
+            let hint = if edit == Some(r) { "  · ↑ edit" } else { "" };
+            let used = 2 + tag.chars().count() + hint.chars().count();
             let room = w.saturating_sub(used).max(8);
             let mut spans = vec![
                 Span::styled(format!("{QUEUE_GLYPH} "), accent()),
@@ -53,29 +53,18 @@ impl Component for QueueLines {
             if !hint.is_empty() {
                 spans.push(Span::styled(hint, dim()));
             }
-            Line::from(truncate(spans, w)).render(
-                Rect::new(area.x + chicken_view::tuning::TRANSCRIPT_MARGIN, top + r as u16, width, 1),
-                canvas.buf,
-            );
+            Line::from(truncate(spans, w)).render(row(r), canvas.buf);
         }
         if items.len() > QUEUE_ROWS && avail_rows > QUEUE_ROWS {
             let more = format!("  +{} more", items.len() - QUEUE_ROWS);
-            Line::styled(more, dim()).render(
-                Rect::new(
-                    area.x + chicken_view::tuning::TRANSCRIPT_MARGIN,
-                    top + QUEUE_ROWS as u16,
-                    width,
-                    1,
-                ),
-                canvas.buf,
-            );
+            Line::styled(more, dim()).render(row(QUEUE_ROWS), canvas.buf);
         }
     }
 }
 
 /// First line, truncated; an ellipsis when lines were left out.
 fn summary(text: &str, room: usize) -> String {
-    if text.trim().lines().filter(|l| !l.trim().is_empty()).count() <= 1 {
+    if text.lines().filter(|l| !l.trim().is_empty()).nth(1).is_none() {
         return one_line(text, room);
     }
     let mut s = one_line(text, room.saturating_sub(1).max(1));
@@ -83,4 +72,63 @@ fn summary(text: &str, room: usize) -> String {
         s.push('…');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+
+    #[test]
+    fn renders_newest_queued_messages_first_with_edit_hint_on_newest_steer() {
+        let mut session = chicken_view::Session::new();
+        for i in 1..=6 {
+            session.queue.push_steer(format!("steer {i}"), format!("steer {i}"), vec![]);
+        }
+        let model = chicken_core::models::ModelInfo::default_model();
+        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
+        let cx = Cx {
+            now: std::time::Instant::now(),
+            session: &session,
+            settings: chicken_core::engine::Settings {
+                effort: model.default_effort,
+                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
+                fast: false,
+                tool_mode: chicken_core::profile::ToolMode::Hybrid,
+            },
+            model: &model,
+            gallery: &gallery,
+            graphics: crate::images::Graphics::Halfblocks,
+            details: false,
+            yolo: false,
+            dock_focused: false,
+            quit_armed: None,
+            quit_confirm: None,
+            toast: None,
+            stash: &[],
+            reduced_motion: true,
+            screen_height: 24,
+            scrolled: false,
+            mouse: true,
+            root: &session,
+            diffstat: None,
+            agent: None,
+        };
+        let mut q = QueueLines;
+        let h = q.height(80, &cx);
+        assert_eq!(h, QUEUE_ROWS as u16 + 2);
+        let area = Rect::new(0, 0, 80, h);
+        let mut buf = Buffer::empty(area);
+        q.render(area, &mut Canvas::new(&mut buf), &cx);
+        let rows: Vec<String> = buf
+            .content
+            .chunks(80)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+            .collect();
+        assert!(rows[1].contains("steer 6") && rows[1].contains("↑ edit"), "got: {:?}", rows);
+        assert!(rows[2].contains("steer 5") && !rows[2].contains("↑ edit"));
+        assert!(rows[3].contains("steer 4"));
+        assert!(rows[4].contains("steer 3"));
+        assert!(rows[5].contains("+2 more"));
+    }
 }

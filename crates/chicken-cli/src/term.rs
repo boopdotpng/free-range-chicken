@@ -17,9 +17,11 @@ const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
 const FOCUS_ON: &str = "\x1b[?1004h";
 const FOCUS_OFF: &str = "\x1b[?1004l";
-const PROGRESS_CLEAR: &str = "\x1b]9;4;0;\x07";
-const PROGRESS_WORKING: &str = "\x1b]9;4;3;\x07";
+const PROGRESS_CLEAR: &str = "\x1b]9;4;0\x07";
+const PROGRESS_WORKING: &str = "\x1b]9;4;3\x07";
 const PROGRESS_ERROR: &str = "\x1b]9;4;2;100\x07";
+/// Ghostty auto-clears OSC 9;4 progress indicators after ~15s without an update.
+const PROGRESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Native terminal progress indicator state (OSC 9;4, supported by Ghostty, iTerm2, Windows Terminal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,27 @@ pub struct Term {
     placed: Vec<(Placement, Rect)>,
     last_title: String,
     last_progress: Progress,
+    last_progress_sent: std::time::Instant,
+}
+
+/// Idempotent full terminal restoration (used both on normal drop and in the panic hook).
+pub fn restore_terminal() {
+    let mut out = io::stdout();
+    if let Some(seq) = images::protocol_delete_all(Graphics::detect()) {
+        let _ = out.write_all(seq.as_bytes());
+    }
+    let _ = out.write_all(PROGRESS_CLEAR.as_bytes());
+    let _ = out.write_all(b"\x1b]0;\x07");
+    let _ = out.write_all(FOCUS_OFF.as_bytes());
+    let _ = out.write_all(MOUSE_OFF.as_bytes());
+    let _ = crossterm::execute!(
+        out,
+        EndSynchronizedUpdate,
+        DisableBracketedPaste,
+        crossterm::cursor::Show,
+        crossterm::terminal::LeaveAlternateScreen
+    );
+    let _ = crossterm::terminal::disable_raw_mode();
 }
 
 /// Restores the terminal however the app exits, panics included.
@@ -44,25 +67,31 @@ pub struct Restore;
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        let mut out = io::stdout();
-        if let Some(seq) = images::protocol_delete_all(Graphics::detect()) {
-            let _ = out.write_all(seq.as_bytes());
-        }
-        let _ = out.write_all(PROGRESS_CLEAR.as_bytes());
-        let _ = out.write_all(b"\x1b]0;\x07");
-        let _ = out.write_all(FOCUS_OFF.as_bytes());
-        let _ = out.write_all(MOUSE_OFF.as_bytes());
-        let _ = crossterm::execute!(out, EndSynchronizedUpdate, DisableBracketedPaste);
-        ratatui::restore();
+        restore_terminal();
     }
 }
 
 impl Term {
     /// Enter the alternate screen. Keep the returned guard alive for as long as the UI runs.
     pub fn enter(mouse: bool) -> io::Result<(Self, Restore)> {
-        let term = ratatui::try_init()?;
+        // Install a single panic hook once per process (instead of stacking hooks on every `/new`).
+        static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        PANIC_HOOK.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal();
+                prev(info);
+            }));
+        });
+        crossterm::terminal::enable_raw_mode()?;
         let restore = Restore;
-        crossterm::execute!(io::stdout(), EnableBracketedPaste)?;
+        crossterm::execute!(
+            io::stdout(),
+            crossterm::terminal::EnterAlternateScreen,
+            EnableBracketedPaste
+        )?;
+        let term =
+            DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
         let mut out = io::stdout();
         out.write_all(FOCUS_ON.as_bytes())?;
         if mouse {
@@ -77,6 +106,7 @@ impl Term {
                 placed: Vec::new(),
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
+                last_progress_sent: std::time::Instant::now(),
             },
             restore,
         ))
@@ -119,7 +149,10 @@ impl Term {
             out.push_str(&format!("\x1b]0;{clean_title}\x07"));
             self.last_title = clean_title;
         }
-        if progress != self.last_progress {
+        let now = std::time::Instant::now();
+        let refresh = progress != Progress::Hidden
+            && now.saturating_duration_since(self.last_progress_sent) >= PROGRESS_REFRESH_INTERVAL;
+        if progress != self.last_progress || refresh {
             let seq = match progress {
                 Progress::Hidden => PROGRESS_CLEAR,
                 Progress::Working => PROGRESS_WORKING,
@@ -127,6 +160,7 @@ impl Term {
             };
             out.push_str(seq);
             self.last_progress = progress;
+            self.last_progress_sent = now;
         }
         if !out.is_empty() {
             let mut stdout = io::stdout();
@@ -142,6 +176,13 @@ impl Term {
         let clean: String = message.chars().filter(|c| !c.is_control()).collect();
         let mut stdout = io::stdout();
         write!(stdout, "\x1b]9;{clean}\x07")?;
+        // Force a fresh OSC 9;4 progress update on the next draw in case the terminal
+        // cleared or superseded its progress state on OSC 9.
+        if self.last_progress != Progress::Hidden {
+            self.last_progress_sent = std::time::Instant::now()
+                .checked_sub(PROGRESS_REFRESH_INTERVAL)
+                .unwrap_or_else(std::time::Instant::now);
+        }
         stdout.flush()
     }
 
@@ -164,73 +205,49 @@ impl Term {
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
+            let url: String = link.url.chars().filter(|c| !c.is_control()).collect();
+            let text: String = link.text.chars().filter(|c| !c.is_control()).collect();
             out.push_str(&format!(
                 "\x1b7\x1b[{};{}H\x1b[0m\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\\x1b8",
                 link.y + 1,
                 link.x + 1,
-                link.url,
-                link.text
+                url,
+                text
             ));
         }
-        let want: Vec<(Placement, Rect)> = placements.into_iter().map(|p| (p, area)).collect();
+        let mut want: Vec<_> = placements.into_iter().map(|p| (p, area)).collect();
         if want != self.placed {
-            // Delete placements that disappeared or changed path; keep image data in Kitty RAM
-            // when the same (id, path) merely scrolled to a new row so reposition is instant.
-            for (old, old_area) in &self.placed {
-                let unchanged = want.iter().any(|(w, wa)| w == old && wa == old_area);
-                let same_image_moved = self.graphics == Graphics::Kitty
-                    && want
-                        .iter()
-                        .any(|(w, _)| w.id == old.id && w.path == old.path);
-                if !unchanged
-                    && !same_image_moved
+            // Keep image data in Kitty RAM when the same (id, path) merely scrolled.
+            let kitty = self.graphics == Graphics::Kitty;
+            let uploaded = |list: &[(Placement, Rect)], p: &Placement| {
+                kitty && list.iter().any(|(other, _)| other.id == p.id && other.path == p.path)
+            };
+            for (old, _) in &self.placed {
+                if !uploaded(&want, old)
                     && let Some(seq) = images::protocol_delete(self.graphics, old.id)
                 {
                     out.push_str(&seq);
                 }
             }
-            let mut next_placed = Vec::with_capacity(want.len());
-            for (p, a) in want {
-                let already = self.placed.iter().any(|(old, oa)| old == &p && oa == &a);
-                if already && self.graphics == Graphics::Kitty {
-                    next_placed.push((p, a));
-                    continue;
+            want.retain(|entry| {
+                if kitty && self.placed.contains(entry) {
+                    return true;
                 }
-                let same_uploaded = self.graphics == Graphics::Kitty
-                    && self
-                        .placed
-                        .iter()
-                        .any(|(old, _)| old.id == p.id && old.path == p.path);
-                if same_uploaded
-                    && let Some(seq) = images::protocol_reposition(
-                        self.graphics,
-                        p.id,
-                        p.rect.x,
-                        p.rect.y,
-                        p.rect.width,
-                        p.rect.height,
-                    )
+                let (p, _) = entry;
+                let Rect { x, y, width, height } = p.rect;
+                if uploaded(&self.placed, p)
+                    && let Some(seq) = images::protocol_reposition(self.graphics, p.id, x, y, width, height)
                 {
                     out.push_str(&seq);
-                    next_placed.push((p, a));
-                    continue;
+                    return true;
                 }
-                if let Some(thumb) = gallery.thumb(&p.path)
-                    && let Some(seq) = images::protocol_image(
-                        self.graphics,
-                        p.id,
-                        &thumb,
-                        p.rect.x,
-                        p.rect.y,
-                        p.rect.width,
-                        p.rect.height,
-                    )
-                {
-                    out.push_str(&seq);
-                    next_placed.push((p, a));
-                }
-            }
-            self.placed = next_placed;
+                let Some(thumb) = gallery.thumb(&p.path) else { return false };
+                let Some(seq) = images::protocol_image(self.graphics, p.id, &thumb, x, y, width, height)
+                    else { return false };
+                out.push_str(&seq);
+                true
+            });
+            self.placed = want;
         }
         let mut stdout = io::stdout();
         stdout.write_all(out.as_bytes())?;
@@ -472,49 +489,40 @@ pub fn os_light_mode() -> Option<bool> {
     }
 }
 
+/// The same inclusive, clamped rows for painting and copying a drag selection.
+pub fn selection_rows(area: Rect, a: (u16, u16), b: (u16, u16)) -> impl Iterator<Item = Rect> {
+    let right = area.right().saturating_sub(1).max(area.x);
+    let bottom = area.bottom().saturating_sub(1).max(area.y);
+    let clamp = |(c, r): (u16, u16)| (r.clamp(area.y, bottom), c.clamp(area.x, right));
+    let (a, b) = (clamp(a), clamp(b));
+    let ((r0, c0), (r1, c1)) = (a.min(b), a.max(b));
+    (r0..=r1).take_while(move |_| !area.is_empty()).map(move |row| {
+        let start = if row == r0 { c0 } else { area.x };
+        let end = if row == r1 { c1 } else { right };
+        Rect::new(start, row, end - start + 1, 1)
+    })
+}
+
 /// Extract plain text from a rendered ratatui buffer between two `(col, row)` endpoints.
 pub fn extract_selection_from_buffer(
     buf: &ratatui::buffer::Buffer,
     a: (u16, u16),
     b: (u16, u16),
 ) -> String {
-    let area = buf.area;
-    if area.width == 0 || area.height == 0 {
-        return String::new();
-    }
-    let clamp = |(c, r): (u16, u16)| {
-        (
-            c.clamp(area.x, area.right() - 1),
-            r.clamp(area.y, area.bottom() - 1),
-        )
-    };
-    let (a, b) = (clamp(a), clamp(b));
-    let ((c0, r0), (c1, r1)) = if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let mut lines = Vec::new();
-    for row in r0..=r1 {
-        let start_c = if row == r0 { c0 } else { area.x };
-        let end_c = if row == r1 { c1 } else { area.right() - 1 };
-        let mut line = String::new();
-        for col in start_c..=end_c {
-            let sym = buf[(col, row)].symbol();
-            if !sym.is_empty() {
-                line.push_str(sym);
-            }
+    let mut text = String::new();
+    for row in selection_rows(buf.area, a, b) {
+        let start = text.len();
+        for col in row.x..row.right() {
+            text.push_str(buf[(col, row.y)].symbol());
         }
-        lines.push(line.trim_end().to_owned());
+        text.truncate(start + text[start..].trim_end().len());
+        if !text.is_empty() {
+            text.push('\n');
+        }
     }
-    // Trim leading/trailing empty lines from accidental blank-row drags.
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
+    // Trim accidental trailing blank rows.
+    text.truncate(text.trim_end_matches('\n').len());
+    text
 }
 
 #[cfg(test)]

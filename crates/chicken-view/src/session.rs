@@ -9,10 +9,10 @@ use crate::chunker::Chunker;
 use crate::format::{clean, duration, one_line};
 use crate::stretch::{Outcome, Step, Stretch};
 use crate::tuning::{self, PHASE_HOLD};
-use chicken_core::engine::{InboxItem, Wakeup, is_legacy_job_notification};
+use chicken_core::engine::{InboxItem, Wakeup, YOLO_DISABLED_NOTICE, YOLO_ENABLED_NOTICE, is_legacy_job_notification};
 use chicken_core::handoff::{COMPACTION_HEADER, previous_transcript};
 use chicken_core::types::{
-    AgentEvent, HistoryItem, ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource,
+    AgentEvent, HistoryItem, ImageAttachment, ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -82,8 +82,13 @@ pub enum Block {
     /// A background command finished and woke the idle model: `~ cargo test finished · 8s`.
     /// Completions during a turn update the stretch that started them instead.
     Job { text: String, failed: bool },
-    /// A message between this thread and a subagent (`from` is `parent` or the agent's name).
-    Message { from: String, text: String },
+    /// A message between this thread and another (`peer` is `"parent"` or `"agent-N"`).
+    /// `outgoing == true` means sent by this thread (`→ peer`); `false` means received (`← peer`).
+    Message {
+        peer: String,
+        outgoing: bool,
+        text: String,
+    },
     Note(String, Tone),
     /// A dim rule across the timeline marking a change of context, e.g. `context compacted ·
     /// 247k → fresh`; `detail` (a path) shows with Ctrl+O.
@@ -124,23 +129,12 @@ fn question_block(response: &chicken_core::types::QuestionResponse) -> Block {
         .answers
         .iter()
         .map(|a| {
-            let header = a.header.as_deref().map(clean).filter(|h| !h.is_empty());
-            let question = clean(&a.question);
-            let mut vals = a.selected.clone();
-            if let Some(other) = &a.other
-                && !other.trim().is_empty()
-            {
-                vals.push(other.trim().to_owned());
-            }
-            let answer = if vals.is_empty() {
-                String::new()
-            } else {
-                clean(&vals.join(", "))
-            };
+            let other = a.other.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            let values = a.selected.iter().map(String::as_str).chain(other);
             QuestionEntry {
-                header,
-                question,
-                answer,
+                header: a.header.as_deref().map(clean).filter(|h| !h.is_empty()),
+                question: clean(&a.question),
+                answer: clean(&values.collect::<Vec<_>>().join(", ")),
             }
         })
         .collect();
@@ -154,6 +148,11 @@ pub struct Item {
     pub gap: bool,
     /// Bumped on every change, so frontends can cache layout per item.
     pub rev: u64,
+}
+
+fn step_at(items: &mut [Item], (i, index): StepAt) -> &mut Step {
+    let Block::Stretch(s) = &mut items[i].block else { unreachable!("step outside a stretch") };
+    &mut s.steps[index]
 }
 
 /// What the model is doing right now. Astra reasons in short bursts (usually under a second,
@@ -177,6 +176,14 @@ pub enum Phase {
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub started: Instant,
+    /// Successful file changes, most recent first, across intermediate messages.
+    edited_paths: Vec<String>,
+    /// Compact, disambiguated names for the live display, refreshed only on edits.
+    edited_summary: String,
+    /// Most recent file read in this turn, kept across intermediate updates until edits start.
+    last_read: Option<String>,
+    /// Set when the model wire stream has gone quiet (`ModelWaiting { waiting: true }`).
+    pub waiting_since: Option<Instant>,
     phase: Phase,
     /// The phase on display and since when: changes are held for `PHASE_HOLD` so
     /// sub-second bursts don't flicker.
@@ -194,6 +201,10 @@ impl Turn {
     fn new(now: Instant) -> Self {
         Self {
             started: now,
+            edited_paths: Vec::new(),
+            edited_summary: String::new(),
+            last_read: None,
+            waiting_since: None,
             phase: Phase::Waiting,
             shown: Phase::Waiting,
             shown_since: now,
@@ -201,6 +212,35 @@ impl Turn {
             streamed_bytes: 0,
             last_byte: None,
         }
+    }
+
+    fn record_edits(&mut self, paths: &[String]) {
+        for path in paths {
+            self.edited_paths.retain(|p| p != path);
+            self.edited_paths.insert(0, path.clone());
+        }
+        let labels = activity::disambiguate_paths(&self.edited_paths);
+        self.edited_summary = self.edited_paths.iter().take(2)
+            .map(|p| labels.get(p).unwrap_or(p).as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.edited_paths.len() > 2 {
+            self.edited_summary.push_str(&format!(" +{}", self.edited_paths.len() - 2));
+        }
+    }
+
+    pub fn edited_summary(&self) -> Option<&str> {
+        (!self.edited_summary.is_empty()).then_some(&self.edited_summary)
+    }
+
+    fn record_read(&mut self, name: &str) {
+        if !name.is_empty() && !name.contains(char::is_control) {
+            self.last_read = Some(name.to_owned());
+        }
+    }
+
+    pub fn last_read(&self) -> Option<&str> {
+        self.last_read.as_deref()
     }
 
     fn enter(&mut self, phase: Phase, now: Instant) {
@@ -272,7 +312,7 @@ pub enum AgentStatus {
 impl AgentStatus {
     pub fn label(&self) -> &str {
         match self {
-            Self::Running => "working",
+            Self::Running => "running",
             Self::Idle => "idle",
             Self::Stopped => "stopped",
             Self::Closed => "closed",
@@ -282,7 +322,7 @@ impl AgentStatus {
 }
 
 /// One subagent started from this thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentView {
     pub activity_id: String,
     /// How models address it (`agent-1`).
@@ -304,15 +344,8 @@ impl AgentView {
     fn new(activity_id: &str, task: &str) -> Self {
         Self {
             activity_id: activity_id.to_owned(),
-            name: String::new(),
-            session_id: None,
             task: task.to_owned(),
-            from_code: false,
-            stopped: false,
-            closed: false,
-            failed: None,
-            session: Session::default(),
-            last_active: None,
+            ..Self::default()
         }
     }
 
@@ -386,6 +419,11 @@ pub fn job_row(command: &str, exit_code: Option<i32>, duration_ms: u64) -> Strin
     text
 }
 
+fn fence_divider(yolo: bool) -> Block {
+    let text = if yolo { "yolo on · credential fence off" } else { "yolo off · credential fence on" };
+    Block::Divider { text: text.into(), detail: String::new() }
+}
+
 /// A user-role input isn't necessarily a message from the user. Only use text
 /// recognition for old, untagged inputs; an explicit human source always wins.
 fn restored_input(source: UserSource, text: &str) -> Option<Block> {
@@ -398,18 +436,8 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
             Tone::Error,
         )),
         UserSource::Context if text.starts_with("<agent>\n") => None,
-        UserSource::Context if text == chicken_core::engine::YOLO_ENABLED_NOTICE => {
-            Some(Block::Divider {
-                text: "yolo on · credential fence off".into(),
-                detail: String::new(),
-            })
-        }
-        UserSource::Context if text == chicken_core::engine::YOLO_DISABLED_NOTICE => {
-            Some(Block::Divider {
-                text: "yolo off · credential fence on".into(),
-                detail: String::new(),
-            })
-        }
+        UserSource::Context if text == YOLO_ENABLED_NOTICE => Some(fence_divider(true)),
+        UserSource::Context if text == YOLO_DISABLED_NOTICE => Some(fence_divider(false)),
         UserSource::Context | UserSource::Legacy => {
             let Some(path) = previous_transcript(text) else {
                 return Some(Block::User(clean(text)));
@@ -441,14 +469,19 @@ pub struct Speed {
 impl Speed {
     /// Below this, a response is mostly fixed overhead and its rate is noise.
     const MIN_TIMED_TOKENS: u64 = 20;
+    /// Ignore sub-200ms single-packet bursts that otherwise spike tok/s to thousands.
+    const MIN_TIMED_MS: u64 = 200;
 
     fn record(&mut self, usage: &TokenUsage) {
         if usage.generation_ms == 0 {
             return;
         }
+        self.first_output_ms.push(usage.first_output_ms);
+        if usage.generation_ms < Self::MIN_TIMED_MS {
+            return;
+        }
         self.output_tokens += usage.output_tokens;
         self.generation_ms += usage.generation_ms;
-        self.first_output_ms.push(usage.first_output_ms);
         if usage.output_tokens >= Self::MIN_TIMED_TOKENS {
             self.last_rate = usage.output_rate();
         }
@@ -457,7 +490,7 @@ impl Speed {
     /// Output tokens per second across every timed response, weighted by length.
     pub fn average_rate(&self) -> Option<f64> {
         (self.generation_ms > 0 && self.output_tokens >= Self::MIN_TIMED_TOKENS)
-            .then(|| self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
+            .then_some(self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
     }
 
     /// Median wait from sending a request to its first output.
@@ -490,6 +523,8 @@ pub struct Session {
     pub loops: Vec<chicken_core::loops::LoopSnapshot>,
     /// Subagents by the activity ID of the call that started them (UUIDv7, so in start order).
     pub agents: BTreeMap<String, AgentView>,
+    /// Edits survive closing the agent that made them.
+    closed_diffstat: (usize, usize),
     /// The last turn stopped at the context ceiling and the user hasn't chosen what to do.
     pub context_full: bool,
     /// A background compaction is in flight (the model keeps working meanwhile).
@@ -523,7 +558,6 @@ pub struct Session {
 #[derive(Clone, Debug, Default)]
 struct PatchCounter {
     line_buf: String,
-    line_done: bool,
     added: usize,
     removed: usize,
     files: Vec<String>,
@@ -539,9 +573,7 @@ impl PatchCounter {
         let mut latest_label = None;
         for ch in delta.chars() {
             if ch == '\n' {
-                if let Some(rest) = self.line_buf.strip_prefix("*** ")
-                    && let Some((_, path)) = rest.split_once(" File: ")
-                {
+                if let Some(path) = activity::patch_path(&self.line_buf) {
                     let name = activity::file_name(path);
                     if !name.is_empty() {
                         if !self.files.contains(&name) {
@@ -559,13 +591,8 @@ impl PatchCounter {
                     self.removed += 1;
                 }
                 self.line_buf.clear();
-                self.line_done = false;
-            } else if !self.line_done {
-                if self.line_buf.len() < 160 {
-                    self.line_buf.push(ch);
-                } else {
-                    self.line_done = true;
-                }
+            } else if self.line_buf.len() < 160 {
+                self.line_buf.push(ch);
             }
         }
         latest_label
@@ -604,6 +631,14 @@ fn is_image_path(path: &str) -> bool {
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "webp" | "gif")
     )
+}
+
+// Timing fields and total_tokens belong to individual requests, not the cumulative counters.
+fn accumulate(total: &mut TokenUsage, usage: &TokenUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+    total.cached_input_tokens = total.cached_input_tokens.saturating_add(usage.cached_input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.reasoning_output_tokens = total.reasoning_output_tokens.saturating_add(usage.reasoning_output_tokens);
 }
 
 impl Session {
@@ -657,14 +692,7 @@ impl Session {
         let mut calls = self.usage_calls;
         for agent in self.agents.values() {
             let (u, c) = agent.session.session_usage();
-            total.input_tokens = total.input_tokens.saturating_add(u.input_tokens);
-            total.cached_input_tokens = total
-                .cached_input_tokens
-                .saturating_add(u.cached_input_tokens);
-            total.output_tokens = total.output_tokens.saturating_add(u.output_tokens);
-            total.reasoning_output_tokens = total
-                .reasoning_output_tokens
-                .saturating_add(u.reasoning_output_tokens);
+            accumulate(&mut total, &u);
             calls = calls.saturating_add(c);
         }
         (total, calls)
@@ -673,22 +701,9 @@ impl Session {
     /// Cumulative `(added, removed)` lines across all completed edits in this session and its
     /// subagents, or `None` when nothing has been edited yet.
     pub fn session_diffstat(&self) -> Option<(usize, usize)> {
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        for st in self.stretches() {
-            for step in &st.steps {
-                if let Some((a, r)) = step.diffstat {
-                    added += a;
-                    removed += r;
-                }
-            }
-        }
-        for agent in self.agents.values() {
-            if let Some((a, r)) = agent.session.session_diffstat() {
-                added += a;
-                removed += r;
-            }
-        }
+        let edits = self.stretches().flat_map(|s| &s.steps).filter_map(|s| s.diffstat);
+        let children = self.agents.values().filter_map(|a| a.session.session_diffstat());
+        let (added, removed) = edits.chain(children).fold(self.closed_diffstat, |(a, r), (x, y)| (a + x, r + y));
         (added > 0 || removed > 0).then_some((added, removed))
     }
 
@@ -701,7 +716,20 @@ impl Session {
         self.rev += 1;
         self.track_phase(ev, now);
         match ev {
-            ModelRequestStarted { .. } | ReasoningStarted { .. } | ReasoningDone { .. } => {}
+            ModelRequestStarted { .. } | ReasoningStarted { .. } | ReasoningDone { .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.waiting_since = None;
+                }
+            }
+            ModelWaiting { waiting } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.waiting_since = if *waiting {
+                        Some(turn.waiting_since.unwrap_or(now))
+                    } else {
+                        None
+                    };
+                }
+            }
             TurnStarted { .. } => {
                 if self.turn.is_none() {
                     self.begin_turn(now);
@@ -716,11 +744,15 @@ impl Session {
             }
             TextDone { full, phase } => {
                 self.voice = Voice::from_phase(phase.as_deref());
-                let rest = self.text_chunks.flush();
-                if !rest.is_empty() {
-                    self.append_text(&rest, now);
-                }
-                if self.text.take().is_none() && !full.is_empty() {
+                self.flush_prose(now);
+                if let Some(i) = self.text.take() {
+                    if let Block::Assistant(_, voice) = &mut self.items[i].block
+                        && *voice != self.voice
+                    {
+                        *voice = self.voice;
+                        self.touch(i);
+                    }
+                } else if !full.is_empty() {
                     self.close_stretch(now);
                     self.push(Block::Assistant(clean(full), self.voice), true);
                 }
@@ -733,55 +765,32 @@ impl Session {
                 if let Some(args) = self.message_args.get_mut(call_id) {
                     args.push_str(delta);
                 }
-                // Once the prefix is full, just advance the counter. Don't keep cloning
-                // and parsing the same first kilobyte throughout a long edit.
-                let peeked = self.call_args.get_mut(call_id).filter(|s| s.len() < 1024).map(|buf| {
-                    let take = delta.ceil_char_boundary(1024 - buf.len());
-                    buf.push_str(&delta[..take]);
-                    buf.clone()
-                });
-                if let Some(&at) = self.calls.get(call_id) {
-                    let (tool_name, is_edit_tool) = {
-                        let step = self.step(at);
-                        step.written += delta.len();
-                        // JS and shell previews can grow from a program name to a full target.
-                        if let Some(buf) = peeked
-                            && let Some((kind, target)) = activity::peek_input(&step.tool, &buf)
-                        {
-                            if let Some(k) = kind {
-                                step.base = k;
-                            }
-                            step.preview_target = Some(target);
-                        }
-                        let is_edit_tool = matches!(
-                            step.tool.as_str(),
-                            "edit" | "apply_patch" | "patch"
-                        );
-                        (step.tool.clone(), is_edit_tool)
-                    };
-                    let is_bash_heredoc = matches!(tool_name.as_str(), "bash" | "shell" | "exec")
-                        && self.step(at).base == StepKind::Edit;
-                    if is_edit_tool {
-                        let counter = self.patch_counters.entry(call_id.clone()).or_default();
-                        let file_label = counter.push_patch(delta);
-                        let diffstat = counter.diffstat();
-                        let step = self.step(at);
-                        if let Some(lbl) = file_label {
-                            step.preview_target = Some(lbl);
-                        }
-                        if diffstat.is_some() {
-                            step.live_diffstat = diffstat;
-                        }
-                    } else if is_bash_heredoc {
-                        let counter = self.patch_counters.entry(call_id.clone()).or_default();
-                        counter.push_heredoc_json(delta);
-                        let diffstat = counter.diffstat();
-                        if diffstat.is_some() {
-                            self.step(at).live_diffstat = diffstat;
-                        }
+                let Some(&at) = self.calls.get(call_id) else { return };
+                let step = step_at(&mut self.items, at);
+                step.written += delta.len();
+                // Don't keep parsing the same first kilobyte throughout a long edit.
+                if let Some(buf) = self.call_args.get_mut(call_id).filter(|s| s.len() < 1024) {
+                    buf.push_str(&delta[..delta.ceil_char_boundary(1024 - buf.len())]);
+                    // After the first edit header, PatchCounter follows the latest file.
+                    if (step.base != StepKind::Edit || step.preview_target.is_none())
+                        && let Some((kind, target)) = activity::peek_input(&step.tool, buf)
+                    {
+                        step.base = kind.unwrap_or(step.base);
+                        step.preview_target = Some(target);
                     }
-                    self.touch(at.0);
                 }
+                let patch = matches!(step.tool.as_str(), "edit" | "apply_patch" | "patch");
+                let heredoc = step.base == StepKind::Edit && activity::is_shell(&step.tool);
+                if patch || heredoc {
+                    let counter = self.patch_counters.entry(call_id.clone()).or_default();
+                    if heredoc {
+                        counter.push_heredoc_json(delta);
+                    } else if let Some(label) = counter.push_patch(delta) {
+                        step.preview_target = Some(label);
+                    }
+                    step.live_diffstat = counter.diffstat().or(step.live_diffstat);
+                }
+                self.touch(at.0);
             }
             ToolCallStarted { call_id, name } => {
                 if name == "ask" {
@@ -828,16 +837,20 @@ impl Session {
                     agent.failed = Some(one_line(detail, 100));
                 }
                 let kind = StepKind::from_activity(*category, "");
-                let step = self.step(at);
+                let changes = (kind == StepKind::Edit && *ok).then(|| activity::edited_paths(detail));
+                if let (Some(turn), Some(paths)) = (&mut self.turn, &changes) {
+                    turn.record_edits(paths);
+                }
+                let step = step_at(&mut self.items, at);
                 step.live_tail.clear();
                 let message = step.base == StepKind::Message;
                 let mark = if *ok { "" } else { "! " };
                 if nested {
                     step.notes.push(format!("{mark}{}", one_line(settled_label, 120)));
                 }
-                if kind == StepKind::Edit && *ok {
-                    step.targets.extend(activity::edited_files(detail));
-                    step.paths.extend(activity::edited_paths(detail));
+                if let Some(paths) = changes {
+                    step.targets.extend(paths.iter().map(|p| activity::file_name(p)));
+                    step.paths.extend(paths);
                     if let Some((a, d)) = activity::edit_diffstat(detail) {
                         let (pa, pd) = step.diffstat.unwrap_or((0, 0));
                         step.diffstat = Some((pa + a, pd + d));
@@ -867,13 +880,17 @@ impl Session {
                     self.patch_counters.remove(cid);
                 }
                 self.touch(at.0);
-                let said = (message && *ok && !nested)
-                    .then(|| call_id.as_ref().and_then(|c| self.message_args.remove(c)))
-                    .flatten()
-                    .and_then(|args| parse_message(&args));
-                if let Some((to, text)) = said {
-                    self.message_sent(at, to, text);
+                if message && *ok && !nested
+                    && let Some(args) = call_id.as_ref().and_then(|c| self.message_args.remove(c))
+                    && let Some((to, text)) = parse_message(&args)
+                {
+                    step_at(&mut self.items, at).notes.push(one_line(&text, 160));
+                    self.touch(at.0);
+                    self.message_sent(to, text, now);
                 }
+            }
+            MessageSent { to, text } => {
+                self.message_sent(to.clone(), clean(text), now);
             }
             ToolOutputTail {
                 activity_id,
@@ -886,21 +903,31 @@ impl Session {
                     .map(|(at, _)| *at)
                     .or_else(|| call_id.as_ref().and_then(|c| self.calls.get(c).copied()));
                 if let Some(at) = target_at {
-                    let step = self.step(at);
+                    let step = step_at(&mut self.items, at);
                     step.live_tail = lines.clone();
                     self.touch(at.0);
                 }
             }
             CodeBlockExecuted {
+                call_id,
                 code,
                 output_preview,
                 ok,
                 ..
             } => {
-                let Some(at) = self.code_steps.pop_front() else {
+                let at = call_id
+                    .as_ref()
+                    .and_then(|cid| self.calls.get(cid).copied())
+                    .inspect(|at| {
+                        if let Some(pos) = self.code_steps.iter().position(|x| x == at) {
+                            self.code_steps.remove(pos);
+                        }
+                    })
+                    .or_else(|| self.code_steps.pop_front());
+                let Some(at) = at else {
                     return;
                 };
-                let step = self.step(at);
+                let step = step_at(&mut self.items, at);
                 let hint = activity::code_preview(code);
                 if !hint.is_empty() {
                     step.code_hint = Some(hint);
@@ -936,20 +963,11 @@ impl Session {
             }
             Subagent { activity_id, event } => self.subagent(activity_id, event, now),
             ImageDisplayed { image, caption } => {
-                self.flush_prose(now);
+                self.end_prose(now);
                 // Close any open stretch first so standalone images stay in chronological
                 // order and scroll up instead of pinning beneath a growing stretch.
                 self.close_stretch(now);
-                let path = PathBuf::from(&image.path);
-                self.push(
-                    Block::Image(ImageRef {
-                        label: one_line(caption, 80),
-                        link: path.clone(),
-                        path,
-                        data_base64: Some(image.data_base64.as_str().into()),
-                    }),
-                    false,
-                );
+                self.push_image(image, one_line(caption, 80));
             }
             UsageUpdated {
                 usage,
@@ -959,26 +977,13 @@ impl Session {
                     turn.tokens += usage.output_tokens;
                     turn.streamed_bytes = 0;
                 }
-                self.total_usage.input_tokens = self
-                    .total_usage
-                    .input_tokens
-                    .saturating_add(usage.input_tokens);
-                self.total_usage.cached_input_tokens = self
-                    .total_usage
-                    .cached_input_tokens
-                    .saturating_add(usage.cached_input_tokens);
-                self.total_usage.output_tokens = self
-                    .total_usage
-                    .output_tokens
-                    .saturating_add(usage.output_tokens);
-                self.total_usage.reasoning_output_tokens = self
-                    .total_usage
-                    .reasoning_output_tokens
-                    .saturating_add(usage.reasoning_output_tokens);
+                accumulate(&mut self.total_usage, usage);
                 self.usage_calls += 1;
                 self.speed.record(usage);
                 self.usage = Some(usage.clone());
                 if let Some(warning) = cache_drop_warning {
+                    self.end_prose(now);
+                    self.close_stretch(now);
                     self.note(format!("↳ {warning}"), Tone::Accent);
                 }
             }
@@ -1067,25 +1072,30 @@ impl Session {
                 self.close_stretch(now);
                 // The parent's `message` reached this subagent mid-turn: the same message the
                 // parent's call already showed here, if it was a direct call.
-                match text.strip_prefix(PARENT_PREFIX) {
-                    Some(said) => {
-                        let said = clean(said);
-                        if !self.has_recent_message("parent", &said) {
-                            let from = "parent".to_owned();
-                            self.push(Block::Message { from, text: said }, true);
+                if text.starts_with(PARENT_PREFIX) {
+                    let sep = format!("\n\n{PARENT_PREFIX}");
+                    for part in text.split(&sep) {
+                        let said = clean(part.strip_prefix(PARENT_PREFIX).unwrap_or(part));
+                        if !said.is_empty() && !self.has_recent_message("parent", false, &said) {
+                            self.push(
+                                Block::Message {
+                                    peer: "parent".to_owned(),
+                                    outgoing: false,
+                                    text: said,
+                                },
+                                true,
+                            );
                         }
                     }
-                    None if !delivered.is_empty() => {
-                        for (steer_text, images) in delivered {
-                            self.push(Block::Steer(clean(&steer_text)), true);
-                            for image in images {
-                                self.push(Block::Image(image), false);
-                            }
+                } else if !delivered.is_empty() {
+                    for (steer_text, images) in delivered {
+                        self.push(Block::Steer(clean(&steer_text)), true);
+                        for image in images {
+                            self.push(Block::Image(image), false);
                         }
                     }
-                    None => {
-                        self.push(Block::Steer(clean(text)), true);
-                    }
+                } else {
+                    self.push(Block::Steer(clean(text)), true);
                 }
             }
             ContextFull {
@@ -1093,6 +1103,7 @@ impl Session {
                 ceiling,
             } => {
                 self.end_prose(now);
+                self.close_stretch(now);
                 self.context_full = true;
                 let text = format!(
                     "context full · {} of {} · /compact · c continue at 2× cost · /new",
@@ -1109,8 +1120,10 @@ impl Session {
                 ..
             } => {
                 self.compacting = false;
+                self.context_full = false;
                 self.usage = None;
                 self.end_prose(now);
+                self.close_stretch(now);
                 let mut text = format!(
                     "context compacted · {} → fresh",
                     crate::format::tokens(*tokens_before)
@@ -1131,18 +1144,15 @@ impl Session {
                 self.context_window = Some(*context_window);
                 if changed {
                     self.end_prose(now);
+                    self.close_stretch(now);
                     let text = crate::models::applied_note(model, *context_window);
                     self.push(Block::Divider { text, detail: String::new() }, true);
                 }
             }
             FenceChanged { yolo } => {
                 self.end_prose(now);
-                let text = if *yolo {
-                    "yolo on · credential fence off"
-                } else {
-                    "yolo off · credential fence on"
-                };
-                self.push(Block::Divider { text: text.into(), detail: String::new() }, true);
+                self.close_stretch(now);
+                self.push(fence_divider(*yolo), true);
             }
             QuestionRequested { .. } => {
                 self.end_prose(now);
@@ -1152,15 +1162,19 @@ impl Session {
             }
             QuestionAnswered { response, .. } => {
                 self.end_prose(now);
+                self.close_stretch(now);
                 self.push(question_block(response), true);
             }
             HandoffTriggered { .. } => {
+                self.context_full = false;
                 self.usage = None;
                 self.end_prose(now);
+                self.close_stretch(now);
                 self.note("Continued in a fresh thread", Tone::Muted);
             }
             Error { message } => {
                 self.end_prose(now);
+                self.close_stretch(now);
                 self.note(format!("! {message}"), Tone::Error);
             }
         }
@@ -1217,36 +1231,32 @@ impl Session {
                 self.add_step(step)
             }
         };
-        let mut command = None;
-        let (shown_kind, shown) = match (kind, target.as_deref()) {
-            (StepKind::Run, Some(raw)) => {
-                let line = activity::command_line(raw);
-                let name = one_line(&line, activity::COMMAND_NAME_CHARS);
-                command = Some(line);
-                (StepKind::Run, name)
-            }
-            (k, Some(t)) => (k, activity::short_target(k, t)),
-            (k, None) => (k, String::new()),
+        let step = step_at(&mut self.items, at);
+        let command = target.as_deref().filter(|_| kind == StepKind::Run).map(activity::command_line);
+        let shown = match &command {
+            Some(line) => one_line(line, activity::COMMAND_NAME_CHARS),
+            None => target.as_deref().map(|t| activity::short_target(kind, t)).unwrap_or_default(),
         };
-        let step = self.step(at);
+        step.outcome = Outcome::Running;
         if nested {
             // The first nested operation proves that the program has started executing.
-            step.outcome = Outcome::Running;
             step.run_started.get_or_insert(now);
-            step.ops.push(shown_kind);
+            step.ops.push(kind);
         } else {
             // A command that only searches or reads counts as that.
             if step.base == StepKind::Run && step.tool != "code" {
-                step.base = shown_kind;
+                step.base = kind;
             }
             step.command = command;
-            step.outcome = Outcome::Running;
             step.run_started = Some(now);
         }
-        if nested && shown_kind == StepKind::Search {
-            step.patterns.extend(Some(shown).filter(|s| !s.is_empty()));
-        } else if !shown.is_empty() && kind != StepKind::Agent {
-            step.targets.push(shown);
+        let read_name = (kind == StepKind::Read && !shown.is_empty()).then(|| shown.clone());
+        if !shown.is_empty() && kind != StepKind::Agent {
+            if nested && kind == StepKind::Search {
+                step.patterns.push(shown);
+            } else {
+                step.targets.push(shown);
+            }
         }
         if kind == StepKind::Read
             && let Some(raw) = target.as_deref()
@@ -1258,6 +1268,9 @@ impl Session {
             if is_image_path(raw) {
                 step.image_path = Some(PathBuf::from(raw));
             }
+        }
+        if let (Some(turn), Some(name)) = (&mut self.turn, read_name) {
+            turn.record_read(&name);
         }
         if kind == StepKind::Agent {
             step.agent = Some(activity_id.to_owned());
@@ -1273,42 +1286,65 @@ impl Session {
     fn subagent(&mut self, activity_id: &str, event: &AgentEvent, now: Instant) {
         use AgentEvent::*;
         // A subagent's background commands outlive it and report to its parent, so every
-        // ancestor tracks them too.
+        // ancestor tracks them in `self.jobs` without attaching them to the ancestor's own
+        // live stretch steps.
         let mut inner = event;
         while let Subagent { event, .. } = inner {
             inner = event;
         }
-        if matches!(
-            inner,
-            BackgroundJobStarted { .. } | BackgroundJobCompleted { .. }
-        ) {
-            self.apply_at(inner, now);
-        }
-        let (said, from) = {
-            let agent = self
-                .agents
-                .entry(activity_id.to_owned())
-                .or_insert_with(|| AgentView::new(activity_id, ""));
-            agent.session.apply_at(event, now);
-            agent.last_active = Some(now);
-            match event {
-                TurnStarted { .. } => {
-                    agent.stopped = false;
-                    agent.failed = None;
+        match inner {
+            BackgroundJobStarted {
+                job_id,
+                command,
+                log_path,
+            } => {
+                if !self.jobs.iter().any(|j| j.id == *job_id) {
+                    self.jobs.push(Job {
+                        id: job_id.clone(),
+                        command: command.clone(),
+                        log_path: log_path.clone(),
+                        since: now,
+                    });
+                    self.rev += 1;
                 }
-                TurnFinished { cancelled, .. } => agent.stopped = *cancelled,
-                _ => {}
             }
-            (std::mem::take(&mut agent.session.to_parent), agent.title())
-        };
-        for text in said {
-            self.push(
-                Block::Message {
-                    from: from.clone(),
-                    text,
-                },
-                true,
-            );
+            BackgroundJobCompleted { job_id, .. } => {
+                let before = self.jobs.len();
+                self.jobs.retain(|j| j.id != *job_id);
+                if self.jobs.len() != before {
+                    self.rev += 1;
+                }
+            }
+            _ => {}
+        }
+        let agent = self.agents.entry(activity_id.to_owned())
+            .or_insert_with(|| AgentView::new(activity_id, ""));
+        agent.session.apply_at(event, now);
+        agent.last_active = Some(now);
+        match event {
+            TurnStarted { .. } => {
+                agent.stopped = false;
+                agent.failed = None;
+            }
+            TurnFinished { cancelled, .. } => agent.stopped = *cancelled,
+            _ => {}
+        }
+        if !agent.session.to_parent.is_empty() {
+            let from = agent.title();
+            for text in std::mem::take(&mut agent.session.to_parent) {
+                if !self.has_recent_message(&from, false, &text) {
+                    self.end_prose(now);
+                    self.close_stretch(now);
+                    self.push(
+                        Block::Message {
+                            peer: from.clone(),
+                            outgoing: false,
+                            text,
+                        },
+                        true,
+                    );
+                }
+            }
         }
         // The stretch that started it shows its progress line.
         if let Some(i) = self.items.iter().rposition(|it| {
@@ -1318,26 +1354,46 @@ impl Session {
         }
     }
 
-    /// A `message` call finished: show it in the recipient's view.
-    fn message_sent(&mut self, at: StepAt, to: String, text: String) {
-        self.step(at)
-            .notes
-            .push(one_line(&text, 160));
-        self.touch(at.0);
+    /// A `message` delivered: show it outgoing in this thread and incoming in the recipient's view.
+    fn message_sent(&mut self, to: String, text: String, now: Instant) {
+        if !self.has_recent_message(&to, true, &text) {
+            self.end_prose(now);
+            self.close_stretch(now);
+            self.push(
+                Block::Message {
+                    peer: to.clone(),
+                    outgoing: true,
+                    text: text.clone(),
+                },
+                true,
+            );
+        }
         if to == "parent" {
             self.to_parent.push(text);
         } else if let Some(agent) = self.agents.values_mut().find(|a| a.name == to)
-            && !agent.session.has_recent_message("parent", &text)
+            && !agent.session.has_recent_message("parent", false, &text)
         {
-            let from = "parent".to_owned();
-            agent.session.push(Block::Message { from, text }, true);
+            agent.session.end_prose(now);
+            agent.session.close_stretch(now);
+            agent.session.push(
+                Block::Message {
+                    peer: "parent".to_owned(),
+                    outgoing: false,
+                    text,
+                },
+                true,
+            );
         }
     }
 
-    /// The same message is already among the last few items.
-    fn has_recent_message(&self, from: &str, text: &str) -> bool {
+    /// The same directional message is already among the last few items.
+    fn has_recent_message(&self, peer: &str, outgoing: bool, text: &str) -> bool {
         self.items.iter().rev().take(50).any(|it| {
-            matches!(&it.block, Block::Message { from: f, text: t } if f == from && t == text)
+            matches!(
+                &it.block,
+                Block::Message { peer: p, outgoing: o, text: t }
+                    if p == peer && *o == outgoing && t == text
+            )
         })
     }
 
@@ -1379,13 +1435,17 @@ impl Session {
                     self.push(Block::Status { text, failed: true }, true);
                 }
                 InboxItem::Message { from, text } => {
-                    // Sent from a code program, its words never streamed as call arguments.
-                    let seen = self.items.iter().rev().take(50).any(|it| {
-                        matches!(&it.block, Block::Message { from: f, text: t } if f == from && t == text)
-                    });
-                    if !seen {
-                        let (from, text) = (from.clone(), clean(text));
-                        self.push(Block::Message { from, text }, true);
+                    let text = clean(text);
+                    // Fallback when a message arrived without a live MessageSent event.
+                    if !self.has_recent_message(from, false, &text) {
+                        self.push(
+                            Block::Message {
+                                peer: from.clone(),
+                                outgoing: false,
+                                text,
+                            },
+                            true,
+                        );
                     }
                 }
                 // Live `AgentEvent::QuestionAnswered` already pushed the `Block::Question`.
@@ -1410,22 +1470,19 @@ impl Session {
 
     /// Remove a closed subagent (and any descendants) from the live UI dock/tree.
     pub fn remove_agent(&mut self, activity_id: &str) -> bool {
-        fn remove_in(map: &mut BTreeMap<String, AgentView>, id: &str) -> bool {
-            if map.remove(id).is_some() {
-                return true;
+        if let Some(agent) = self.agents.remove(activity_id) {
+            if let Some((added, removed)) = agent.session.session_diffstat() {
+                self.closed_diffstat.0 += added;
+                self.closed_diffstat.1 += removed;
             }
-            for agent in map.values_mut() {
-                if remove_in(&mut agent.session.agents, id) {
-                    return true;
-                }
-            }
-            false
+            let (usage, calls) = agent.session.session_usage();
+            accumulate(&mut self.total_usage, &usage);
+            self.usage_calls += calls;
+        } else if !self.agents.values_mut().any(|a| a.session.remove_agent(activity_id)) {
+            return false;
         }
-        let removed = remove_in(&mut self.agents, activity_id);
-        if removed {
-            self.rev += 1;
-        }
-        removed
+        self.rev += 1;
+        true
     }
 
     /// A subagent at any depth, to change.
@@ -1465,14 +1522,10 @@ impl Session {
             .as_ref()
             .filter(|t| t.shown != t.phase)
             .map(|t| t.shown_since + PHASE_HOLD);
-        [
-            self.text_chunks.deadline(),
-            phase,
-        ]
-        .into_iter()
-        .chain(self.agents.values().map(|a| a.session.deadline()))
-        .flatten()
-        .min()
+        self.text_chunks.deadline().into_iter()
+            .chain(phase)
+            .chain(self.agents.values().filter_map(|a| a.session.deadline()))
+            .min()
     }
 
     /// The turn starts now, before the engine acknowledges it.
@@ -1480,6 +1533,17 @@ impl Session {
         self.rev += 1;
         self.context_full = false;
         self.turn = Some(Turn::new(now));
+    }
+
+    fn push_image(&mut self, image: &ImageAttachment, label: String) {
+        let path = PathBuf::from(&image.path);
+        let image = ImageRef {
+            label,
+            link: path.clone(),
+            path,
+            data_base64: Some(image.data_base64.as_str().into()),
+        };
+        self.push(Block::Image(image), false);
     }
 
     pub fn push_user(&mut self, text: &str, images: Vec<ImageRef>) {
@@ -1558,16 +1622,7 @@ impl Session {
                             Some(l) if l.starts_with("Image #") => format!("[{l}]"),
                             _ => format!("[Image #{images}]"),
                         };
-                        let path = PathBuf::from(&image.path);
-                        self.push(
-                            Block::Image(ImageRef {
-                                label,
-                                link: path.clone(),
-                                path,
-                                data_base64: Some(image.data_base64.as_str().into()),
-                            }),
-                            false,
-                        );
+                        self.push_image(image, label);
                     }
                 }
                 HistoryItem::AssistantMessage { text, phase, .. } => {
@@ -1599,11 +1654,7 @@ impl Session {
                         }
                     }
                     step.ended = Some(now);
-                    step.outcome = if step.command.is_some() {
-                        Outcome::Unknown
-                    } else {
-                        Outcome::Ok
-                    };
+                    step.outcome = if step.command.is_some() { Outcome::Unknown } else { Outcome::Ok };
                     pending_calls.insert(call_id, self.add_step(step));
                 }
                 HistoryItem::ToolOutput { call_id, output, .. } => {
@@ -1616,38 +1667,23 @@ impl Session {
                             continue;
                         }
                         self.close_stretch(now);
-                        if trimmed.starts_with("The user dismissed") {
-                            self.push(
-                                Block::Question {
-                                    entries: Vec::new(),
-                                    outcome: QuestionOutcome::Skipped,
-                                },
-                                true,
-                            );
+                        let (entries, outcome) = if trimmed.starts_with("The user dismissed") {
+                            (Vec::new(), QuestionOutcome::Skipped)
                         } else {
-                            let entries = trimmed
-                                .lines()
-                                .filter_map(|l| l.split_once(": "))
-                                .map(|(k, v)| QuestionEntry {
-                                    header: None,
-                                    question: clean(k),
-                                    answer: clean(v),
-                                })
-                                .collect::<Vec<_>>();
-                            if !entries.is_empty() {
-                                self.push(
-                                    Block::Question {
-                                        entries,
-                                        outcome: QuestionOutcome::Answered,
-                                    },
-                                    true,
-                                );
+                            let entries: Vec<_> = trimmed.lines().filter_map(|l| {
+                                let (k, v) = l.split_once(": ")?;
+                                Some(QuestionEntry { header: None, question: clean(k), answer: clean(v) })
+                            }).collect();
+                            if entries.is_empty() {
+                                continue;
                             }
-                        }
+                            (entries, QuestionOutcome::Answered)
+                        };
+                        self.push(Block::Question { entries, outcome }, true);
                         continue;
                     }
                     let Some(at) = pending_calls.remove(call_id) else { continue };
-                    let step = self.step(at);
+                    let step = step_at(&mut self.items, at);
                     let (header, body) = output.split_once('\n').unwrap_or((output, ""));
                     if step.command.is_some() {
                         // The engine prefixes foreground shell output with `exit N · 0.1s`.
@@ -1672,28 +1708,21 @@ impl Session {
                         } else {
                             Outcome::Unknown
                         };
-                    } else if step.kind() == StepKind::Edit {
-                        if let Some(error) = header
-                            .strip_prefix("Error: ")
-                            .or_else(|| header.strip_prefix("Patch failed:"))
-                        {
-                            step.outcome = Outcome::Failed(one_line(error, 60));
-                            step.error_hint = activity::error_hint_line(output);
-                        } else {
-                            let files = activity::edited_files(output);
-                            if !files.is_empty() && step.targets.is_empty() {
-                                step.targets = files;
-                            }
-                            let paths = activity::edited_paths(output);
-                            if !paths.is_empty() {
-                                step.paths = paths;
-                            }
-                            step.diffstat = activity::edit_diffstat(output);
-                            step.outcome = Outcome::Ok;
-                        }
-                    } else if let Some(error) = header.strip_prefix("Error: ") {
+                    } else if let Some(error) = header.strip_prefix("Error: ").or_else(|| {
+                        header.strip_prefix("Patch failed:").filter(|_| step.kind() == StepKind::Edit)
+                    }) {
                         step.outcome = Outcome::Failed(one_line(error, 60));
                         step.error_hint = activity::error_hint_line(output);
+                    } else if step.kind() == StepKind::Edit {
+                        let paths = activity::edited_paths(output);
+                        if !paths.is_empty() {
+                            if step.targets.is_empty() {
+                                step.targets.extend(paths.iter().map(|p| activity::file_name(p)));
+                            }
+                            step.paths = paths;
+                        }
+                        step.diffstat = activity::edit_diffstat(output);
+                        step.outcome = Outcome::Ok;
                     }
                 }
                 _ => {}
@@ -1750,17 +1779,11 @@ impl Session {
         self.items[i].rev = self.rev;
     }
 
-    fn step(&mut self, (i, s): StepAt) -> &mut Step {
-        match &mut self.items[i].block {
-            Block::Stretch(stretch) => &mut stretch.steps[s],
-            _ => unreachable!("step index points at a stretch"),
-        }
-    }
-
     fn count(&mut self, bytes: usize, now: Instant) {
         if let Some(turn) = &mut self.turn {
             turn.streamed_bytes += bytes;
             turn.last_byte = Some(now);
+            turn.waiting_since = None;
         }
     }
 
@@ -1837,30 +1860,23 @@ impl Session {
         self.text = None;
     }
 
-    /// End of turn: close the stretch; steps still open finished (or were interrupted).
     fn promote_final_answer(&mut self) {
-        let mut target = None;
-        for (i, item) in self.items.iter().enumerate().rev() {
-            match &item.block {
-                Block::Assistant(_, Voice::Aside) => {
-                    target = Some(i);
+        for (i, item) in self.items.iter_mut().enumerate().rev() {
+            match &mut item.block {
+                Block::Assistant(_, voice) => {
+                    if *voice == Voice::Aside {
+                        *voice = Voice::Answer;
+                        self.touch(i);
+                    }
                     break;
                 }
-                Block::Assistant(_, Voice::Answer)
-                | Block::Stretch(_)
-                | Block::User(_)
-                | Block::Steer(_) => break,
+                Block::Stretch(_) | Block::User(_) | Block::Steer(_) => break,
                 _ => {}
             }
         }
-        if let Some(i) = target {
-            if let Block::Assistant(_, voice) = &mut self.items[i].block {
-                *voice = Voice::Answer;
-            }
-            self.touch(i);
-        }
     }
 
+    /// End of turn: close the stretch; steps still open finished (or were interrupted).
     fn settle(&mut self, interrupted: bool, now: Instant) {
         self.end_prose(now);
         if let Some(i) = self.stretch
@@ -1884,6 +1900,7 @@ impl Session {
         self.activities.clear();
         self.message_args.clear();
         self.call_args.clear();
+        self.patch_counters.clear();
     }
 }
 
@@ -1893,9 +1910,7 @@ const PARENT_PREFIX: &str = "[message from parent]: ";
 /// `to` and `text` of a `message` call's JSON arguments.
 fn parse_message(args: &str) -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(args).ok()?;
-    let to = v.get("to")?.as_str()?.to_owned();
-    let text = v.get("text")?.as_str()?.to_owned();
-    Some((to, clean(&text)))
+    Some((v.get("to")?.as_str()?.to_owned(), clean(v.get("text")?.as_str()?)))
 }
 
 /// Parse recorded shell duration strings like `2.4s`, `14s`, or `450ms` back to milliseconds.

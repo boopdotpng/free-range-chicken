@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chicken_mcp::McpManager;
 use globset::GlobBuilder;
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ pub struct JobNotification {
 }
 
 type JobExit = Option<(Option<i32>, u64)>;
+type PipeBuffer = Arc<Mutex<Vec<u8>>>;
 
 struct LiveJob {
     id: String,
@@ -62,13 +63,22 @@ struct LiveJob {
     started: Instant,
     log_path: PathBuf,
     stdin: Mutex<Option<ChildStdin>>,
-    stdout_buf: Arc<Mutex<Vec<u8>>>,
-    stderr_buf: Arc<Mutex<Vec<u8>>>,
-    done: Arc<Mutex<JobExit>>,
+    stdout_buf: PipeBuffer,
+    stderr_buf: PipeBuffer,
+    done: Mutex<JobExit>,
     kill_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Who hears about completion: the engine that started the job, or whoever adopted it.
     /// Held while sending so a handover can't lose a notification.
     owner: std::sync::Mutex<mpsc::UnboundedSender<JobNotification>>,
+}
+
+impl LiveJob {
+    async fn status(&self) -> (bool, Option<i32>, u64) {
+        match *self.done.lock().await {
+            Some((exit, dur)) => (false, exit, dur),
+            None => (true, None, self.started.elapsed().as_millis() as u64),
+        }
+    }
 }
 
 pub struct JobTable {
@@ -95,11 +105,7 @@ impl JobTable {
     /// Snapshot of a single job's status: `None` if unknown, else `Some((running, exit_code, duration_ms))`.
     pub async fn job_status(&self, id: &str) -> Option<(bool, Option<i32>, u64)> {
         let job = self.jobs.lock().await.get(id).cloned()?;
-        let done = *job.done.lock().await;
-        match done {
-            None => Some((true, None, job.started.elapsed().as_millis() as u64)),
-            Some((exit, dur)) => Some((false, exit, dur)),
-        }
+        Some(job.status().await)
     }
 
     /// IDs of jobs currently still running.
@@ -120,10 +126,6 @@ struct ReadCacheKey {
     path: PathBuf,
     start: usize,
     end: usize,
-}
-
-struct ReadCacheEntry {
-    mtime: SystemTime,
 }
 
 tokio::task_local! {
@@ -202,7 +204,7 @@ pub struct ToolBroker {
     /// Shared by a parent and its subagents, so job IDs are unique across the tree and a job
     /// outlives the subagent that started it.
     job_table: Arc<JobTable>,
-    read_cache: Mutex<HashMap<ReadCacheKey, ReadCacheEntry>>,
+    read_cache: Mutex<HashMap<ReadCacheKey, SystemTime>>,
     current_turn: AtomicU64,
     pub duplicate_reads_this_turn: AtomicU64,
     pub tool_calls_this_turn: AtomicU64,
@@ -276,6 +278,45 @@ impl TurnStats {
             parts.push(plural(g(&self.subagents), "subagent", "subagents"));
         }
         parts.join(" · ")
+    }
+}
+
+struct Activity<'a> {
+    broker: &'a ToolBroker,
+    id: String,
+    started: Instant,
+    category: ActivityCategory,
+    from_code_mode: bool,
+}
+
+impl Activity<'_> {
+    fn finish(self, label: impl Into<String>, detail: String, ok: bool) {
+        if !ok {
+            self.broker
+                .tool_errors_this_turn
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = self
+            .broker
+            .events_tx
+            .send(AgentEvent::ToolActivityFinished {
+                activity_id: self.id,
+                call_id: current_call_id(),
+                category: self.category,
+                settled_label: label.into(),
+                detail,
+                duration_ms: self.started.elapsed().as_millis() as u64,
+                ok,
+                from_code_mode: self.from_code_mode,
+            });
+    }
+
+    fn report<T: ToString>(self, label: String, result: Result<T>) -> Result<T> {
+        let detail = result
+            .as_ref()
+            .map_or_else(ToString::to_string, ToString::to_string);
+        self.finish(label, detail, result.is_ok());
+        result
     }
 }
 
@@ -434,12 +475,15 @@ impl ToolBroker {
     }
 
     fn resolve_path(&self, path: &str) -> PathBuf {
-        let pb = PathBuf::from(path);
-        if pb.is_absolute() {
-            pb
-        } else {
-            self.cwd.join(pb)
-        }
+        self.cwd.join(path)
+    }
+
+    async fn hooks(&self, tool: &str) -> Result<Arc<dyn EngineHooks>> {
+        self.hooks
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("{tool} hooks not initialized"))
     }
 
     fn emit_start(
@@ -448,7 +492,7 @@ impl ToolBroker {
         label: impl Into<String>,
         target: Option<String>,
         from_code_mode: bool,
-    ) -> (String, Instant) {
+    ) -> Activity<'_> {
         self.tool_calls_this_turn.fetch_add(1, Ordering::SeqCst);
         let id = Uuid::now_v7().to_string();
         let _ = self.events_tx.send(AgentEvent::ToolActivityStarted {
@@ -459,32 +503,13 @@ impl ToolBroker {
             target,
             from_code_mode,
         });
-        (id, Instant::now())
-    }
-
-    fn emit_finish(
-        &self,
-        id: String,
-        started: Instant,
-        category: ActivityCategory,
-        settled_label: impl Into<String>,
-        detail: impl Into<String>,
-        ok: bool,
-        from_code_mode: bool,
-    ) {
-        if !ok {
-            self.tool_errors_this_turn.fetch_add(1, Ordering::SeqCst);
-        }
-        let _ = self.events_tx.send(AgentEvent::ToolActivityFinished {
-            activity_id: id,
-            call_id: current_call_id(),
+        Activity {
+            broker: self,
+            id,
+            started: Instant::now(),
             category,
-            settled_label: settled_label.into(),
-            detail: detail.into(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            ok,
             from_code_mode,
-        });
+        }
     }
 
     pub async fn read_file(
@@ -498,7 +523,7 @@ impl ToolBroker {
     ) -> Result<ReadResult> {
         let abs = self.resolve_path(path);
         let display = rel_display(&self.cwd, &abs);
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Read,
             "Reading",
             Some(display.clone()),
@@ -519,27 +544,9 @@ impl ToolBroker {
                 } else {
                     format!("Read {display}")
                 };
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Read,
-                    settled,
-                    truncate_preview(&rr.text, 600),
-                    true,
-                    from_code_mode,
-                );
+                activity.finish(settled, truncate_preview(&rr.text, 600), true);
             }
-            Err(e) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Read,
-                    format!("Read failed: {display}"),
-                    e.to_string(),
-                    false,
-                    from_code_mode,
-                );
-            }
+            Err(e) => activity.finish(format!("Read failed: {display}"), e.to_string(), false),
         }
         res
     }
@@ -623,7 +630,7 @@ impl ToolBroker {
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut buf = String::new();
         let mut total = 0usize;
-        let mut collected: Vec<String> = Vec::new();
+        let mut body = String::new();
         loop {
             buf.clear();
             let n = reader
@@ -635,71 +642,53 @@ impl ToolBroker {
             total += 1;
             if total >= s && total <= want_end {
                 if raw {
-                    collected.push(buf.clone());
+                    body.push_str(&buf);
                 } else {
-                    let trimmed = buf
-                        .strip_suffix('\n')
-                        .unwrap_or(&buf);
+                    use std::fmt::Write;
+                    let trimmed = buf.strip_suffix('\n').unwrap_or(&buf);
                     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-                    collected.push(trimmed.to_owned());
+                    writeln!(body, "{total:>5}| {trimmed}").unwrap();
                 }
             }
         }
-        let e = want_end.min(total);
-
-        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let cache_key = ReadCacheKey {
-            path: canon,
-            start: s,
-            end: e,
-        };
-
-        // Repeat reads are the model's call; they are only counted, for local diagnostics.
-        let was_duplicate = !force
-            && !raw
-            && self
-                .read_cache
-                .lock()
-                .await
-                .get(&cache_key)
-                .is_some_and(|entry| entry.mtime == mtime);
-        if was_duplicate {
-            self.duplicate_reads_this_turn
-                .fetch_add(1, Ordering::SeqCst);
-        }
-
-        if !force && !raw {
-            self.read_cache
-                .lock()
-                .await
-                .insert(cache_key, ReadCacheEntry { mtime });
-        }
-
         if raw {
             return Ok(ReadResult {
-                text: collected.concat(),
+                text: body,
                 image: None,
                 was_duplicate: false,
             });
         }
-
-        let mut out = format!("=== {display} (lines {s}-{e} of {total}) ===\n");
-        if total > 0 && s <= total {
-            for (offset, l) in collected.iter().enumerate() {
-                let idx = s + offset;
-                out.push_str(&format!("{idx:>5}| {l}\n"));
-            }
+        let e = want_end.min(total);
+        // Repeat reads are the model's call; they are only counted, for local diagnostics.
+        let was_duplicate = if force {
+            false
+        } else {
+            let path = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
+            let key = ReadCacheKey {
+                path,
+                start: s,
+                end: e,
+            };
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            self.read_cache.lock().await.insert(key, mtime) == Some(mtime)
+        };
+        if was_duplicate {
+            self.duplicate_reads_this_turn
+                .fetch_add(1, Ordering::SeqCst);
         }
+        body.insert_str(
+            0,
+            &format!("=== {display} (lines {s}-{e} of {total}) ===\n"),
+        );
         if e < total {
-            out.push_str(&format!(
+            body.push_str(&format!(
                 "[{} more lines; read again with start_line {} to continue]\n",
                 total - e,
                 e + 1
             ));
         }
         Ok(ReadResult {
-            text: out,
+            text: body,
             image: None,
             was_duplicate,
         })
@@ -713,7 +702,7 @@ impl ToolBroker {
     ) -> Result<Value> {
         let abs = self.resolve_path(path);
         let display = rel_display(&self.cwd, &abs);
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Write,
             "Writing",
             Some(display.clone()),
@@ -721,48 +710,30 @@ impl ToolBroker {
         );
         // Same per-path lock as `edit`, so a write never interleaves with a patch to the file.
         let _guard = lock_paths([abs.clone()]).await;
-        let res = (|| -> Result<Value> {
+        let res = (|| -> Result<()> {
             security::check_path(&abs, &self.chicken_home, self.fence_mode())?;
             if let Some(p) = abs.parent() {
                 fs::create_dir_all(p)?;
             }
-            fs::write(&abs, content)?;
-            Ok(json!({
-                "path": display,
-                "bytes": content.len(),
-                "lines": content.lines().count()
-            }))
+            Ok(fs::write(&abs, content)?)
         })();
-        match &res {
-            Ok(v) => {
-                self.invalidate_path_cache(&abs).await;
-                self.stats.edits.fetch_add(1, Ordering::SeqCst);
-                self.stats
-                    .lines_added
-                    .fetch_add(content.lines().count() as u64, Ordering::SeqCst);
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Write,
-                    format!("Wrote {display} ({} lines)", content.lines().count()),
-                    v.to_string(),
-                    true,
-                    from_code_mode,
-                );
-            }
-            Err(e) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Write,
-                    format!("Write failed: {display}"),
-                    e.to_string(),
-                    false,
-                    from_code_mode,
-                );
-            }
+        if let Err(e) = res {
+            activity.finish(format!("Write failed: {display}"), e.to_string(), false);
+            return Err(e);
         }
-        res
+        let lines = content.lines().count();
+        let value = json!({ "path": display, "bytes": content.len(), "lines": lines });
+        self.invalidate_path_cache(&abs).await;
+        self.stats.edits.fetch_add(1, Ordering::SeqCst);
+        self.stats
+            .lines_added
+            .fetch_add(lines as u64, Ordering::SeqCst);
+        activity.finish(
+            format!("Wrote {display} ({lines} lines)"),
+            value.to_string(),
+            true,
+        );
+        Ok(value)
     }
 
     pub async fn edit_patch(
@@ -770,8 +741,7 @@ impl ToolBroker {
         patch_text: &str,
         from_code_mode: bool,
     ) -> Result<Vec<FileDelta>> {
-        let (aid, started) =
-            self.emit_start(ActivityCategory::Edit, "Editing", None, from_code_mode);
+        let activity = self.emit_start(ActivityCategory::Edit, "Editing", None, from_code_mode);
         let res = async {
             let mode = self.fence_mode();
             for p in patch_paths(&self.cwd, patch_text) {
@@ -811,27 +781,9 @@ impl ToolBroker {
                     .map(|d| format!("{} {} (+{} -{})", d.action, d.path, d.added, d.removed))
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Edit,
-                    settled,
-                    detail,
-                    true,
-                    from_code_mode,
-                );
+                activity.finish(settled, detail, true);
             }
-            Err(e) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Edit,
-                    "Patch failed",
-                    e.to_string(),
-                    false,
-                    from_code_mode,
-                );
-            }
+            Err(e) => activity.finish("Patch failed", e.to_string(), false),
         }
         res
     }
@@ -844,123 +796,45 @@ impl ToolBroker {
             .retain(|k, _| k.path != canon && k.path != abs);
     }
 
+    fn search(
+        &self,
+        pattern: &str,
+        root: Option<&str>,
+        from_code_mode: bool,
+    ) -> (Activity<'_>, Search) {
+        let base = root.map_or_else(|| self.cwd.clone(), |path| self.resolve_path(path));
+        let activity = self.emit_start(
+            ActivityCategory::Search,
+            "Searching",
+            Some(pattern.to_owned()),
+            from_code_mode,
+        );
+        self.stats.searches.fetch_add(1, Ordering::SeqCst);
+        let search = Search {
+            base,
+            cwd: self.cwd.clone(),
+            chicken_home: self.chicken_home.clone(),
+            fence: self.fence_mode(),
+            pattern: pattern.to_owned(),
+        };
+        (activity, search)
+    }
+
     pub async fn glob_files(
         &self,
         pattern: &str,
         root: Option<&str>,
         from_code_mode: bool,
     ) -> Result<Vec<String>> {
-        let base = root
-            .map(|r| self.resolve_path(r))
-            .unwrap_or_else(|| self.cwd.clone());
-        let (aid, started) = self.emit_start(
-            ActivityCategory::Search,
-            "Searching",
-            Some(pattern.to_string()),
-            from_code_mode,
-        );
-        self.stats.searches.fetch_add(1, Ordering::SeqCst);
-        let pat = pattern.to_string();
-        let cwd = self.cwd.clone();
-        let chicken_home = self.chicken_home.clone();
-        let fence = self.fence_mode();
-        let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-            security::check_path(&base, &chicken_home, fence)?;
-            if !base.exists() {
-                bail!("path not found: {}", base.display());
-            }
-            let matcher = Arc::new(
-                GlobBuilder::new(&pat)
-                    .literal_separator(false)
-                    .build()?
-                    .compile_matcher(),
-            );
-            let protected = Arc::new(security::ProtectedMatcher::for_root(
-                &base,
-                &chicken_home,
-                fence,
-            ));
-            let wants_hidden = pat.starts_with('.') || pat.contains("/.");
-            let has_sep = pat.contains('/');
-            let base = Arc::new(base);
-            let cwd = Arc::new(cwd);
-            let found = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-            let count = Arc::new(AtomicUsize::new(0));
-            const MAX_GLOB_HITS: usize = 5000;
-
-            WalkBuilder::new(base.as_ref())
-                .hidden(!wants_hidden)
-                .build_parallel()
-                .run(|| {
-                    let matcher = matcher.clone();
-                    let protected = protected.clone();
-                    let base = base.clone();
-                    let cwd = cwd.clone();
-                    let found = found.clone();
-                    let count = count.clone();
-                    Box::new(move |entry| {
-                        use ignore::WalkState;
-                        if count.load(Ordering::Relaxed) >= MAX_GLOB_HITS {
-                            return WalkState::Quit;
-                        }
-                        let Ok(entry) = entry else {
-                            return WalkState::Continue;
-                        };
-                        let Some(ft) = entry.file_type() else {
-                            return WalkState::Continue;
-                        };
-                        if !ft.is_file() {
-                            return WalkState::Continue;
-                        }
-                        let path = entry.path();
-                        let rel_base = rel_display(&base, path);
-                        let rel_cwd = rel_display(&cwd, path);
-                        let matched = matcher.is_match(&rel_base)
-                            || matcher.is_match(&rel_cwd)
-                            || (!has_sep
-                                && path
-                                    .file_name()
-                                    .map(|n| matcher.is_match(n))
-                                    .unwrap_or(false));
-                        if !matched {
-                            return WalkState::Continue;
-                        }
-                        if protected.is_protected(path, ft.is_symlink()) {
-                            return WalkState::Continue;
-                        }
-                        if count.fetch_add(1, Ordering::Relaxed) >= MAX_GLOB_HITS {
-                            return WalkState::Quit;
-                        }
-                        found.lock().unwrap().push(rel_cwd);
-                        WalkState::Continue
-                    })
-                });
-            let mut out = std::mem::take(&mut *found.lock().unwrap());
-            out.sort();
-            out.truncate(MAX_GLOB_HITS);
-            Ok(out)
-        })
-        .await?;
-
+        let (activity, search) = self.search(pattern, root, from_code_mode);
+        let res = tokio::task::spawn_blocking(move || search.glob()).await?;
         match &res {
-            Ok(list) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Search,
+            Ok(list) => activity.finish(
                 format!("Found {} files matching `{pattern}`", list.len()),
-                list.iter().take(20).cloned().collect::<Vec<_>>().join("\n"),
+                list[..list.len().min(20)].join("\n"),
                 true,
-                from_code_mode,
             ),
-            Err(e) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Search,
-                format!("Glob failed: {pattern}"),
-                e.to_string(),
-                false,
-                from_code_mode,
-            ),
+            Err(e) => activity.finish(format!("Glob failed: {pattern}"), e.to_string(), false),
         }
         res
     }
@@ -973,172 +847,16 @@ impl ToolBroker {
         limit: usize,
         from_code_mode: bool,
     ) -> Result<Vec<Value>> {
-        let base = path
-            .map(|r| self.resolve_path(r))
-            .unwrap_or_else(|| self.cwd.clone());
-        let (aid, started) = self.emit_start(
-            ActivityCategory::Search,
-            "Searching",
-            Some(pattern.to_string()),
-            from_code_mode,
-        );
-        self.stats.searches.fetch_add(1, Ordering::SeqCst);
-        let pat = pattern.to_string();
-        let glob_s = glob_pat.map(|s| s.to_string());
-        let cwd = self.cwd.clone();
-        let chicken_home = self.chicken_home.clone();
-        let fence = self.fence_mode();
-        let res = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
-            use grep_regex::RegexMatcher;
-            use grep_searcher::sinks::UTF8;
-            use grep_searcher::{BinaryDetection, SearcherBuilder};
-
-            security::check_path(&base, &chicken_home, fence)?;
-            if !base.exists() {
-                bail!("path not found: {}", base.display());
-            }
-            let re = Arc::new(RegexBuilder::new(&pat).build()?);
-            let matcher = Arc::new(RegexMatcher::new(&pat)?);
-            let glob_has_sep = glob_s.as_ref().is_some_and(|g| g.contains('/'));
-            let gmatch = match glob_s {
-                Some(g) => Some(Arc::new(
-                    GlobBuilder::new(&g)
-                        .literal_separator(false)
-                        .build()?
-                        .compile_matcher(),
-                )),
-                None => None,
-            };
-            let protected = Arc::new(security::ProtectedMatcher::for_root(
-                &base,
-                &chicken_home,
-                fence,
-            ));
-            let base = Arc::new(base);
-            let cwd = Arc::new(cwd);
-            let hits = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-            let count = Arc::new(AtomicUsize::new(0));
-            let quit = Arc::new(AtomicBool::new(false));
-
-            WalkBuilder::new(base.as_ref())
-                .build_parallel()
-                .run(|| {
-                    let re = re.clone();
-                    let matcher = matcher.clone();
-                    let gmatch = gmatch.clone();
-                    let protected = protected.clone();
-                    let base = base.clone();
-                    let cwd = cwd.clone();
-                    let hits = hits.clone();
-                    let count = count.clone();
-                    let quit = quit.clone();
-                    let mut searcher = SearcherBuilder::new()
-                        .binary_detection(BinaryDetection::quit(b'\x00'))
-                        .line_number(true)
-                        .build();
-                    Box::new(move |entry| {
-                        use ignore::WalkState;
-                        if quit.load(Ordering::Relaxed) {
-                            return WalkState::Quit;
-                        }
-                        let Ok(entry) = entry else {
-                            return WalkState::Continue;
-                        };
-                        let Some(ft) = entry.file_type() else {
-                            return WalkState::Continue;
-                        };
-                        if !ft.is_file() {
-                            return WalkState::Continue;
-                        }
-                        let path = entry.path();
-                        let rel = rel_display(&cwd, path);
-                        if let Some(gm) = &gmatch {
-                            let rel_base = rel_display(&base, path);
-                            let matched = gm.is_match(&rel_base)
-                                || gm.is_match(&rel)
-                                || (!glob_has_sep
-                                    && path
-                                        .file_name()
-                                        .map(|n| gm.is_match(n))
-                                        .unwrap_or(false));
-                            if !matched {
-                                return WalkState::Continue;
-                            }
-                        }
-                        if protected.is_protected(path, ft.is_symlink()) {
-                            return WalkState::Continue;
-                        }
-                        let mut file_hits = Vec::new();
-                        let _ = searcher.search_path(
-                            matcher.as_ref(),
-                            path,
-                            UTF8(|line_num, line| {
-                                if quit.load(Ordering::Relaxed) {
-                                    return Ok(false);
-                                }
-                                let trimmed = line.trim_end_matches(['\r', '\n']);
-                                let snippet = if let Some(m) = re.find(trimmed) {
-                                    snippet_around_match(trimmed, m.start(), m.end(), 300)
-                                } else {
-                                    trimmed.chars().take(300).collect()
-                                };
-                                file_hits.push(json!({
-                                    "file": rel,
-                                    "line": line_num,
-                                    "text": snippet
-                                }));
-                                if count.fetch_add(1, Ordering::Relaxed) + 1 >= limit {
-                                    quit.store(true, Ordering::Relaxed);
-                                    return Ok(false);
-                                }
-                                Ok(true)
-                            }),
-                        );
-                        if !file_hits.is_empty() {
-                            hits.lock().unwrap().extend(file_hits);
-                        }
-                        if quit.load(Ordering::Relaxed) {
-                            WalkState::Quit
-                        } else {
-                            WalkState::Continue
-                        }
-                    })
-                });
-            let mut out = std::mem::take(&mut *hits.lock().unwrap());
-            out.sort_by(|a, b| {
-                let fa = a["file"].as_str().unwrap_or("");
-                let fb = b["file"].as_str().unwrap_or("");
-                fa.cmp(fb).then_with(|| {
-                    a["line"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .cmp(&b["line"].as_u64().unwrap_or(0))
-                })
-            });
-            out.truncate(limit);
-            Ok(out)
-        })
-        .await?;
-
+        let (activity, search) = self.search(pattern, path, from_code_mode);
+        let glob = glob_pat.map(str::to_owned);
+        let res = tokio::task::spawn_blocking(move || search.grep(glob.as_deref(), limit)).await?;
         match &res {
-            Ok(hits) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Search,
+            Ok(hits) => activity.finish(
                 format!("Found {} matches for `{pattern}`", hits.len()),
                 format!("{} matches", hits.len()),
                 true,
-                from_code_mode,
             ),
-            Err(e) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Search,
-                format!("Grep failed: {pattern}"),
-                e.to_string(),
-                false,
-                from_code_mode,
-            ),
+            Err(e) => activity.finish(format!("Grep failed: {pattern}"), e.to_string(), false),
         }
         res
     }
@@ -1161,7 +879,7 @@ impl ToolBroker {
         let grace = Duration::from_millis(timeout_ms.unwrap_or(10_000));
         let gen0 = self.cancel_gen();
         let short_cmd = truncate_one_line(command, 72);
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Bash,
             "Running",
             // Enough for a frontend to find the real command behind a `cd …; export …` preamble.
@@ -1169,6 +887,7 @@ impl ToolBroker {
             from_code_mode,
         );
 
+        let started = activity.started;
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
         let shell = crate::profile::resolve_shell();
         let mode = self.fence_mode();
@@ -1244,14 +963,10 @@ impl ToolBroker {
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Bash,
+                activity.finish(
                     format!("Bash spawn failed: {short_cmd}"),
                     e.to_string(),
                     false,
-                    from_code_mode,
                 );
                 return Err(e.into());
             }
@@ -1259,66 +974,24 @@ impl ToolBroker {
 
         let pgid = child.id();
         let stdin = child.stdin.take();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-
-        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let live_log: Arc<std::sync::Mutex<Option<fs::File>>> =
             Arc::new(std::sync::Mutex::new(None));
         let fg_tail = Arc::new(std::sync::Mutex::new(LiveTail::new(
-            aid.clone(),
+            activity.id.clone(),
             current_call_id(),
             self.events_tx.clone(),
         )));
 
-        let out_clone = stdout_buf.clone();
-        let out_log = live_log.clone();
-        let out_tail = fg_tail.clone();
-        let out_task = tokio::spawn(async move {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = stdout.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let slice = &chunk[..n];
-                out_clone.lock().await.extend_from_slice(slice);
-                if let Ok(mut f) = out_log.lock()
-                    && let Some(file) = f.as_mut()
-                {
-                    use std::io::Write as _;
-                    let _ = file.write_all(slice);
-                    let _ = file.flush();
-                }
-                if let Ok(mut t) = out_tail.lock() {
-                    t.push(slice);
-                }
-            }
-        });
-
-        let err_clone = stderr_buf.clone();
-        let err_log = live_log.clone();
-        let err_tail = fg_tail.clone();
-        let err_task = tokio::spawn(async move {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = stderr.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let slice = &chunk[..n];
-                err_clone.lock().await.extend_from_slice(slice);
-                if let Ok(mut f) = err_log.lock()
-                    && let Some(file) = f.as_mut()
-                {
-                    use std::io::Write as _;
-                    let _ = file.write_all(slice);
-                    let _ = file.flush();
-                }
-                if let Ok(mut t) = err_tail.lock() {
-                    t.push(slice);
-                }
-            }
-        });
+        let (stdout_buf, out_task) = capture(
+            child.stdout.take().unwrap(),
+            live_log.clone(),
+            fg_tail.clone(),
+        );
+        let (stderr_buf, err_task) = capture(
+            child.stderr.take().unwrap(),
+            live_log.clone(),
+            fg_tail.clone(),
+        );
 
         let wait_res = tokio::select! {
             r = tokio::time::timeout(grace, child.wait()) => r,
@@ -1330,17 +1003,9 @@ impl ToolBroker {
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 let _ = tokio::time::timeout(Duration::from_millis(300), out_task).await;
                 let _ = tokio::time::timeout(Duration::from_millis(300), err_task).await;
-                let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
-                let err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Bash,
-                    format!("Interrupted `{short_cmd}`"),
-                    clip_shell_output(&out_str, &err_str, 600),
-                    false,
-                    from_code_mode,
-                );
+                let out_str = pipe_text(&stdout_buf).await;
+                let err_str = pipe_text(&stderr_buf).await;
+                activity.finish(format!("Interrupted `{short_cmd}`"), clip_shell_output(&out_str, &err_str, 600), false);
                 bail!(
                     "interrupted by user after {}ms\n{}",
                     started.elapsed().as_millis(),
@@ -1358,8 +1023,8 @@ impl ToolBroker {
                 let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
-                let out_str = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
-                let mut err_str = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                let out_str = pipe_text(&stdout_buf).await;
+                let mut err_str = pipe_text(&stderr_buf).await;
                 let exit = status.code();
                 #[cfg(unix)]
                 let signal = std::os::unix::process::ExitStatusExt::signal(&status);
@@ -1388,15 +1053,7 @@ impl ToolBroker {
                 } else {
                     format!("`{short_cmd}` exited {}", exit.unwrap_or(-1))
                 };
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Bash,
-                    settled,
-                    clip_shell_output(&out_str, &err_str, 1200),
-                    ok,
-                    from_code_mode,
-                );
+                activity.finish(settled, clip_shell_output(&out_str, &err_str, 1200), ok);
                 Ok(BashResult {
                     exit,
                     signal,
@@ -1408,14 +1065,10 @@ impl ToolBroker {
                 })
             }
             Ok(Err(e)) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Bash,
+                activity.finish(
                     format!("Bash wait failed: {short_cmd}"),
                     e.to_string(),
                     false,
-                    from_code_mode,
                 );
                 Err(e.into())
             }
@@ -1431,30 +1084,15 @@ impl ToolBroker {
                     .join(format!("{job_id}.log"));
                 // Seed the live log file immediately with whatever has already streamed so
                 // clicking the background job in the TUI shows live output right away.
-                if let Ok(mut f) = fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&log_path)
-                {
+                if let Ok(mut f) = fs::File::create(&log_path) {
                     use std::io::Write as _;
                     let _ = writeln!(f, "$ {command}");
-                    {
-                        let ob = stdout_buf.lock().await;
-                        if !ob.is_empty() {
-                            let _ = f.write_all(&ob);
-                        }
-                    }
-                    {
-                        let eb = stderr_buf.lock().await;
-                        if !eb.is_empty() {
-                            let _ = f.write_all(&eb);
-                        }
+                    for buf in [&stdout_buf, &stderr_buf] {
+                        let _ = f.write_all(&buf.lock().await);
                     }
                     let _ = f.flush();
                     *live_log.lock().unwrap() = Some(f);
                 }
-                let done_slot = Arc::new(Mutex::new(None));
                 let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel();
 
                 let job = Arc::new(LiveJob {
@@ -1465,7 +1103,7 @@ impl ToolBroker {
                     stdin: Mutex::new(stdin),
                     stdout_buf: stdout_buf.clone(),
                     stderr_buf: stderr_buf.clone(),
-                    done: done_slot.clone(),
+                    done: Mutex::new(None),
                     kill_tx: Mutex::new(Some(kill_tx)),
                     owner: std::sync::Mutex::new(self.job_done_tx.clone()),
                 });
@@ -1476,14 +1114,7 @@ impl ToolBroker {
                     log_path: log_path.display().to_string(),
                 });
 
-                let cmd_owned = command.to_string();
-                let jid = job_id.clone();
-                let lp = log_path.clone();
-                let out_b = stdout_buf.clone();
-                let err_b = stderr_buf.clone();
                 let ev_tx = self.events_tx.clone();
-                let job_for_task = job.clone();
-                let live_log_for_task = live_log.clone();
                 let job_notify = self.job_table.notify.clone();
 
                 tokio::spawn(async move {
@@ -1498,45 +1129,42 @@ impl ToolBroker {
                     let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
                     let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
                     // Close the live streaming handle before writing the final structured log.
-                    *live_log_for_task.lock().unwrap() = None;
+                    *live_log.lock().unwrap() = None;
                     let dur = started.elapsed().as_millis() as u64;
-                    let o = String::from_utf8_lossy(&out_b.lock().await).to_string();
-                    let e = String::from_utf8_lossy(&err_b.lock().await).to_string();
+                    let o = pipe_text(&job.stdout_buf).await;
+                    let e = pipe_text(&job.stderr_buf).await;
                     let full = format!(
-                        "$ {cmd_owned}\n[exit={:?} | {dur}ms]\n--- stdout ---\n{o}\n--- stderr ---\n{e}\n",
-                        exit_code
+                        "$ {command}\n[exit={:?} | {dur}ms]\n--- stdout ---\n{o}\n--- stderr ---\n{e}\n",
+                        exit_code,
+                        command = job.command
                     );
-                    let _ = fs::write(&lp, &full);
-                    *done_slot.lock().await = Some((exit_code, dur));
+                    let _ = fs::write(&job.log_path, &full);
+                    *job.done.lock().await = Some((exit_code, dur));
                     job_notify.notify_waiters();
                     let tail = clip_shell_output(&o, &e, 3000);
                     let _ = ev_tx.send(AgentEvent::BackgroundJobCompleted {
-                        job_id: jid.clone(),
-                        command: cmd_owned.clone(),
+                        job_id: job.id.clone(),
+                        command: job.command.clone(),
                         exit_code,
                         duration_ms: dur,
                     });
-                    let _ = job_for_task.owner.lock().unwrap().send(JobNotification {
-                        job_id: jid,
-                        command: cmd_owned,
+                    let _ = job.owner.lock().unwrap().send(JobNotification {
+                        job_id: job.id.clone(),
+                        command: job.command.clone(),
                         exit_code,
                         duration_ms: dur,
                         tail,
-                        log_path: lp.display().to_string(),
+                        log_path: job.log_path.display().to_string(),
                     });
                 });
 
-                let partial_out = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
-                let partial_err = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                let partial_out = pipe_text(&stdout_buf).await;
+                let partial_err = pipe_text(&stderr_buf).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Bash,
+                activity.finish(
                     format!("Backgrounded `{short_cmd}` → {job_id}"),
                     clip_shell_output(&partial_out, &partial_err, 600),
                     true,
-                    from_code_mode,
                 );
                 Ok(BashResult {
                     exit: None,
@@ -1558,7 +1186,7 @@ impl ToolBroker {
         input: Option<&str>,
         from_code_mode: bool,
     ) -> Result<Value> {
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Jobs,
             format!("jobs:{action}"),
             job_id.map(|s| s.to_string()),
@@ -1570,29 +1198,29 @@ impl ToolBroker {
                 "list" => {
                     let mut arr = Vec::new();
                     for j in jobs.values() {
-                        let done = *j.done.lock().await;
+                        let (running, exit, elapsed) = j.status().await;
                         arr.push(json!({
                             "job_id": j.id,
                             "command": j.command,
-                            "running": done.is_none(),
-                            "exit": done.and_then(|d| d.0),
-                            "elapsed_ms": done.map(|d| d.1).unwrap_or_else(|| j.started.elapsed().as_millis() as u64),
+                            "running": running,
+                            "exit": exit,
+                            "elapsed_ms": elapsed,
                             "log": j.log_path.display().to_string()
                         }));
                     }
-                    Ok(json!(arr))
+                    Ok(Value::Array(arr))
                 }
                 "status" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
                     let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
-                    let done = *j.done.lock().await;
-                    let o = String::from_utf8_lossy(&j.stdout_buf.lock().await).to_string();
-                    let e = String::from_utf8_lossy(&j.stderr_buf.lock().await).to_string();
+                    let (running, exit, elapsed) = j.status().await;
+                    let o = pipe_text(&j.stdout_buf).await;
+                    let e = pipe_text(&j.stderr_buf).await;
                     Ok(json!({
                         "job_id": j.id,
-                        "running": done.is_none(),
-                        "exit": done.and_then(|d| d.0),
-                        "elapsed_ms": done.map(|d| d.1).unwrap_or_else(|| j.started.elapsed().as_millis() as u64),
+                        "running": running,
+                        "exit": exit,
+                        "elapsed_ms": elapsed,
                         "tail": clip_shell_output(&o, &e, 4000),
                         "log": j.log_path.display().to_string()
                     }))
@@ -1600,13 +1228,27 @@ impl ToolBroker {
                 "input" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
                     let data = input.ok_or_else(|| anyhow!("input required"))?;
-                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
-                    let mut stdin = j.stdin.lock().await;
-                    let Some(s) = stdin.as_mut() else {
-                        bail!("job {id} has no open stdin (start bash with {{stdin: true}} to send input)");
+                    let j = jobs
+                        .get(id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    // Release the global JobTable lock before awaiting the child pipe so a full
+                    // pipe buffer never deadlocks `kill`, `status`, or new background jobs.
+                    drop(jobs);
+                    let gen0 = self.cancel_gen();
+                    let write_fut = async {
+                        let mut stdin = j.stdin.lock().await;
+                        let Some(s) = stdin.as_mut() else {
+                            bail!("job {id} has no open stdin (start bash with {{stdin: true}} to send input)");
+                        };
+                        s.write_all(data.as_bytes()).await?;
+                        s.flush().await?;
+                        Ok::<_, anyhow::Error>(())
                     };
-                    s.write_all(data.as_bytes()).await?;
-                    s.flush().await?;
+                    tokio::select! {
+                        res = write_fut => res?,
+                        _ = self.cancelled_since(gen0) => bail!("interrupted by user"),
+                    }
                     Ok(json!({ "ok": true, "bytes_written": data.len() }))
                 }
                 "close" => {
@@ -1643,18 +1285,7 @@ impl ToolBroker {
         }
         .await;
 
-        self.emit_finish(
-            aid,
-            started,
-            ActivityCategory::Jobs,
-            format!("jobs {action}"),
-            res.as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_else(|e| e.to_string()),
-            res.is_ok(),
-            from_code_mode,
-        );
-        res
+        activity.report(format!("jobs {action}"), res)
     }
 
     pub async fn mcp_call(
@@ -1665,7 +1296,7 @@ impl ToolBroker {
         from_code_mode: bool,
     ) -> Result<(chicken_mcp::McpCallOutput, Vec<ImageAttachment>)> {
         let label = format!("{server}:{tool}");
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Mcp,
             format!("MCP {server}"),
             Some(tool.to_string()),
@@ -1709,27 +1340,15 @@ impl ToolBroker {
                     });
                     imgs.push(att);
                 }
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Mcp,
+                activity.finish(
                     format!("{label}{}", if out.is_error { " (error)" } else { "" }),
                     truncate_preview(&out.text, 800),
                     !out.is_error,
-                    from_code_mode,
                 );
                 Ok((out, imgs))
             }
             Err(e) => {
-                self.emit_finish(
-                    aid,
-                    started,
-                    ActivityCategory::Mcp,
-                    format!("{label} failed"),
-                    e.to_string(),
-                    false,
-                    from_code_mode,
-                );
+                activity.finish(format!("{label} failed"), e.to_string(), false);
                 Err(e)
             }
         }
@@ -1763,18 +1382,13 @@ impl ToolBroker {
         from_code_mode: bool,
     ) -> Result<SubagentReport> {
         let short = truncate_one_line(&prompt, 60);
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Agent,
             "Subagent",
             Some(short.clone()),
             from_code_mode,
         );
-        let hooks = self
-            .hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("subagent hooks not initialized"))?;
+        let hooks = self.hooks("subagent").await?;
         self.stats.subagents.fetch_add(1, Ordering::SeqCst);
         let gen0 = self.cancel_gen();
         // The hook stops the child itself on interrupt, so its foreground work is killed and
@@ -1785,57 +1399,31 @@ impl ToolBroker {
                 fork,
                 effort,
                 background,
-                activity_id: aid.clone(),
+                activity_id: activity.id.clone(),
                 cancelled: Box::pin(self.cancelled_since(gen0)),
             })
             .await;
         match &res {
-            Ok(out) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Agent,
+            Ok(out) => activity.finish(
                 format!("Subagent done: {short}"),
                 truncate_preview(&out.text, 600),
                 true,
-                from_code_mode,
             ),
-            Err(e) => self.emit_finish(
-                aid,
-                started,
-                ActivityCategory::Agent,
-                format!("Subagent failed: {short}"),
-                e.to_string(),
-                false,
-                from_code_mode,
-            ),
+            Err(e) => activity.finish(format!("Subagent failed: {short}"), e.to_string(), false),
         }
         res
     }
 
     pub async fn send_message(&self, to: &str, text: String, from_code_mode: bool) -> Result<String> {
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Agent,
             "Message",
             Some(to.to_string()),
             from_code_mode,
         );
-        let hooks = self
-            .hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("message hooks not initialized"))?;
+        let hooks = self.hooks("message").await?;
         let res = hooks.send_message(to, text).await;
-        self.emit_finish(
-            aid,
-            started,
-            ActivityCategory::Agent,
-            format!("Messaged {to}"),
-            res.as_ref().cloned().unwrap_or_else(|e| e.to_string()),
-            res.is_ok(),
-            from_code_mode,
-        );
-        res
+        activity.report(format!("Messaged {to}"), res)
     }
 
     pub async fn wait_for(
@@ -1849,18 +1437,13 @@ impl ToolBroker {
             .clone()
             .or_else(|| agent.clone())
             .unwrap_or_else(|| "background work".into());
-        let (aid, started) = self.emit_start(
+        let activity = self.emit_start(
             ActivityCategory::Jobs,
             "Waiting",
             Some(target.clone()),
             from_code_mode,
         );
-        let hooks = self
-            .hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("wait hooks not initialized"))?;
+        let hooks = self.hooks("wait").await?;
         let gen0 = self.cancel_gen();
         let res = hooks
             .wait_for(WaitRequest {
@@ -1870,39 +1453,212 @@ impl ToolBroker {
                 cancelled: Box::pin(self.cancelled_since(gen0)),
             })
             .await;
-        self.emit_finish(
-            aid,
-            started,
-            ActivityCategory::Jobs,
-            format!("Waited for {target}"),
-            res.as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_else(|e| e.to_string()),
-            res.is_ok(),
-            from_code_mode,
-        );
-        res
+        activity.report(format!("Waited for {target}"), res)
     }
 
     pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<String> {
-        let hooks = self
-            .hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("question hooks not initialized"))?;
+        let hooks = self.hooks("question").await?;
         hooks.ask_user(AskRequest { questions }).await
     }
 
     pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
-        let hooks = self
-            .hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("loop hooks not initialized"))?;
+        let hooks = self.hooks("loop").await?;
         hooks.loop_control(req).await
     }
+}
+
+struct Search {
+    base: PathBuf,
+    cwd: PathBuf,
+    chicken_home: PathBuf,
+    fence: FenceMode,
+    pattern: String,
+}
+
+impl Search {
+    fn check_root(&self) -> Result<()> {
+        security::check_path(&self.base, &self.chicken_home, self.fence)?;
+        if !self.base.exists() {
+            bail!("path not found: {}", self.base.display());
+        }
+        Ok(())
+    }
+
+    /// The parallel walker scopes its workers to this call, so they can borrow the
+    /// common matcher and fence while each visitor keeps its own searcher state.
+    fn walk<F>(
+        &self,
+        glob: Option<&str>,
+        hidden: bool,
+        done: impl Fn() -> bool + Sync,
+        visitor: impl Fn() -> F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Path, String) -> WalkState + Send,
+    {
+        let matcher = glob
+            .map(|pat| GlobBuilder::new(pat).literal_separator(false).build())
+            .transpose()?
+            .map(|g| g.compile_matcher());
+        let has_sep = glob.is_some_and(|g| g.contains('/'));
+        let base = security::resolve_canonical(&self.base);
+        let cwd_canon = security::resolve_canonical(&self.cwd);
+        let protected =
+            security::ProtectedMatcher::for_root(&base, &self.chicken_home, self.fence);
+        WalkBuilder::new(&base)
+            .hidden(!hidden)
+            .build_parallel()
+            .run(|| {
+                let (matcher, protected, done, base, cwd_canon) =
+                    (&matcher, &protected, &done, &base, &cwd_canon);
+                let mut visit = visitor();
+                Box::new(move |entry| {
+                    if done() {
+                        return WalkState::Quit;
+                    }
+                    let Ok(entry) = entry else {
+                        return WalkState::Continue;
+                    };
+                    let Some(ft) = entry.file_type().filter(|t| t.is_file()) else {
+                        return WalkState::Continue;
+                    };
+                    let path = entry.path();
+                    let rel = rel_display(cwd_canon, path);
+                    if let Some(matcher) = matcher {
+                        let matched = matcher.is_match(rel_display(base, path))
+                            || matcher.is_match(&rel)
+                            || (!has_sep && path.file_name().is_some_and(|n| matcher.is_match(n)));
+                        if !matched {
+                            return WalkState::Continue;
+                        }
+                    }
+                    if protected.is_protected(path, ft.is_symlink()) {
+                        return WalkState::Continue;
+                    }
+                    visit(path, rel)
+                })
+            });
+        Ok(())
+    }
+
+    fn glob(&self) -> Result<Vec<String>> {
+        const MAX_HITS: usize = 5000;
+        self.check_root()?;
+        let hidden = self.pattern.starts_with('.') || self.pattern.contains("/.");
+        let found = std::sync::Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
+        let done = || count.load(Ordering::Relaxed) >= MAX_HITS;
+        self.walk(Some(&self.pattern), hidden, done, || {
+            |_, rel| {
+                if count.fetch_add(1, Ordering::Relaxed) >= MAX_HITS {
+                    return WalkState::Quit;
+                }
+                found.lock().unwrap().push(rel);
+                WalkState::Continue
+            }
+        })?;
+        let mut out = found.into_inner().unwrap();
+        out.sort();
+        Ok(out)
+    }
+
+    fn grep(&self, glob: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+        use grep_regex::RegexMatcher;
+        use grep_searcher::sinks::UTF8;
+        use grep_searcher::{BinaryDetection, SearcherBuilder};
+
+        self.check_root()?;
+        let re = RegexBuilder::new(&self.pattern).build()?;
+        let matcher = RegexMatcher::new(&self.pattern)?;
+        let hits = std::sync::Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
+        let quit = AtomicBool::new(false);
+        let done = || quit.load(Ordering::Relaxed);
+        self.walk(glob, false, done, || {
+            let (matcher, re, hits, quit, count) = (&matcher, &re, &hits, &quit, &count);
+            let mut searcher = SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                .line_number(true)
+                .build();
+            move |path, rel| {
+                let mut file_hits = Vec::new();
+                let _ = searcher.search_path(
+                    matcher,
+                    path,
+                    UTF8(|line_num, line| {
+                        if done() {
+                            return Ok(false);
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let snippet = if let Some(m) = re.find(trimmed) {
+                            snippet_around_match(trimmed, m.start(), m.end(), 300)
+                        } else {
+                            trimmed.chars().take(300).collect()
+                        };
+                        file_hits.push(json!({ "file": rel, "line": line_num, "text": snippet }));
+                        if count.fetch_add(1, Ordering::Relaxed) + 1 >= limit {
+                            quit.store(true, Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    }),
+                );
+                if !file_hits.is_empty() {
+                    hits.lock().unwrap().extend(file_hits);
+                }
+                if done() {
+                    WalkState::Quit
+                } else {
+                    WalkState::Continue
+                }
+            }
+        })?;
+        let mut out = hits.into_inner().unwrap();
+        out.sort_by(|a, b| {
+            let line = |v: &Value| v["line"].as_u64().unwrap_or(0);
+            a["file"]
+                .as_str()
+                .cmp(&b["file"].as_str())
+                .then_with(|| line(a).cmp(&line(b)))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+}
+
+async fn pipe_text(buf: &PipeBuffer) -> String {
+    String::from_utf8_lossy(&buf.lock().await).into_owned()
+}
+
+/// Drain a child pipe into its own buffer, sharing the live log and foreground tail.
+fn capture(
+    mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    log: Arc<std::sync::Mutex<Option<fs::File>>>,
+    tail: Arc<std::sync::Mutex<LiveTail>>,
+) -> (PipeBuffer, tokio::task::JoinHandle<()>) {
+    use std::io::Write;
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let buf = bytes.clone();
+    let task = tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let slice = &chunk[..n];
+            buf.lock().await.extend_from_slice(slice);
+            if let Ok(mut f) = log.lock()
+                && let Some(file) = f.as_mut()
+            {
+                let _ = file.write_all(slice);
+                let _ = file.flush();
+            }
+            if let Ok(mut t) = tail.lock() {
+                t.push(slice);
+            }
+        }
+    });
+    (bytes, task)
 }
 
 fn kill_process_group(pgid: Option<u32>) {
@@ -1916,40 +1672,32 @@ fn kill_process_group(pgid: Option<u32>) {
 
 /// 2:1 stderr-weighted head/tail clipping (stolen from autolith's shell-output.lisp).
 pub fn clip_shell_output(stdout: &str, stderr: &str, max_bytes: usize) -> String {
-    let total = stdout.len() + stderr.len();
-    if total <= max_bytes {
-        let mut s = String::new();
-        if !stdout.is_empty() {
-            s.push_str(stdout);
-        }
-        if !stderr.is_empty() {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
-            }
-            s.push_str("[stderr]\n");
-            s.push_str(stderr);
-        }
-        return s;
-    }
-
-    let err_budget = if stderr.is_empty() {
+    let clipped = stdout.len() + stderr.len() > max_bytes;
+    let err_budget = if !clipped {
+        stderr.len()
+    } else if stderr.is_empty() {
         0
     } else if stdout.is_empty() {
         max_bytes
     } else {
         (max_bytes * 2) / 3
     };
-    let out_budget = max_bytes.saturating_sub(err_budget);
-    let mut s = String::new();
-    if !stdout.is_empty() && out_budget > 0 {
-        s.push_str(&head_tail_clip(stdout, out_budget));
-    }
-    if !stderr.is_empty() && err_budget > 0 {
+    let out_budget = max_bytes - err_budget;
+    let mut s = if out_budget == 0 {
+        String::new()
+    } else {
+        head_tail_clip(stdout, out_budget)
+    };
+    if err_budget > 0 {
         if !s.is_empty() && !s.ends_with('\n') {
             s.push('\n');
         }
         s.push_str("[stderr]\n");
-        s.push_str(&head_tail_clip(stderr, err_budget));
+        if stderr.len() <= err_budget {
+            s.push_str(stderr);
+        } else {
+            s.push_str(&head_tail_clip(stderr, err_budget));
+        }
     }
     s
 }
@@ -1960,8 +1708,8 @@ pub fn head_tail_clip(text: &str, max_bytes: usize) -> String {
     }
     let head_len = max_bytes / 3;
     let tail_len = max_bytes.saturating_sub(head_len);
-    let head_end = floor_char_boundary(text, head_len);
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_len));
+    let head_end = text.floor_char_boundary(head_len);
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(tail_len));
     let omitted = tail_start.saturating_sub(head_end);
     let total_lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
     let head_lines = text[..head_end].bytes().filter(|&b| b == b'\n').count() + 1;
@@ -1978,22 +1726,6 @@ pub fn head_tail_clip(text: &str, max_bytes: usize) -> String {
         format!("... [omitted {omitted} bytes] ...")
     };
     format!("{}\n{marker}\n{}", &text[..head_end], &text[tail_start..])
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 
 pub fn rel_display(cwd: &Path, path: &Path) -> String {
@@ -2037,7 +1769,7 @@ pub fn truncate_preview(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         s.to_string()
     } else {
-        let cut = floor_char_boundary(s, max_bytes);
+        let cut = s.floor_char_boundary(max_bytes);
         format!("{}…", &s[..cut])
     }
 }

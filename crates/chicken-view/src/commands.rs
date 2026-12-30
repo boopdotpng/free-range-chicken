@@ -25,14 +25,10 @@ impl Command {
 /// Whether `text` invokes a known command (`/name` alone or followed by arguments), and which.
 /// Unknown `/words` are ordinary text.
 pub fn parse(text: &str) -> Option<(&'static Command, &str)> {
-    let t = text.trim();
-    let rest = t.strip_prefix('/')?;
-    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let name = name.to_ascii_lowercase();
-    let cmd = COMMANDS
-        .iter()
-        .chain(ALIASES)
-        .find(|c| c.name[1..] == name)?;
+    let text = text.trim();
+    text.strip_prefix('/')?;
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let cmd = COMMANDS.iter().chain(ALIASES).find(|c| c.name.eq_ignore_ascii_case(name))?;
     Some((cmd, args.trim()))
 }
 

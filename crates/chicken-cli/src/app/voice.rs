@@ -89,6 +89,10 @@ impl App {
             self.stop_recording();
             return;
         }
+        if self.pane().agent.is_some() {
+            self.show_toast("Voice notes can only be recorded in main chat");
+            return;
+        }
         match Mic::start() {
             Ok(mic) => {
                 self.voice.mic = Some(mic);
@@ -100,7 +104,7 @@ impl App {
         self.dirty = true;
     }
 
-    /// Stop and insert the chip at the focused composer's cursor.
+    /// Stop and insert the chip at the main composer's cursor.
     fn stop_recording(&mut self) {
         let Some(mic) = self.voice.mic.take() else {
             return;
@@ -109,7 +113,7 @@ impl App {
         let dir = self.attachments.clone();
         match mic.stop(&dir) {
             Ok(att) => {
-                let composer = &mut self.pane().composer.model;
+                let composer = &mut self.stack[0].composer.model;
                 let i = composer.add_audio(att.path, att.duration_ms, att.bytes);
                 composer.draft.insert_chip(i);
                 self.warn_modality("audio");
@@ -120,7 +124,11 @@ impl App {
 
     /// Keys that control an active recording; everything else (typing) passes through.
     pub(super) fn recording_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.voice.recording() {
+        if !self.voice.recording()
+            || self.overlay.is_some()
+            || !self.questions.is_empty()
+            || self.dock.focused
+        {
             return false;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -155,9 +163,12 @@ impl App {
     /// Ctrl+O on an audio chip: play it, or stop the clip already playing.
     pub(super) fn play_audio(&mut self, path: &Path) {
         if let Some(mut p) = self.voice.player.take() {
-            let _ = p.kill();
-            let _ = p.wait();
-            return;
+            let still_playing = matches!(p.try_wait(), Ok(None));
+            if still_playing {
+                let _ = p.kill();
+                let _ = p.wait();
+                return;
+            }
         }
         let players: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
             &[("afplay", &[])]

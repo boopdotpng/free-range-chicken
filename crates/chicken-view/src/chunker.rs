@@ -13,31 +13,18 @@ const ABBREVIATIONS: [&str; 16] = [
     "sr", "eg",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Chunker {
     pending: String,
     /// Inside a fenced code block, as of the committed text.
     fence: bool,
-    /// The pending text starts at the beginning of a line.
-    line_start: bool,
+    /// The pending text continues a partially committed line.
+    mid_line: bool,
     /// Byte length of the complete, safe prefix awaiting the next frame.
     ready: usize,
     last_commit: Option<Instant>,
     /// When `pending` last became non-empty (or after a partial drain), for `MAX_HOLD`.
     pending_since: Option<Instant>,
-}
-
-impl Default for Chunker {
-    fn default() -> Self {
-        Self {
-            pending: String::new(),
-            fence: false,
-            line_start: true,
-            ready: 0,
-            last_commit: None,
-            pending_since: None,
-        }
-    }
 }
 
 impl Chunker {
@@ -49,69 +36,47 @@ impl Chunker {
         let (urgent, ready) = self.boundaries();
         self.ready = ready;
         // Check on arrival as well as on the timer: a busy stream may never go idle.
-        if self.phrase_deadline().is_some_and(|t| now < t) {
+        if ready > 0 && self.last_commit.is_some_and(|t| now < t + PHRASE) {
             return self.take(urgent, now);
         }
         if ready > 0 {
             return self.take(ready, now);
         }
-        if self.stall_deadline().is_some_and(|t| now >= t) {
-            let end = self.stall_flush_end();
-            return self.take(end, now);
-        }
-        None
+        self.tick(now)
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<String> {
-        if self.ready > 0 {
-            if now < self.phrase_deadline()? {
-                return None;
-            }
-            return self.take(self.ready, now);
+        let (deadline, end) = self.pending_commit()?;
+        if now < deadline {
+            return None;
         }
-        if now >= self.stall_deadline()? {
-            let end = self.stall_flush_end();
-            return self.take(end, now);
-        }
-        None
+        self.take(end, now)
     }
 
     /// Next time `tick` can commit held text (either a coalesced word burst or a slow-stream
     /// stall ceiling).
     pub fn deadline(&self) -> Option<Instant> {
+        self.pending_commit().map(|(at, _)| at)
+    }
+
+    fn pending_commit(&self) -> Option<(Instant, usize)> {
         if self.ready > 0 {
-            self.phrase_deadline()
-        } else {
-            self.stall_deadline()
+            return Some((self.last_commit? + PHRASE, self.ready));
         }
-    }
-
-    fn phrase_deadline(&self) -> Option<Instant> {
-        if self.ready == 0 {
-            return None;
-        }
-        Some(self.last_commit? + PHRASE)
-    }
-
-    fn stall_deadline(&self) -> Option<Instant> {
-        if self.stall_flush_end() == 0 {
-            return None;
-        }
-        Some(self.pending_since? + MAX_HOLD)
+        let since = self.pending_since?;
+        let end = self.stall_flush_end();
+        (end > 0).then_some((since + MAX_HOLD, end))
     }
 
     /// Safe byte prefix to flush when `MAX_HOLD` elapses on a slow stream. Never splits a
     /// potential code-fence opener/closer, a markdown table row, or a bare list/heading marker.
     fn stall_flush_end(&self) -> usize {
-        if self.pending.is_empty() {
-            return 0;
-        }
         let mut safe = 0;
         let mut start = 0;
         let mut fence = self.fence;
         for line in self.pending.split_inclusive('\n') {
             let end = start + line.len();
-            let at_start = start > 0 || self.line_start;
+            let at_start = start > 0 || !self.mid_line;
             let trimmed = line.trim_start();
             if line.ends_with('\n') {
                 if at_start && is_fence(line) {
@@ -131,11 +96,12 @@ impl Chunker {
                         .all(|c| c == '`' || c == '~'));
             let is_table = !fence && at_start && trimmed.starts_with('|');
             let bare = !fence && at_start && bare_marker(line);
-            let only_opener = !fence
-                && matches!(
-                    trimmed.trim_end(),
-                    "" | "*" | "**" | "`" | "[" | "]("
-                );
+            let only_opener = (at_start && trimmed.is_empty())
+                || (!fence
+                    && matches!(
+                        trimmed.trim_end(),
+                        "" | "*" | "**" | "`" | "[" | "]("
+                    ));
             if !potential_fence && !is_table && !bare && !only_opener {
                 safe = end;
             }
@@ -155,18 +121,14 @@ impl Chunker {
         }
         let chunk: String = self.pending.drain(..end).collect();
         for line in chunk.split_inclusive('\n') {
-            if self.line_start && line.ends_with('\n') && is_fence(line) {
+            if !self.mid_line && line.ends_with('\n') && is_fence(line) {
                 self.fence = !self.fence;
             }
-            self.line_start = line.ends_with('\n');
+            self.mid_line = !line.ends_with('\n');
         }
         self.ready = self.ready.saturating_sub(end);
         self.last_commit = Some(now);
-        self.pending_since = if self.pending.is_empty() {
-            None
-        } else {
-            Some(now)
-        };
+        self.pending_since = (!self.pending.is_empty()).then_some(now);
         Some(chunk)
     }
 
@@ -179,7 +141,7 @@ impl Chunker {
         let mut start = 0;
         for line in self.pending.split_inclusive('\n') {
             let end = start + line.len();
-            let at_start = start > 0 || self.line_start;
+            let at_start = start > 0 || !self.mid_line;
             let marker = at_start && is_fence(line);
             let table = at_start && line.trim_start().starts_with('|');
             if fence || marker || table {

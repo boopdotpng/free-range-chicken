@@ -5,15 +5,16 @@ use super::status::BOTTOM_INSET;
 use super::theme::{accent, chip, dim, failed, ink, muted, paper, pulse_chick, rule};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome};
-use chicken_view::format::{one_line, took_suffix};
+use chicken_view::format::{one_line, tokens, took_suffix};
 use chicken_view::{AgentStatus, AgentView};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::sync::OnceLock;
 use std::time::Instant;
+use unicode_width::UnicodeWidthStr as _;
 
 /// Maximum chat rows (`main` + chicks) shown in the dock before scrolling.
 const MAX_DOCK_ROWS: usize = 6;
@@ -137,9 +138,6 @@ impl Component for AgentDock {
         };
         let confirm_row = u16::from(self.confirm.is_some());
         let avail_rows = area.height.saturating_sub(1 + confirm_row).min(MAX_DOCK_ROWS as u16) as usize;
-        if avail_rows == 0 {
-            return;
-        }
         let anchor = if self.focused { self.selected } else { active_idx };
         let start = anchor
             .saturating_sub(avail_rows.saturating_sub(1))
@@ -154,7 +152,7 @@ impl Component for AgentDock {
             .iter()
             .map(|(d, a)| {
                 let (nick, wire) = chick_label(a);
-                d * 2 + nick.chars().count() + wire.as_ref().map_or(0, |w| w.chars().count())
+                d * 2 + nick.width() + wire.as_ref().map_or(0, |w| w.width())
             })
             .max()
             .unwrap_or(4)
@@ -174,29 +172,19 @@ impl Component for AgentDock {
                     .set_style(Rect::new(area.x, sy, area.width, 1), Style::new().bg(paper()));
             }
 
+            let dot = if is_active { "● " } else { "○ " };
+            let highlighted = is_active || is_sel;
+            let name_style = |color| {
+                if highlighted { Style::new().fg(ink()).bold() } else { Style::new().fg(color) }
+            };
             let (target_id, left_spans, right_spans) = if idx == 0 {
-                let dot_color = if is_active {
-                    accent()
-                } else if cx.root.is_running() {
-                    accent()
-                } else {
-                    dim()
-                };
-                let dot = if is_active { "● " } else { "○ " };
-                let name_style = if is_active || is_sel {
-                    Style::new().fg(ink()).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(muted())
-                };
-                let left = vec![
-                    Span::styled(dot, dot_color),
-                    Span::styled("main", name_style),
-                ];
+                let running = cx.root.is_running();
+                let color = if is_active || running { accent() } else { dim() };
+                let left = vec![Span::styled(dot, color), Span::styled("main", name_style(muted()))];
                 (None, left, Vec::new())
             } else {
                 let (depth, agent) = all[idx - 1];
                 let status = agent.status();
-                let dot = if is_active { "● " } else { "○ " };
                 let dot_color = match status {
                     AgentStatus::Running => chick_pulse,
                     AgentStatus::Failed(_) => failed(),
@@ -205,54 +193,41 @@ impl Component for AgentDock {
                 };
                 let (nick, wire) = chick_label(agent);
                 let indent = "  ".repeat(depth);
-                let name_style = if is_active || is_sel {
-                    Style::new().fg(ink()).add_modifier(Modifier::BOLD)
-                } else if matches!(status, AgentStatus::Failed(_)) {
-                    Style::new().fg(failed())
-                } else {
-                    Style::new().fg(muted())
-                };
+                let color = if matches!(status, AgentStatus::Failed(_)) { failed() } else { muted() };
                 let used = indent.len()
-                    + nick.chars().count()
-                    + wire.as_ref().map_or(0, |w| w.chars().count());
-                let pad = " ".repeat(name_col_w.saturating_sub(used) + 2);
+                    + nick.width()
+                    + wire.as_ref().map_or(0, |w| w.width());
                 let mut left = vec![
                     Span::styled(dot, dot_color),
-                    Span::styled(format!("{indent}{nick}"), name_style),
+                    Span::styled(format!("{indent}{nick}"), name_style(color)),
                 ];
                 if let Some(w) = wire {
                     left.push(Span::styled(w, dim()));
                 }
                 let task = one_line(&agent.task, 120);
                 if !task.is_empty() {
-                    left.push(Span::raw(pad));
-                    left.push(Span::styled(
-                        task,
-                        if is_active || is_sel { muted() } else { dim() },
-                    ));
+                    left.push(Span::raw(" ".repeat(name_col_w.saturating_sub(used) + 2)));
+                    left.push(Span::styled(task, if highlighted { muted() } else { dim() }));
                 }
-                let right = dock_status(agent, cx.now);
+                let context_tokens = agent
+                    .session
+                    .usage
+                    .as_ref()
+                    .map_or(0, |u| u.input_tokens.saturating_add(u.output_tokens));
+                let right = dock_columns(context_tokens, status);
                 (Some(agent.activity_id.clone()), left, right)
             };
 
             self.hits.push((sy, target_id));
 
-            let right_w: usize = right_spans
-                .iter()
-                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
-                .sum();
+            let right_w = super::wrap::width(&right_spans);
             let left_room = if right_w > 0 {
                 width.saturating_sub(right_w + 2).max(8)
             } else {
                 width
             };
-            let left_trimmed = truncate(left_spans, left_room);
-            let left_w: usize = left_trimmed
-                .iter()
-                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
-                .sum();
-
-            let mut row_spans = left_trimmed;
+            let mut row_spans = truncate(left_spans, left_room);
+            let left_w = super::wrap::width(&row_spans);
             if right_w > 0 && left_w + right_w < width {
                 row_spans.push(Span::raw(" ".repeat(width - left_w - right_w)));
                 row_spans.extend(right_spans);
@@ -357,25 +332,18 @@ impl Component for AgentDock {
     }
 }
 
-/// Compact right-aligned status for one chick row in the dock.
-fn dock_status(agent: &AgentView, now: Instant) -> Vec<Span<'static>> {
-    let status = agent.status();
-    match &status {
-        AgentStatus::Running => {
-            let mut spans = Vec::new();
-            if let Some(doing) = agent.doing() {
-                spans.push(Span::styled(doing, muted()));
-            } else {
-                spans.push(Span::styled("working", accent()));
-            }
-            if let Some(t) = agent.elapsed(now) {
-                spans.push(Span::styled(took_suffix(t.as_millis() as u64), dim()));
-            }
-            spans
-        }
-        AgentStatus::Failed(_) => vec![Span::styled("failed", failed())],
-        s => vec![Span::styled(s.label().to_owned(), dim())],
-    }
+/// Right-aligned `tokens` and `status` columns for one dock row (`  42k  running`).
+fn dock_columns(used_tokens: u64, status: AgentStatus) -> Vec<Span<'static>> {
+    let tok = if used_tokens > 0 { tokens(used_tokens) } else { "—".to_owned() };
+    let (label, color) = match &status {
+        AgentStatus::Running => ("running", accent()),
+        AgentStatus::Failed(_) => ("failed", failed()),
+        s => (s.label(), dim()),
+    };
+    vec![
+        Span::styled(format!("{tok:>6}  "), dim()),
+        Span::styled(format!("{label:<7}"), color),
+    ]
 }
 
 /// The top row of a subagent's view: name, status, and its task on one line.
@@ -412,5 +380,105 @@ impl Component for AgentHeader {
             Span::styled("─".repeat(area.width as usize), rule())
                 .render(Rect::new(area.x, area.y + 1, area.width, 1), canvas.buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chicken_core::types::{AgentEvent, TokenUsage};
+    use ratatui::buffer::Buffer;
+
+    #[test]
+    fn dock_shows_name_description_tokens_and_running_or_idle() {
+        let now = Instant::now();
+        let mut root = chicken_view::Session::new();
+        root.begin_turn(now);
+        root.apply_at(
+            &AgentEvent::UsageUpdated {
+                usage: TokenUsage { input_tokens: 12_000, output_tokens: 2_000, ..Default::default() },
+                cache_drop_warning: None,
+            },
+            now,
+        );
+        root.apply_at(
+            &AgentEvent::SubagentSpawned {
+                activity_id: "a1".into(),
+                session_id: "s1".into(),
+                prompt: "Trim bloat from view crate".into(),
+                name: "agent-1".into(),
+            },
+            now,
+        );
+        root.apply_at(
+            &AgentEvent::Subagent {
+                activity_id: "a1".into(),
+                event: Box::new(AgentEvent::TurnStarted { turn_id: 1 }),
+            },
+            now,
+        );
+        root.apply_at(
+            &AgentEvent::Subagent {
+                activity_id: "a1".into(),
+                event: Box::new(AgentEvent::UsageUpdated {
+                    usage: TokenUsage { input_tokens: 20_000, output_tokens: 1_000, ..Default::default() },
+                    cache_drop_warning: None,
+                }),
+            },
+            now,
+        );
+        root.apply_at(
+            &AgentEvent::Subagent {
+                activity_id: "a1".into(),
+                event: Box::new(AgentEvent::UsageUpdated {
+                    usage: TokenUsage { input_tokens: 40_000, output_tokens: 2_000, ..Default::default() },
+                    cache_drop_warning: None,
+                }),
+            },
+            now,
+        );
+        let model = chicken_core::models::ModelInfo::default_model();
+        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
+        let cx = Cx {
+            now,
+            session: &root,
+            settings: chicken_core::engine::Settings {
+                effort: model.default_effort,
+                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
+                fast: false,
+                tool_mode: chicken_core::profile::ToolMode::Hybrid,
+            },
+            model: &model,
+            gallery: &gallery,
+            graphics: crate::images::Graphics::Halfblocks,
+            details: false,
+            yolo: false,
+            dock_focused: false,
+            quit_armed: None,
+            quit_confirm: None,
+            toast: None,
+            stash: &[],
+            reduced_motion: true,
+            screen_height: 24,
+            scrolled: false,
+            mouse: true,
+            root: &root,
+            diffstat: None,
+            agent: None,
+        };
+        let mut dock = AgentDock::default();
+        let h = dock.height(90, &cx);
+        let area = Rect::new(0, 0, 90, h);
+        let mut buf = Buffer::empty(area);
+        dock.render(area, &mut Canvas::new(&mut buf), &cx);
+        let rows: Vec<String> = buf
+            .content
+            .chunks(90)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+            .collect();
+        assert!(rows[1].contains("main") && !rows[1].contains("14k") && !rows[1].contains("running"), "row 1: {}", rows[1]);
+        assert!(rows[2].contains("Pip (agent-1)") && rows[2].contains("Trim bloat") && rows[2].contains("42k") && rows[2].contains("running"), "row 2: {}", rows[2]);
+        assert!(!rows[2].contains("63k"), "chick should show current context, not cumulative: {}", rows[2]);
+        assert!(!rows[2].contains("working"));
     }
 }

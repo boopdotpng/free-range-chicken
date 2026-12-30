@@ -56,100 +56,102 @@ pub fn short_target(kind: StepKind, target: &str) -> String {
     match kind {
         StepKind::Read if matches!(target.trim_end_matches('/'), "" | "." | "..") => "./".into(),
         StepKind::Read | StepKind::Edit => file_name(target),
-        StepKind::Search => one_line(target, 40),
         StepKind::Agent => one_line(target, 72),
-        StepKind::Mcp | StepKind::Message => one_line(target, 40),
+        StepKind::Search | StepKind::Mcp | StepKind::Message => one_line(target, 40),
         _ => String::new(),
     }
+}
+
+/// Parse a JSON string literal starting just after its opening `"`, returning `(decoded, rest)`
+/// once the closing quote is found, or `None` if still streaming.
+fn scan_json_str(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.char_indices();
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &s[i + 1..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                out.push(match esc {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+            }
+            _ => out.push(c),
+        }
+    }
+    None
 }
 
 /// Extract a complete JSON string value for `key` from partially streamed JSON arguments.
 /// Returns `None` while the closing quote hasn't arrived yet, avoiding half-typed flicker.
 fn json_str_field(partial: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = partial.find(&needle)?;
-    let rest = &partial[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let mut out = String::new();
-    let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => {
-                match bytes[i + 1] {
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    other => out.push(other as char),
-                }
-                i += 2;
+    let mut s = partial;
+    while let Some(pos) = s.find('"') {
+        let (tok, rest) = scan_json_str(&s[pos + 1..])?;
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if tok == key {
+                return val_start.strip_prefix('"').and_then(scan_json_str).map(|(v, _)| v);
             }
-            b'"' => return Some(out),
-            _ => {
-                let ch = rest[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
+            if let Some(vrest) = val_start.strip_prefix('"') {
+                let (_, after_val) = scan_json_str(vrest)?;
+                s = after_val;
+                continue;
             }
+            s = val_start;
+        } else {
+            s = rest;
         }
     }
     None
+}
+
+pub(crate) fn patch_path(line: &str) -> Option<&str> {
+    let (_, path) = line.strip_prefix("*** ")?.split_once(" File: ")?;
+    Some(path)
+}
+
+fn mcp_target(mut server: String, tool: Option<&str>) -> String {
+    if let Some(t) = tool {
+        server.push(' ');
+        server.push_str(t);
+    }
+    server
 }
 
 /// Peek at a human-readable `(optional refined StepKind, target)` while a tool call's arguments
 /// are still streaming in. Returns `None` until enough of the argument is complete to avoid
 /// noisy partial strings.
 pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String)> {
-    match tool {
-        "read" | "view" | "view_image" => {
-            let p = json_str_field(partial, "path")?;
-            let name = file_name(&p);
-            (!name.is_empty()).then_some((None, name))
-        }
-        "edit" | "apply_patch" | "patch" | "write" => {
-            // Freeform patch: look for a complete `*** Update/Add/Delete File: <path>\n` line.
+    let field = |key| json_str_field(partial, key);
+    let target = match StepKind::from_tool(tool) {
+        StepKind::Read => file_name(&field("path")?),
+        StepKind::Edit => {
+            // Require a newline after each freeform patch header so the filename is complete.
             for line in partial.lines() {
-                if let Some(rest) = line.strip_prefix("*** ")
-                    && let Some((_, path)) = rest.split_once(" File: ")
+                if let Some(path) = patch_path(line)
+                    && partial.contains(&format!("{line}\n"))
                 {
-                    // Require a newline after this line so the filename is complete.
-                    if partial.contains(&format!("{line}\n")) {
-                        let name = file_name(path);
-                        if !name.is_empty() {
-                            return Some((None, name));
-                        }
+                    let name = file_name(path);
+                    if !name.is_empty() {
+                        return Some((None, name));
                     }
                 }
             }
-            json_str_field(partial, "path")
-                .map(|p| file_name(&p))
-                .filter(|s| !s.is_empty())
-                .map(|s| (None, s))
+            file_name(&field("path")?)
         }
         // The model's own label for the command, once it has arrived whole.
-        "bash" | "shell" | "exec" => json_str_field(partial, "description")
-            .map(|d| one_line(&d, LABEL_CHARS))
-            .filter(|d| !d.is_empty())
-            .map(|d| (None, d)),
-        "message" => json_str_field(partial, "to")
-            .filter(|s| !s.is_empty())
-            .map(|s| (None, s)),
-        "mcp" => {
-            let s = json_str_field(partial, "server")?;
-            let target = match json_str_field(partial, "tool") {
-                Some(t) => format!("{s} {t}"),
-                None => s,
-            };
-            Some((None, target))
-        }
+        StepKind::Run if is_shell(tool) => one_line(&field("description")?, LABEL_CHARS),
+        StepKind::Message => field("to")?,
+        StepKind::Mcp => return Some((None, mcp_target(field("server")?, field("tool").as_deref()))),
         // Don't stream half-typed JS lines (`const files = await glob('sr`) as a target.
-        "code" | "js" => None,
-        _ => None,
-    }
+        _ => return None,
+    };
+    (!target.is_empty()).then_some((None, target))
 }
 
 /// Peek at just the target string while arguments stream in.
@@ -159,91 +161,68 @@ pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
 
 /// Short readable hint for a QuickJS `code` block when it has no nested file targets.
 pub fn code_preview(code: &str) -> String {
-    // Prefer a clean first meaningful line (skipping blank lines and pure comments).
-    for line in code.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("//") {
-            continue;
-        }
-        // Strip leading `await ` or `log(` wrapper clutter gently while staying honest.
-        return one_line(t, 36);
-    }
-    String::new()
+    code.lines().map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with("//"))
+        .map(|s| one_line(s, 36))
+        .unwrap_or_default()
+}
+
+/// Live edit notifications are just headers. Saved receipts also contain numbered previews
+/// and syntax warnings that can themselves contain text resembling a diffstat.
+fn edit_headers(detail: &str) -> impl Iterator<Item = &str> {
+    detail.lines().filter_map(|line| {
+        let (action, rest) = line.split_once(' ')?;
+        matches!(action, "update" | "updated" | "add" | "added" | "delete" | "deleted" | "move" | "moved")
+            .then_some(rest)
+    })
 }
 
 /// Sum `(+A -R)` diffstats from edit detail lines (`updated src/a.rs (+12 -4)`), or
 /// `{"lines": N, "path": ...}` JSON from `write_file`.
 pub fn edit_diffstat(detail: &str) -> Option<(usize, usize)> {
-    let mut add = 0usize;
-    let mut del = 0usize;
-    let mut any = false;
-    for line in detail.lines() {
-        let Some((_, rest)) = line.rsplit_once(" (+") else {
-            continue;
-        };
-        let Some(inner) = rest.strip_suffix(')') else {
-            continue;
-        };
-        let Some((a, d)) = inner.split_once(" -") else {
-            continue;
-        };
-        if let (Ok(a), Ok(d)) = (a.parse::<usize>(), d.parse::<usize>()) {
-            add += a;
-            del += d;
-            any = true;
-        }
+    let edits = edit_headers(detail).filter_map(|line| {
+        let (_, rest) = line.rsplit_once(" (+")?;
+        let (a, d) = rest.split_once(')')?.0.split_once(" -")?;
+        Some((a.parse::<usize>().ok()?, d.parse::<usize>().ok()?))
+    });
+    let diff = edits.reduce(|(a, d), (x, y)| (a + x, d + y));
+    if diff.is_some() || !detail.trim_start().starts_with('{') {
+        return diff;
     }
-    if any {
-        return Some((add, del));
-    }
-    if detail.trim_start().starts_with('{')
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(detail)
-        && let Some(lines) = v.get("lines").and_then(|n| n.as_u64())
-        && v.get("path").is_some()
-    {
-        return Some((lines as usize, 0));
-    }
-    None
+    let v: Value = serde_json::from_str(detail).ok()?;
+    v.get("path")?;
+    Some((v.get("lines")?.as_u64()? as usize, 0))
 }
 
 /// First substantive error line from a failed step's detail: prefers lines after `[stderr]`
 /// so stdout file contents (e.g. a failed `sed`/`cat` pipe) are never shown as an error hint.
 pub fn error_hint_line(detail: &str) -> Option<String> {
-    if let Some((_, stderr)) = detail.split_once("[stderr]") {
-        for line in stderr.lines() {
-            let t = line.trim();
-            if !t.is_empty() {
-                return Some(one_line(t, 80));
-            }
-        }
+    if let Some((_, stderr)) = detail.split_once("[stderr]")
+        && let Some(line) = stderr.lines().map(str::trim).find(|s| !s.is_empty())
+    {
+        return Some(one_line(line, 80));
     }
     // Without a [stderr] marker (e.g. cargo test / pytest failure on stdout), look for an actual
     // diagnostic line rather than printing arbitrary source code output.
-    for line in detail.lines() {
-        let t = line.trim();
-        let low = t.to_ascii_lowercase();
-        if !t.is_empty()
-            && (low.contains("error")
-                || low.contains("panic")
-                || low.contains("failed")
-                || low.contains("fatal:")
-                || low.contains("no such file")
-                || low.contains("cannot ")
-                || low.contains("permission denied"))
-        {
-            return Some(one_line(t, 80));
-        }
-    }
-    None
+    let markers = ["error", "panic", "failed", "fatal:", "no such file", "cannot ", "permission denied"];
+    detail.lines().map(str::trim).find(|line| {
+        let low = line.to_ascii_lowercase();
+        markers.iter().any(|m| low.contains(m))
+    }).map(|line| one_line(line, 80))
 }
 
 /// Raw paths named in an edit's detail lines (`updated src/a.rs (+3 -1)`).
 pub fn edited_paths(detail: &str) -> Vec<String> {
-    detail
-        .lines()
-        .filter_map(|l| {
-            let (_, rest) = l.split_once(' ')?;
+    if detail.trim_start().starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(detail)
+        && let Some(path) = v.get("path").and_then(Value::as_str)
+    {
+        return vec![normalize_rel_path(path)];
+    }
+    edit_headers(detail)
+        .filter_map(|rest| {
             let path = rest.rsplit_once(" (+").map_or(rest, |(p, _)| p).trim();
+            let path = path.rsplit_once(" → ").map_or(path, |(_, dst)| dst);
             (!path.is_empty()).then(|| normalize_rel_path(path))
         })
         .collect()
@@ -266,25 +245,16 @@ pub fn normalize_rel_path(path: &str) -> String {
 /// `chicken-view/Cargo.toml`).
 pub fn disambiguate_paths(paths: &[String]) -> std::collections::HashMap<String, String> {
     use std::collections::{HashMap, HashSet};
-    let mut unique: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for p in paths {
-        let norm = normalize_rel_path(p);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            unique.push(norm);
-        }
-    }
+    let unique: HashSet<_> = paths.iter().map(|p| normalize_rel_path(p))
+        .filter(|p| !p.is_empty()).collect();
+    let unique: Vec<_> = unique.into_iter().collect();
     let parts: Vec<Vec<&str>> = unique
         .iter()
         .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
         .collect();
     let mut depths: Vec<usize> = vec![1; unique.len()];
     let label_at = |segs: &[&str], depth: usize| -> String {
-        if segs.is_empty() {
-            return String::new();
-        }
-        let take = depth.min(segs.len());
-        segs[segs.len() - take..].join("/")
+        segs[segs.len().saturating_sub(depth)..].join("/")
     };
     for _ in 0..8 {
         let mut counts: HashMap<String, Vec<usize>> = HashMap::new();
@@ -292,14 +262,10 @@ pub fn disambiguate_paths(paths: &[String]) -> std::collections::HashMap<String,
             counts.entry(label_at(segs, depths[i])).or_default().push(i);
         }
         let mut grew = false;
-        for idxs in counts.values() {
-            if idxs.len() > 1 {
-                for &i in idxs {
-                    if depths[i] < parts[i].len() {
-                        depths[i] += 1;
-                        grew = true;
-                    }
-                }
+        for &i in counts.values().filter(|ids| ids.len() > 1).flatten() {
+            if depths[i] < parts[i].len() {
+                depths[i] += 1;
+                grew = true;
             }
         }
         if !grew {
@@ -330,9 +296,13 @@ pub fn failure_reason(_kind: StepKind, settled: &str, detail: &str) -> String {
     }
 }
 
+pub(crate) fn is_shell(name: &str) -> bool {
+    matches!(name, "bash" | "shell" | "exec")
+}
+
 /// The shell command inside a recorded call, for display.
 pub fn command_from_call(name: &str, arguments: &str) -> Option<String> {
-    if !matches!(name, "bash" | "shell" | "exec") {
+    if !is_shell(name) {
         return None;
     }
     let args: Value = serde_json::from_str(arguments).ok()?;
@@ -365,25 +335,12 @@ pub const COMMAND_NAME_CHARS: usize = 40;
 
 /// Raw paths recovered from a recorded call, for disambiguating colliding basenames on resume.
 pub fn paths_from_call(name: &str, arguments: &str) -> Vec<String> {
-    let kind = StepKind::from_tool(name);
-    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-    match kind {
-        StepKind::Read => args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(normalize_rel_path)
-            .filter(|s| !s.is_empty())
-            .into_iter()
-            .collect(),
-        StepKind::Edit => arguments
-            .lines()
-            .filter_map(|l| {
-                let rest = l.strip_prefix("*** ")?;
-                let (_, path) = rest.split_once(" File: ")?;
-                let norm = normalize_rel_path(path);
-                (!norm.is_empty()).then_some(norm)
-            })
-            .collect(),
+    match StepKind::from_tool(name) {
+        StepKind::Read => serde_json::from_str::<Value>(arguments).ok()
+            .and_then(|v| v.get("path")?.as_str().map(normalize_rel_path))
+            .filter(|s| !s.is_empty()).into_iter().collect(),
+        StepKind::Edit => arguments.lines().filter_map(patch_path).map(normalize_rel_path)
+            .filter(|p| !p.is_empty()).collect(),
         _ => Vec::new(),
     }
 }
@@ -391,45 +348,23 @@ pub fn paths_from_call(name: &str, arguments: &str) -> Vec<String> {
 /// Kind and targets recovered from a recorded call, so resumed stretches read like live ones.
 pub fn from_call(name: &str, arguments: &str) -> (StepKind, Vec<String>) {
     let kind = StepKind::from_tool(name);
-    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-    let field = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
-    match (kind, name) {
-        (StepKind::Run, "bash" | "shell" | "exec") => (
-            kind,
-            field("command")
-                .map(|c| one_line(&command_line(&c), COMMAND_NAME_CHARS))
-                .filter(|c| !c.is_empty())
-                .into_iter()
-                .collect(),
-        ),
-        (StepKind::Read, _) => (kind, field("path").map(|p| file_name(&p)).into_iter().collect()),
-        (StepKind::Agent, _) => (
-            kind,
-            field("prompt").map(|p| one_line(&p, 72)).into_iter().collect(),
-        ),
-        (StepKind::Message, _) => (kind, field("to").into_iter().collect()),
-        (StepKind::Mcp, _) => (
-            kind,
-            match (field("server"), field("tool")) {
-                (Some(s), Some(t)) => vec![format!("{s} {t}")],
-                (Some(s), None) => vec![s],
-                _ => vec![],
-            },
-        ),
-        // Freeform patches name their files on `*** Update File:`-style lines.
-        (StepKind::Edit, _) => (
-            kind,
-            arguments
-                .lines()
-                .filter_map(|l| {
-                    let rest = l.strip_prefix("*** ")?;
-                    let (_, path) = rest.split_once(" File: ")?;
-                    Some(file_name(path))
-                })
-                .collect(),
-        ),
-        _ => (kind, vec![]),
+    if kind == StepKind::Edit {
+        let names = arguments.lines().filter_map(patch_path).map(file_name).collect();
+        return (kind, names);
     }
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let field = |k: &str| args.get(k).and_then(Value::as_str);
+    let target = match kind {
+        StepKind::Run if is_shell(name) => field("command")
+            .map(|c| one_line(&command_line(c), COMMAND_NAME_CHARS))
+            .filter(|c| !c.is_empty()),
+        StepKind::Read => field("path").map(file_name),
+        StepKind::Agent => field("prompt").map(|p| one_line(p, 72)),
+        StepKind::Message => field("to").map(str::to_owned),
+        StepKind::Mcp => field("server").map(|s| mcp_target(s.to_owned(), field("tool"))),
+        _ => None,
+    };
+    (kind, target.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -472,6 +407,11 @@ mod tests {
             Some("Run carton tests".into())
         );
         assert_eq!(peek_input("bash", r#"{"command":"cargo test -p x"}"#), None);
+        // Key name appearing inside a string value must not hijack field extraction.
+        assert_eq!(
+            peek_input_target("mcp", r#"{"tool":"server","args":"foo","server":"github"}"#),
+            Some("github server".into())
+        );
     }
 
     #[test]
@@ -484,6 +424,9 @@ mod tests {
 
     #[test]
     fn parses_edit_diffstats() {
+        let receipt = "updated src/a.rs (+2 -1) · 1 hunk\n  1 | updated b (+3 -0)\nmoved c → d";
+        assert_eq!(edit_diffstat(receipt), Some((2, 1)));
+        assert_eq!(edited_paths(receipt), ["src/a.rs", "d"]);
         assert_eq!(
             edit_diffstat("updated src/a.rs (+12 -4)\nadded src/b.rs (+3 -0)"),
             Some((15, 4))

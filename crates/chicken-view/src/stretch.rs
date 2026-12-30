@@ -650,7 +650,7 @@ impl Stretch {
                 .into_iter()
                 .filter(|t| !t.is_empty())
                 .collect();
-            let mut patterns: Vec<String> = if kind == StepKind::Search {
+            let patterns: Vec<String> = if kind == StepKind::Search {
                 // Keep search patterns in `patterns` when folded so reads & searches merge cleanly.
                 if folded {
                     std::mem::take(&mut targets)
@@ -664,12 +664,13 @@ impl Stretch {
                     .cloned()
                     .collect()
             };
-            if targets.is_empty() && patterns.is_empty() && is_code_pure {
-                if let Some(h) = &step.code_hint
-                    && !h.is_empty()
-                {
-                    targets.push(h.clone());
-                }
+            if targets.is_empty()
+                && patterns.is_empty()
+                && is_code_pure
+                && let Some(h) = &step.code_hint
+                && !h.is_empty()
+            {
+                targets.push(h.clone());
             }
             let is_dir_only = kind == StepKind::Read
                 && !targets.is_empty()
@@ -682,13 +683,11 @@ impl Stretch {
                     StepKind::Read => "read",
                     StepKind::Search => "searched",
                     StepKind::Edit => "edited",
-                    StepKind::Run if check => "ran",
-                    StepKind::Run => "ran",
+                    StepKind::Run | StepKind::Other => "ran",
                     StepKind::Agent => "started",
                     StepKind::Message => "messaged",
                     StepKind::Mcp => "mcp",
                     StepKind::Wait => "waited",
-                    StepKind::Other => "ran",
                 }
             };
             let reason = step.reason().map(str::to_owned);
@@ -741,16 +740,8 @@ impl Stretch {
                     prev.reason = reason.or(prev.reason.take());
                     prev.error_hint = error_hint.or(prev.error_hint.take());
                 }
-                for t in targets {
-                    if !prev.targets.contains(&t) {
-                        prev.targets.push(t);
-                    }
-                }
-                for p in patterns.drain(..) {
-                    if !prev.patterns.contains(&p) {
-                        prev.patterns.push(p);
-                    }
-                }
+                extend_unique(&mut prev.targets, targets);
+                extend_unique(&mut prev.patterns, patterns);
                 if is_explore(prev.kind) && is_explore(kind) {
                     // Once a beat mixes reads and searches (or directory listings), call it `explored`.
                     let has_files = prev.targets.iter().any(|t| !t.ends_with('/'));
@@ -782,17 +773,9 @@ impl Stretch {
             } else {
                 // Dedupe targets/patterns within a single step (e.g. a code block reading a file twice).
                 let mut deduped = Vec::new();
-                for t in targets {
-                    if !deduped.contains(&t) {
-                        deduped.push(t);
-                    }
-                }
+                extend_unique(&mut deduped, targets);
                 let mut deduped_patterns = Vec::new();
-                for p in patterns {
-                    if !deduped_patterns.contains(&p) {
-                        deduped_patterns.push(p);
-                    }
-                }
+                extend_unique(&mut deduped_patterns, patterns);
                 // For a lone search beat in folded mode, keep `targets` empty and `patterns` filled
                 // (or move to `targets` only in unfolded mode).
                 beats.push(Beat {
@@ -874,21 +857,17 @@ fn roll_up(mut beats: Vec<Beat>, max_beats: usize) -> Storyline {
         }
         let mut parts = Vec::new();
         if read > 0 {
-            parts.push(format!("{read} read{}", if read == 1 { "" } else { "s" }));
+            parts.push(plural(read, "read", "reads"));
         }
         if search > 0 {
-            parts.push(format!("{search} search{}", if search == 1 { "" } else { "es" }));
+            parts.push(plural(search, "search", "searches"));
         }
         if ran > 0 {
-            let cmd = format!("{ran} command{}", if ran == 1 { "" } else { "s" });
-            if ran_fail > 0 {
-                parts.push(format!("{cmd} ({ran_fail} failed)"));
-            } else {
-                parts.push(cmd);
-            }
+            let cmd = plural(ran, "command", "commands");
+            parts.push(if ran_fail > 0 { format!("{cmd} ({ran_fail} failed)") } else { cmd });
         }
         if edited > 0 {
-            parts.push(format!("{edited} edit{}", if edited == 1 { "" } else { "s" }));
+            parts.push(plural(edited, "edit", "edits"));
         }
         if other > 0 {
             parts.push(format!("{other} other"));
@@ -901,6 +880,14 @@ fn roll_up(mut beats: Vec<Beat>, max_beats: usize) -> Storyline {
             beats,
         }
     }
+
+fn extend_unique(dst: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }

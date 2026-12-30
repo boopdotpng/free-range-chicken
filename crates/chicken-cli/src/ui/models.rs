@@ -1,6 +1,6 @@
 //! `/model`: compact bottom-anchored picker for model and reasoning effort together.
 //! ↑↓ choose model, ←→ choose effort for that model, Enter applies both, Esc cancels.
-use super::theme::{accent, chip, dim, ink, muted, paper, rule, straw};
+use super::theme::{accent, chip, dim, paper, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::types::ReasoningEffort;
@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 
 pub struct ModelList {
     pub picker: Picker,
@@ -31,11 +31,11 @@ impl ModelList {
         }
     }
 
-    fn active_effort(&self) -> ReasoningEffort {
-        match self.picker.chosen() {
-            Some(m) => m.clamp_effort(self.effort),
-            None => self.effort,
-        }
+    fn apply(&self) -> Outcome {
+        Outcome::Act(match self.picker.chosen() {
+            Some(m) => Action::PickModel(m.clone(), m.clamp_effort(self.effort)),
+            None => Action::Back,
+        })
     }
 
     fn step_effort(&mut self, delta: isize) {
@@ -66,42 +66,16 @@ impl Component for ModelList {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
         self.model_hits.clear();
         self.effort_hits.clear();
-        if area.width < 12 || area.height < 2 {
-            return;
-        }
-        if area.width < 28 || area.height < 6 {
-            let panel_h = 2u16.min(area.height);
-            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-            canvas.overlay_rect = Some(panel);
-            Clear.render(panel, canvas.buf);
-            Line::styled("Model & effort (widen)", accent())
-                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
-            if panel_h > 1 {
-                Line::styled("esc back", dim())
-                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
-            }
+        if !canvas.panel_fits(area, 28, 6, "Model & effort (widen)") {
             return;
         }
         let p = &self.picker;
         let max_list = area.height.saturating_sub(6) as usize;
         let list_rows = p.models.len().min(max_list).max(1);
         // Bottom-anchored compact panel: rule + blank + models + blank + effort + hint
-        let panel_h = (list_rows as u16 + 6).min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
-
-        let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
-        let width = panel.width.saturating_sub(4) as usize;
-
-        // Top separator rule with inline title.
-        let rule_fill = "─".repeat(panel.width as usize);
-        Span::styled(rule_fill, rule()).render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
-        Line::from(vec![
-            Span::styled("─ ", rule()),
-            Span::styled("Model & effort ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
-        ])
-        .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+        let panel = canvas.panel(area, list_rows as u16 + 6, "Model & effort ", "");
+        let row = super::panel::rows(panel);
+        let width = (panel.width - 4) as usize;
 
         let start = p
             .selected
@@ -110,7 +84,7 @@ impl Component for ModelList {
         let name_w = p
             .models
             .iter()
-            .map(|m| m.display_name.chars().count())
+            .map(|m| unicode_width::UnicodeWidthStr::width(m.display_name.as_str()))
             .max()
             .unwrap_or(0);
 
@@ -119,21 +93,12 @@ impl Component for ModelList {
             let current = p.is_current(i);
             let sy = panel.y + 2 + (i - start) as u16;
             self.model_hits.push((sy, i));
-            if active {
-                canvas
-                    .buf
-                    .set_style(Rect::new(panel.x, sy, panel.width, 1), Style::new().bg(paper()));
-            }
             let mut spans = vec![
                 Span::styled(if active { "❯ " } else { "  " }, accent()),
                 Span::styled(if current { "● " } else { "  " }, straw()),
                 Span::styled(
                     format!("{:<name_w$}  ", m.display_name),
-                    if active {
-                        Style::new().fg(ink()).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(muted())
-                    },
+                    super::panel::choice_style(active),
                 ),
                 Span::styled(format!("{:>4}", context_label(m.context_window)), dim()),
             ];
@@ -143,11 +108,7 @@ impl Component for ModelList {
             if !m.accepts("image") {
                 spans.push(Span::styled("  no images", dim()));
             }
-            let mut line = Line::from(truncate(spans, width));
-            if active {
-                line = line.style(Style::new().bg(paper()));
-            }
-            line.render(Rect::new(panel.x + 2, sy, width as u16, 1), canvas.buf);
+            canvas.choice(panel, sy, active, spans);
         }
 
         // Effort selector row for the highlighted model (adapts spacing on narrow panes so
@@ -171,31 +132,26 @@ impl Component for ModelList {
                 espans.push(Span::styled(prefix, dim()));
                 cursor_x += prefix.chars().count() as u16;
             }
+            let max_x = panel.x + 2 + width as u16;
             for (idx, &e) in levels.iter().enumerate() {
                 if idx > 0 {
                     espans.push(Span::raw(gap));
                     cursor_x += gap.len() as u16;
                 }
                 let on = e == selected_e;
-                let text = if on {
-                    format!(" {} {} ", effort_pip(e), effort_short(e, compact))
-                } else {
-                    format!("{} {}", effort_pip(e), effort_short(e, compact))
-                };
+                let pad = if on { " " } else { "" };
+                let text = format!("{pad}{} {}{pad}", effort_pip(e), effort_short(e, compact));
                 let w = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
-                self.effort_hits.push((effort_y, cursor_x, cursor_x + w, e));
-                cursor_x += w;
-                if on {
-                    espans.push(Span::styled(
-                        text,
-                        Style::new()
-                            .fg(accent())
-                            .bg(paper())
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    espans.push(Span::styled(text, dim()));
+                if cursor_x + w <= max_x {
+                    self.effort_hits.push((effort_y, cursor_x, cursor_x + w, e));
                 }
+                cursor_x += w;
+                let style = if on {
+                    Style::new().fg(accent()).bg(paper()).add_modifier(Modifier::BOLD)
+                } else {
+                    dim().into()
+                };
+                espans.push(Span::styled(text, style));
             }
             Line::from(truncate(espans, width)).render(row(effort_y - panel.y), canvas.buf);
         }
@@ -221,13 +177,7 @@ impl Component for ModelList {
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.picker.down(),
             KeyCode::Left | KeyCode::Char('h') => self.step_effort(-1),
             KeyCode::Right | KeyCode::Char('l') => self.step_effort(1),
-            KeyCode::Enter => {
-                let effort = self.active_effort();
-                return Outcome::Act(match self.picker.chosen() {
-                    Some(m) => Action::PickModel(m.clone(), effort),
-                    None => Action::Back,
-                });
-            }
+            KeyCode::Enter => return self.apply(),
             KeyCode::Esc | KeyCode::Char('q') => return Outcome::Act(Action::Back),
             _ => {}
         }
@@ -247,11 +197,7 @@ impl Overlay for ModelList {
         }
         if let Some(&(_, idx)) = self.model_hits.iter().find(|(y, _)| *y == row) {
             if self.picker.selected == idx {
-                let effort = self.active_effort();
-                return Outcome::Act(match self.picker.chosen() {
-                    Some(m) => Action::PickModel(m.clone(), effort),
-                    None => Action::Back,
-                });
+                return self.apply();
             }
             self.picker.selected = idx;
             return Outcome::Handled;

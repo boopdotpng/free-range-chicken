@@ -28,6 +28,7 @@ pub mod jobs;
 mod live;
 pub mod markdown;
 pub mod models;
+mod panel;
 pub mod picker;
 pub mod preview;
 pub mod question;
@@ -83,6 +84,8 @@ pub struct Cx<'a> {
     pub mouse: bool,
     /// The main thread's session (subagents at every depth hang off it).
     pub root: &'a Session,
+    /// Session workspace diffstat `(added, removed)` for the footer (git-tracked or structured).
+    pub diffstat: Option<(usize, usize)>,
     /// The subagent the focused pane shows, if it is an agent view.
     pub agent: Option<&'a AgentView>,
 }

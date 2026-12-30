@@ -62,12 +62,31 @@ pub fn exit_status(code: Option<i32>) -> Option<String> {
     }
 }
 
-/// `950`, `1.9k`, `12k`.
+/// `950`, `1.9k`, `12k`, `1M`, `1.6M`, `10M`.
 pub fn tokens(n: u64) -> String {
-    match n {
-        0..1000 => n.to_string(),
-        1000..10_000 if n % 1000 != 0 => format!("{:.1}k", n as f64 / 1000.),
-        _ => format!("{}k", n / 1000),
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 999_500 {
+        if n < 9_950 {
+            let tenths = (n + 50) / 100;
+            return if tenths % 10 == 0 {
+                format!("{}k", tenths / 10)
+            } else {
+                format!("{}.{}k", tenths / 10, tenths % 10)
+            };
+        }
+        return format!("{}k", (n + 500) / 1_000);
+    }
+    if n < 9_950_000 {
+        let tenths = (n + 50_000) / 100_000;
+        if tenths % 10 == 0 {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    } else {
+        format!("{}M", (n + 500_000) / 1_000_000)
     }
 }
 
@@ -101,8 +120,16 @@ mod tests {
         assert_eq!(exit_status(Some(2)).as_deref(), Some("exit 2"));
         assert_eq!(exit_status(None).as_deref(), Some("killed"));
         assert_eq!(tokens(950), "950");
+        assert_eq!(tokens(1000), "1k");
+        assert_eq!(tokens(1001), "1k");
         assert_eq!(tokens(1900), "1.9k");
+        assert_eq!(tokens(9950), "10k");
         assert_eq!(tokens(12_345), "12k");
+        assert_eq!(tokens(999_500), "1M");
+        assert_eq!(tokens(1_000_000), "1M");
+        assert_eq!(tokens(1_555_000), "1.6M");
+        assert_eq!(tokens(9_653_000), "9.7M");
+        assert_eq!(tokens(10_000_000), "10M");
         assert_eq!(bytes_short(340), "340 B");
         assert_eq!(bytes_short(1536), "1.50 KB");
         assert_eq!(bytes_short(14_000), "13.67 KB");

@@ -20,27 +20,21 @@ pub struct CommandMenu {
     selected: usize,
     /// The draft the selection belongs to; a new query starts at the top.
     query: String,
-    /// The draft Esc was pressed on; the menu stays hidden until it changes.
-    dismissed: Option<String>,
+    /// Esc keeps this query hidden until the draft changes.
+    dismissed: bool,
     /// Screen row -> command drawn last frame, for mouse clicks.
     hits: Vec<(u16, &'static Command)>,
 }
 
 impl CommandMenu {
-    fn sync(&mut self) {
+    /// The commands shown now (empty when hidden).
+    fn shown(&mut self) -> Vec<&'static Command> {
         if self.query != self.draft {
             self.query = self.draft.clone();
             self.selected = 0;
+            self.dismissed = false;
         }
-        if self.dismissed.as_ref().is_some_and(|d| *d != self.draft) {
-            self.dismissed = None;
-        }
-    }
-
-    /// The commands shown now (empty when hidden).
-    fn shown(&mut self) -> Vec<&'static Command> {
-        self.sync();
-        if self.dismissed.is_some() {
+        if self.dismissed {
             return Vec::new();
         }
         matching(&self.draft)
@@ -48,20 +42,25 @@ impl CommandMenu {
 
     /// When the user has typed a known command followed by whitespace (and it takes arguments),
     /// keep showing its syntax row with live argument highlighting instead of vanishing.
-    fn active_arg_command(&mut self) -> Option<(&'static Command, String)> {
-        self.sync();
-        if self.dismissed.is_some() || !matching(&self.draft).is_empty() {
+    fn active_arg_command(&self) -> Option<(&'static Command, &str)> {
+        if self.dismissed || self.draft.contains('\n') {
             return None;
         }
-        // Only for single-line slash commands with whitespace after the command name.
-        if self.draft.contains('\n') {
-            return None;
-        }
-        let trimmed_start = self.draft.trim_start();
-        let rest = trimmed_start.strip_prefix('/')?;
-        let (_, after_space) = rest.split_once(char::is_whitespace)?;
+        let rest = self.draft.trim_start().strip_prefix('/')?;
+        let (_, args) = rest.split_once(char::is_whitespace)?;
         let (cmd, _) = parse(&self.draft)?;
-        cmd.takes_args().then(|| (cmd, after_space.to_owned()))
+        cmd.takes_args().then_some((cmd, args))
+    }
+
+    fn complete(&self, cmd: &Command, submit: bool) -> Outcome {
+        // Arguments are optional, so a name typed in full runs as it is.
+        let run = submit && (!cmd.takes_args() || cmd.runs_alone() || self.draft == cmd.name);
+        let text = if !run && cmd.takes_args() {
+            format!("{} ", cmd.name)
+        } else {
+            cmd.name.to_owned()
+        };
+        Outcome::Act(Action::CompleteCommand { text, run })
     }
 
     /// Clicking a command row in the menu completes or runs it.
@@ -69,13 +68,7 @@ impl CommandMenu {
         let Some(&(_, cmd)) = self.hits.iter().find(|(y, _)| *y == row) else {
             return Outcome::Ignored;
         };
-        let run = !cmd.takes_args() || cmd.runs_alone() || self.draft == cmd.name;
-        let text = if run {
-            cmd.name.to_owned()
-        } else {
-            format!("{} ", cmd.name)
-        };
-        Outcome::Act(Action::CompleteCommand { text, run })
+        self.complete(cmd, true)
     }
 }
 
@@ -88,15 +81,10 @@ fn highlight_args(cmd: &'static Command, raw_args: &str) -> Vec<Span<'static>> {
     let idle = Style::new().fg(rule());
     let sep = Style::new().fg(dim());
 
-    let trimmed = raw_args.trim_start();
-    let trailing_space = !trimmed.is_empty()
-        && raw_args
-            .chars()
-            .last()
-            .is_some_and(char::is_whitespace);
-    let mut parts = trimmed.split_whitespace();
+    let mut parts = raw_args.split_whitespace();
     let first = parts.next();
-    let has_second = parts.next().is_some();
+    let next_slot = first.is_some()
+        && (parts.next().is_some() || raw_args.ends_with(char::is_whitespace));
 
     // 1. Pipe-separated literal choices with no internal spaces: `on|off`, `auto|dark|light`.
     if !cmd.args.contains(' ') && cmd.args.contains('|') {
@@ -115,76 +103,60 @@ fn highlight_args(cmd: &'static Command, raw_args: &str) -> Vec<Span<'static>> {
             } else {
                 idle
             };
-            out.push(Span::styled(choice.to_owned(), style));
+            out.push(Span::styled(choice, style));
         }
         return out;
     }
 
     // 2. Branching syntax with ` | ` (e.g. `/loop <time> <prompt> | stop`).
     if let Some((left, right)) = cmd.args.split_once(" | ") {
-        let first_lower = first.unwrap_or("").to_ascii_lowercase();
-        let right_lower = right.trim().to_ascii_lowercase();
-        let typing_right = !first_lower.is_empty()
-            && (right_lower.starts_with(&first_lower)
-                || "cancel".starts_with(&first_lower)
-                || "off".starts_with(&first_lower));
+        let query = first.unwrap_or("").to_ascii_lowercase();
+        let target = right.trim().to_ascii_lowercase();
+        let typing_right = !query.is_empty()
+            && [target.as_str(), "cancel", "off"].iter().any(|s| s.starts_with(&query));
         let mut out = Vec::new();
-        let slots: Vec<&str> = left.split_whitespace().collect();
-        for (i, slot) in slots.iter().enumerate() {
+        for (i, slot) in left.split_whitespace().enumerate() {
             if i > 0 {
                 out.push(Span::raw(" "));
             }
             let style = if typing_right {
                 idle
             } else if i == 0 {
-                match first {
-                    None => active,
-                    Some(tok) if trailing_space || has_second => {
-                        if *slot == "<time>" && chicken_core::loops::parse_interval(tok).is_ok() {
-                            done
-                        } else {
-                            muted().into()
-                        }
-                    }
-                    Some(tok) => {
-                        if *slot == "<time>" && chicken_core::loops::parse_interval(tok).is_ok() {
-                            ok
-                        } else {
-                            active
-                        }
-                    }
+                let valid = slot == "<time>"
+                    && first.is_some_and(|s| chicken_core::loops::parse_interval(s).is_ok());
+                match (valid, next_slot) {
+                    (true, true) => done,
+                    (true, false) => ok,
+                    (false, true) => muted().into(),
+                    (false, false) => active,
                 }
-            } else if i == 1 && (trailing_space || has_second) {
+            } else if i == 1 && next_slot {
                 active
             } else {
                 idle
             };
-            out.push(Span::styled((*slot).to_owned(), style));
+            out.push(Span::styled(slot, style));
         }
         out.push(Span::styled(" | ", sep));
-        let right_style = if typing_right {
-            if first_lower == right_lower { ok } else { active }
-        } else {
-            idle
+        let right_style = match (typing_right, query == target) {
+            (false, _) => idle,
+            (true, true) => ok,
+            (true, false) => active,
         };
-        out.push(Span::styled(right.to_owned(), right_style));
+        out.push(Span::styled(right, right_style));
         return out;
     }
 
     // 3. Simple positional argument(s) like `[N]`.
-    let slots: Vec<&str> = cmd.args.split_whitespace().collect();
-    let active_idx = match first {
-        None => 0,
-        Some(_) if trailing_space || has_second => 1.min(slots.len().saturating_sub(1)),
-        Some(_) => 0,
-    };
+    let slots = cmd.args.split_whitespace();
+    let active_idx = usize::from(next_slot && slots.clone().nth(1).is_some());
     let mut out = Vec::new();
-    for (i, slot) in slots.iter().enumerate() {
+    for (i, slot) in slots.enumerate() {
         if i > 0 {
             out.push(Span::raw(" "));
         }
         let style = if i == active_idx { active } else { idle };
-        out.push(Span::styled((*slot).to_owned(), style));
+        out.push(Span::styled(slot, style));
     }
     out
 }
@@ -225,23 +197,20 @@ impl Component for CommandMenu {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
         self.hits.clear();
         let list = self.shown();
-        if list.is_empty() {
-            let Some((cmd, raw_args)) = self.active_arg_command() else {
-                return;
-            };
-            if area.height < 2 {
-                return;
-            }
-            let rule_fill = "─".repeat(area.width as usize);
-            Span::styled(rule_fill, rule())
-                .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
-            let margin = chicken_view::tuning::TRANSCRIPT_MARGIN;
-            let width = area.width.saturating_sub(2 * margin);
+        let args = if list.is_empty() { self.active_arg_command() } else { None };
+        if area.height < 2 || (list.is_empty() && args.is_none()) {
+            return;
+        }
+        let margin = chicken_view::tuning::TRANSCRIPT_MARGIN;
+        let width = area.width.saturating_sub(2 * margin);
+        Span::styled("─".repeat(area.width as usize), rule())
+            .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
+        if let Some((cmd, raw_args)) = args {
             let mut spans = vec![
                 Span::styled("› ", accent()),
                 Span::styled(format!("{}  ", cmd.name), accent()),
             ];
-            spans.extend(highlight_args(cmd, &raw_args));
+            spans.extend(highlight_args(cmd, raw_args));
             spans.push(Span::raw("  "));
             spans.push(Span::styled(cmd.about, dim()));
             Line::from(truncate(spans, width as usize)).render(
@@ -250,19 +219,12 @@ impl Component for CommandMenu {
             );
             return;
         }
-        if area.height < 2 {
-            return;
-        }
         let selected = self.selected.min(list.len() - 1);
         let rows = (area.height as usize - 1).min(COMMAND_ROWS);
         let first = (selected + 1).saturating_sub(rows);
-        let visible: Vec<(usize, &'static Command)> =
-            list.iter().copied().enumerate().skip(first).take(rows).collect();
+        let visible = &list[first..(first + rows).min(list.len())];
 
-        // Top separator rule with a quiet scroll count when more commands sit off-screen.
-        let rule_fill = "─".repeat(area.width as usize);
-        Span::styled(rule_fill, rule())
-            .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
+        // Show a quiet scroll count on the separator when commands sit off-screen.
         if list.len() > rows {
             let tag = format!(" {}-{} of {} ", first + 1, first + visible.len(), list.len());
             let w = tag.len() as u16;
@@ -274,18 +236,12 @@ impl Component for CommandMenu {
             }
         }
 
-        let name_w = visible.iter().map(|(_, c)| c.name.len()).max().unwrap_or(0);
-        let args_w = visible
-            .iter()
-            .map(|(_, c)| c.args.chars().count())
-            .max()
-            .unwrap_or(0);
-        let margin = chicken_view::tuning::TRANSCRIPT_MARGIN;
-        let width = area.width.saturating_sub(2 * margin);
-        for (r, (i, c)) in visible.into_iter().enumerate() {
+        let name_w = visible.iter().map(|c| c.name.len()).max().unwrap_or(0);
+        let args_w = visible.iter().map(|c| c.args.chars().count()).max().unwrap_or(0);
+        for (r, &c) in visible.iter().enumerate() {
             let sy = area.y + 1 + r as u16;
             self.hits.push((sy, c));
-            let here = i == selected;
+            let here = first + r == selected;
             let (marker, name) = if here { ("› ", accent()) } else { ("  ", muted()) };
             let mut spans = vec![
                 Span::styled(marker, accent()),
@@ -304,27 +260,20 @@ impl Component for CommandMenu {
 
     fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
         let list = self.shown();
-        if list.is_empty() {
-            if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
-                return Outcome::Ignored;
-            }
-            if let Some((cmd, raw_args)) = self.active_arg_command() {
-                match key.code {
-                    KeyCode::Esc => {
-                        self.dismissed = Some(self.draft.clone());
-                        return Outcome::Handled;
-                    }
-                    KeyCode::Tab => {
-                        if let Some(text) = complete_arg(cmd, &raw_args) {
-                            return Outcome::Act(Action::CompleteCommand { text, run: false });
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
             return Outcome::Ignored;
         }
-        if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        if list.is_empty() {
+            let Some((cmd, args)) = self.active_arg_command() else {
+                return Outcome::Ignored;
+            };
+            if key.code == KeyCode::Esc {
+                self.dismissed = true;
+                return Outcome::Handled;
+            }
+            if key.code == KeyCode::Tab && let Some(text) = complete_arg(cmd, args) {
+                return Outcome::Act(Action::CompleteCommand { text, run: false });
+            }
             return Outcome::Ignored;
         }
         let selected = self.selected.min(list.len() - 1);
@@ -336,23 +285,10 @@ impl Component for CommandMenu {
             KeyCode::Down if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.selected = (selected + 1) % list.len();
             }
-            KeyCode::Esc => self.dismissed = Some(self.draft.clone()),
-            KeyCode::Tab => {
-                let text = if cmd.takes_args() {
-                    format!("{} ", cmd.name)
-                } else {
-                    cmd.name.to_owned()
-                };
-                return Outcome::Act(Action::CompleteCommand { text, run: false });
-            }
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                return Outcome::Ignored;
-            }
-            KeyCode::Enter => {
-                // Arguments are optional, so a name typed in full runs as it is.
-                let run = !cmd.takes_args() || cmd.runs_alone() || self.draft == cmd.name;
-                let text = if run { cmd.name.to_owned() } else { format!("{} ", cmd.name) };
-                return Outcome::Act(Action::CompleteCommand { text, run });
+            KeyCode::Esc => self.dismissed = true,
+            KeyCode::Tab => return self.complete(cmd, false),
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                return self.complete(cmd, true);
             }
             _ => return Outcome::Ignored,
         }

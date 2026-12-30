@@ -1,20 +1,121 @@
-//! Pure conversation by default: stretches render nothing until `Ctrl+O` (`expanded == true`)
-//! is toggled on, which reveals a compact per-step audit view.
+//! One summary per answer by default. Ctrl+O reveals the individual stretches.
 use super::theme::{chip, dim, failed, green, ink, muted, settled, straw};
 use super::wrap;
 use chicken_view::activity::StepKind;
 use chicken_view::format::{one_line, took};
 use chicken_view::stretch::Beat;
 use chicken_view::tuning::{self, FAILED_GLYPH};
-use chicken_view::{Session, Stretch};
+use chicken_view::{Block, Item, Session, Stretch, Voice};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashSet;
 
 const BULLET: usize = 2;
 const DETAIL_PREFIX: &str = "  ⎿  ";
 const DETAIL_CONT: &str = "     ";
 const DETAIL_INDENT: usize = 5;
 const COMMAND_ROWS: usize = 6;
+
+/// Summarize all the work before an answer, even when progress messages split
+/// it into several stretches. Use the same history for live and resumed turns.
+pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
+    let mut edits = HashSet::new();
+    let mut reads = HashSet::new();
+    let (mut added, mut removed) = (0, 0);
+    let (mut commands, mut searches, mut agents, mut other) = (0, 0, 0, 0);
+    for item in before.iter().rev() {
+        let st = match &item.block {
+            Block::User(_) | Block::Assistant(_, Voice::Answer) => break,
+            Block::Stretch(st) => st,
+            _ => continue,
+        };
+        for step in &st.steps {
+            let paths = if step.paths.is_empty() {
+                &step.targets
+            } else {
+                &step.paths
+            };
+            if let Some((a, d)) = step.diffstat {
+                added += a;
+                removed += d;
+            }
+            if step.tool == "code" && !step.ops.is_empty() {
+                // A `code` block can mix reads, searches, edits, bash, and agents.
+                let mut had_edit = false;
+                let mut had_read = false;
+                for &op in &step.ops {
+                    match op {
+                        StepKind::Edit => had_edit = true,
+                        StepKind::Read => had_read = true,
+                        StepKind::Search => searches += 1,
+                        StepKind::Run => commands += 1,
+                        StepKind::Agent => agents += 1,
+                        _ => other += 1,
+                    }
+                }
+                if !step.failed() {
+                    if had_edit {
+                        edits.extend(paths);
+                    } else if had_read {
+                        reads.extend(paths.iter().filter(|p| !p.ends_with('/')));
+                    }
+                }
+                continue;
+            }
+            match step.kind() {
+                StepKind::Edit if !step.failed() => edits.extend(paths),
+                StepKind::Read if !step.failed() => {
+                    reads.extend(paths.iter().filter(|p| !p.ends_with('/')))
+                }
+                StepKind::Search => searches += 1,
+                StepKind::Run if step.is_check() => commands += 1,
+                StepKind::Agent => agents += 1,
+                _ => other += 1,
+            }
+        }
+    }
+    let mut spans = vec![Span::raw("  ")];
+    for (count, verb, noun) in [
+        (edits.len(), "edited", "file"),
+        (reads.len(), "read", "file"),
+        (searches, "ran", "search"),
+        (commands, "ran", "shell command"),
+        (agents, "launched", "agent"),
+        (other, "made", "tool call"),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let mut prefix = format!("{verb} ");
+        if spans.len() == 1 {
+            prefix[..1].make_ascii_uppercase();
+        } else {
+            spans.push(Span::styled(", ", muted()));
+        }
+        let suffix = if count == 1 {
+            ""
+        } else if noun == "search" {
+            "es"
+        } else {
+            "s"
+        };
+        spans.push(Span::styled(prefix, muted()));
+        spans.push(Span::styled(
+            count.to_string(),
+            Style::new().fg(muted()).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {noun}{suffix}"), muted()));
+        if verb == "edited" {
+            if added > 0 {
+                spans.push(Span::styled(format!(" +{added}"), green()));
+            }
+            if removed > 0 {
+                spans.push(Span::styled(format!(" −{removed}"), failed()));
+            }
+        }
+    }
+    (spans.len() > 1).then(|| Line::from(wrap::truncate(spans, width)))
+}
 
 #[derive(Default)]
 pub struct Laid {

@@ -1,6 +1,6 @@
 //! Compact bottom-anchored log-tail overlay (`JobLog`) opened by clicking the bottom bar's
 //! background-command indicator or a `~ <cmd>` line in a stretch.
-use super::theme::{accent, dim, ink, muted, rule};
+use super::theme::{accent, dim, ink, muted};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_view::activity::command_line;
@@ -8,9 +8,8 @@ use chicken_view::format::{clean, one_line, took_suffix};
 use chicken_view::tuning::JOB_GLYPH;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use std::io::{Read, Seek, SeekFrom};
 
 /// Compact bottom-anchored log-tail peek for a running background job.
@@ -47,54 +46,27 @@ fn read_tail(path: &str, max_lines: usize) -> Vec<String> {
         return Vec::new();
     }
     let text = clean(&String::from_utf8_lossy(&buf));
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if start > 0 && !lines.is_empty() {
-        // Drop potentially truncated first line when seeking into the middle of a large log.
-        lines.remove(0);
+    // Drop the potentially truncated first line, then own only the visible tail.
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next();
     }
-    if lines.len() > max_lines {
-        lines.drain(..lines.len() - max_lines);
-    }
-    lines
+    let mut tail: Vec<_> = lines.rev().take(max_lines).map(str::to_owned).collect();
+    tail.reverse();
+    tail
 }
 
 impl Component for JobLog {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if area.width < 12 || area.height < 2 {
+        if !canvas.panel_fits(area, 28, 6, "Jobs (widen)") {
             return;
         }
-        if area.width < 28 || area.height < 6 {
-            let panel_h = 2u16.min(area.height);
-            let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-            canvas.overlay_rect = Some(panel);
-            Clear.render(panel, canvas.buf);
-            Line::styled("Jobs (widen)", accent())
-                .render(Rect::new(panel.x + 1, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
-            if panel_h > 1 {
-                Line::styled("esc back", dim())
-                    .render(Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1), canvas.buf);
-            }
-            return;
-        }
-        let jobs = &cx.session.jobs;
-        let max_log_rows = area.height.saturating_sub(6).min(12) as usize;
-        let panel_h = (max_log_rows as u16 + 6).min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
-
-        let row = |i: u16| Rect::new(panel.x + 2, panel.y + i, panel.width.saturating_sub(4), 1);
-        let width = panel.width.saturating_sub(4) as usize;
-
-        Span::styled("─".repeat(panel.width as usize), rule())
-            .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
-
+        let jobs = &cx.root.jobs;
+        let max_log_rows = (area.height - 6).min(12);
+        let height = max_log_rows + 6;
         if jobs.is_empty() {
-            Line::from(vec![
-                Span::styled("─ ", rule()),
-                Span::styled("Background job ", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
-            ])
-            .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+            let panel = canvas.panel(area, height, "Background job ", "");
+            let row = super::panel::rows(panel);
             Span::styled("No background commands running", muted()).render(row(2), canvas.buf);
             Line::styled("esc back", dim()).render(row(panel.height - 1), canvas.buf);
             return;
@@ -109,15 +81,11 @@ impl Component for JobLog {
         } else {
             String::new()
         };
-        Line::from(vec![
-            Span::styled("─ ", rule()),
-            Span::styled(
-                format!("{JOB_GLYPH} {name}{} ", took_suffix(ms)),
-                Style::new().fg(accent()).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{}{count_tag} ", job.id), dim()),
-        ])
-        .render(Rect::new(panel.x, panel.y, panel.width.saturating_sub(2), 1), canvas.buf);
+        let title = format!("{JOB_GLYPH} {name}{} ", took_suffix(ms));
+        let detail = format!("{}{count_tag} ", job.id);
+        let panel = canvas.panel(area, height, &title, &detail);
+        let row = super::panel::rows(panel);
+        let width = (panel.width - 4) as usize;
 
         Line::from(truncate(
             vec![Span::styled(one_line(&job.command, width), dim())],
@@ -125,17 +93,13 @@ impl Component for JobLog {
         ))
         .render(row(1), canvas.buf);
 
-        let tail = read_tail(&job.log_path, max_log_rows.max(1));
+        let tail = read_tail(&job.log_path, max_log_rows.max(1) as usize);
         if tail.is_empty() {
             Span::styled("(no output yet)", dim()).render(row(3), canvas.buf);
         } else {
-            for (i, line) in tail.iter().enumerate() {
-                let y = 3 + i as u16;
-                if y >= panel.height.saturating_sub(1) {
-                    break;
-                }
-                Line::from(truncate(vec![Span::styled(line.clone(), ink())], width))
-                    .render(row(y), canvas.buf);
+            for (i, line) in tail.into_iter().enumerate() {
+                Line::from(truncate(vec![Span::styled(line, ink())], width))
+                    .render(row(3 + i as u16), canvas.buf);
             }
         }
 
@@ -156,7 +120,7 @@ impl Component for JobLog {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return Outcome::Ignored;
         }
-        let n = cx.session.jobs.len();
+        let n = cx.root.jobs.len();
         if self.confirm_kill {
             self.confirm_kill = false;
             return if matches!(key.code, KeyCode::Char('x' | 'y') | KeyCode::Enter) {

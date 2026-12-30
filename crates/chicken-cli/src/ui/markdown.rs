@@ -269,7 +269,11 @@ impl<'a> Md<'a> {
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } => {
-                self.link = Some((dest_url.to_string(), self.spans.len()));
+                let start = match &self.table {
+                    Some(t) => t.cell.len(),
+                    None => self.spans.len(),
+                };
+                self.link = Some((dest_url.to_string(), start));
                 self.push_style(|s| s.fg(link()).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => {
@@ -321,10 +325,11 @@ impl<'a> Md<'a> {
             TagEnd::Link => {
                 self.styles.pop();
                 if let Some((url, start)) = self.link.take() {
-                    let shown: String = self.spans[start.min(self.spans.len())..]
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect();
+                    let slice = match &self.table {
+                        Some(t) => &t.cell[start.min(t.cell.len())..],
+                        None => &self.spans[start.min(self.spans.len())..],
+                    };
+                    let shown: String = slice.iter().map(|s| s.content.as_ref()).collect();
                     let bare = url.trim_start_matches("mailto:");
                     if !url.is_empty() && shown != url && shown != bare {
                         self.text(&format!(" ({url})"), Style::new().fg(dim()));
@@ -543,13 +548,23 @@ impl<'a> Md<'a> {
                 .max_by_key(|&(_, w)| *w)
                 .expect("ncols > 0");
             if w <= 3 {
+                let mut first_row = true;
                 for row in &t.rows {
                     let cells: Vec<String> = row
                         .iter()
                         .map(|c| c.iter().map(|s| s.content.as_ref()).collect())
                         .collect();
-                    self.out
-                        .push(Line::from(format!("| {} |", cells.join(" | "))));
+                    let raw = Span::raw(format!("| {} |", cells.join(" | ")));
+                    for wrapped in wrap(&[raw], avail.max(4)) {
+                        let mut spans = if first_row {
+                            first_row = false;
+                            first.clone()
+                        } else {
+                            rest.clone()
+                        };
+                        spans.extend(wrapped);
+                        self.out.push(Line::from(spans));
+                    }
                 }
                 return;
             }
@@ -636,7 +651,8 @@ fn chop(line: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
         }
         let mut text = String::new();
         for g in span.content.graphemes(true) {
-            let w = g.width();
+            let chunk = if g == "\t" { "    " } else { g };
+            let w = chunk.width();
             if cols + w > width && cols > 0 {
                 rows.last_mut()
                     .expect("row")
@@ -644,7 +660,7 @@ fn chop(line: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
                 rows.push(Vec::new());
                 cols = 0;
             }
-            text.push_str(g);
+            text.push_str(chunk);
             cols += w;
         }
         rows.last_mut()

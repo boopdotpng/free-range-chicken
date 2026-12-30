@@ -41,7 +41,7 @@ pub fn wrap(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
     };
     for span in spans {
         for g in span.content.graphemes(true) {
-            if g == "\n" {
+            if g == "\n" || g == "\r\n" {
                 flush_word(&mut rows, &mut cols, &mut word, &mut word_cols);
                 rows.push(Vec::new());
                 cols = 0;
@@ -84,6 +84,9 @@ pub fn width(spans: &[Span]) -> usize {
 
 /// Cut spans to `max` columns, ending with `…` if anything was dropped.
 pub fn truncate(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    if max == 0 {
+        return Vec::new();
+    }
     if width(&spans) <= max {
         return spans;
     }
@@ -132,5 +135,7 @@ mod tests {
     fn truncates_with_ellipsis() {
         let t = truncate(vec![Span::raw("abcdef")], 4);
         assert_eq!(texts(vec![t]), ["abc…"]);
+        assert!(truncate(vec![Span::raw("abcdef")], 0).is_empty());
+        assert_eq!(texts(wrap(&[Span::raw("a\r\nb")], 4)), ["a", "b"]);
     }
 }

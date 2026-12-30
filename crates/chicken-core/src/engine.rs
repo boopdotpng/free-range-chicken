@@ -23,7 +23,7 @@ use crate::repl::CodeRepl;
 use crate::session::{ParentLink, SessionStore};
 use crate::types::{
     AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionAnswer, QuestionResponse,
-    QuestionSpec, ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource, WireToolCall,
+    ReasoningEffort, ReasoningSummaryMode, TokenUsage, UserSource, WireToolCall,
     parse_questions_value,
 };
 use crate::wire::{ModelClient, RequestConfig, TurnOutput, WireEvent};
@@ -35,7 +35,7 @@ use chicken_mcp::{McpManager, discover_mcp_configs};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
@@ -51,12 +51,14 @@ pub struct ParentChannel {
     pub from: String,
     pub parent_name: String,
     pub inbox_seq: Arc<AtomicU64>,
+    pub agent_inbox_seq: Arc<AtomicU64>,
     pub wake_notify: Arc<Notify>,
 }
 
 impl ParentChannel {
     fn send(&self, item: InboxItem) -> std::result::Result<(), mpsc::error::SendError<InboxItem>> {
         self.inbox.send(item)?;
+        self.agent_inbox_seq.fetch_add(1, Ordering::SeqCst);
         self.inbox_seq.fetch_add(1, Ordering::SeqCst);
         self.wake_notify.notify_waiters();
         Ok(())
@@ -151,6 +153,10 @@ pub struct Wakeup {
 }
 
 impl Wakeup {
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.inbox.is_empty() && self.loops.is_empty()
+    }
+
     /// The text a wakeup turn starts with.
     pub fn text(&self) -> String {
         let mut parts = Vec::new();
@@ -286,6 +292,7 @@ struct Steer {
     text: String,
     images: Vec<ImageAttachment>,
     audio: Vec<AudioAttachment>,
+    from_parent: bool,
 }
 
 /// State shared between the engine, its handle and the subagent/wait hooks.
@@ -313,14 +320,16 @@ struct Shared {
     question_seq: AtomicU64,
     question_done_seq: AtomicU64,
     question_timeout: Duration,
-    pending_questions: std::sync::Mutex<HashMap<String, PendingQuestion>>,
+    pending_questions: std::sync::Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>,
     /// Recurring wakeup loops scheduled on this thread (`loop` tool / `/loop`).
     loops: Arc<LoopTable>,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
 }
 
-struct PendingQuestion {
-    tx: oneshot::Sender<QuestionResponse>,
+impl Shared {
+    fn loops_updated(&self) {
+        let _ = self.events_tx.send(AgentEvent::LoopsUpdated { loops: self.loops.list() });
+    }
 }
 
 struct AgentEntry {
@@ -331,16 +340,37 @@ struct AgentEntry {
     mailbox: mpsc::UnboundedSender<String>,
     /// True from spawn / wake delivery until the subagent finishes its turn and reports.
     active: Arc<AtomicBool>,
+    /// Queued mailbox messages not yet picked up by `run_agent`.
+    pending_mail: Arc<AtomicUsize>,
+    /// Incremented whenever this specific subagent delivers an item to its parent's inbox.
+    inbox_seq: Arc<AtomicU64>,
     /// Set when the user stopped this subagent alone, so the parent hears why.
     stopped: Arc<AtomicBool>,
 }
 
 impl AgentEntry {
     /// Into the running turn at its next step, or as a new turn if it's idle.
-    fn deliver(&self, text: String) {
+    fn deliver(&self, text: String, from_parent: bool) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        if self.handle.queue_steer(Steer {
+            text: text.clone(),
+            images: Vec::new(),
+            audio: Vec::new(),
+            from_parent,
+        }) {
+            return true;
+        }
+        self.pending_mail.fetch_add(1, Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
-        if !self.handle.steer(text.clone()) {
-            let _ = self.mailbox.send(text);
+        if self.mailbox.send(text).is_ok() {
+            true
+        } else {
+            if self.pending_mail.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.active.store(false, Ordering::SeqCst);
+            }
+            false
         }
     }
 }
@@ -384,14 +414,17 @@ impl EngineHandle {
         images: Vec<ImageAttachment>,
         audio: Vec<AudioAttachment>,
     ) -> bool {
-        let text = text.into();
+        self.queue_steer(Steer { text: text.into(), images, audio, from_parent: false })
+    }
+
+    fn queue_steer(&self, steer: Steer) -> bool {
         let mut input = self.shared.input.lock().unwrap();
         if !input.running || *self.shared.cancel_tx.borrow()
-            || (text.trim().is_empty() && images.is_empty() && audio.is_empty())
+            || (steer.text.trim().is_empty() && steer.images.is_empty() && steer.audio.is_empty())
         {
             return false;
         }
-        input.steers.push(Steer { text, images, audio });
+        input.steers.push(steer);
         drop(input);
         self.shared.wake_notify.notify_waiters();
         true
@@ -441,7 +474,7 @@ impl EngineHandle {
     /// turn if it's idle. False if there's no such subagent.
     pub fn steer_agent(&self, activity_id: &str, text: impl Into<String>) -> bool {
         let text = text.into();
-        self.with_agent(activity_id, |a| a.deliver(text)).is_some()
+        self.with_agent(activity_id, |a| a.deliver(text, false)).unwrap_or(false)
     }
 
     /// Stop one subagent's running turn; the parent goes on and is told the user stopped it.
@@ -587,11 +620,8 @@ impl EngineHandle {
 
     /// Deliver the user's answer (or dismissal) to a pending `ask` tool call.
     pub fn answer_question(&self, id: &str, response: QuestionResponse) -> bool {
-        if let Some(pending) = self.shared.pending_questions.lock().unwrap().remove(id) {
-            pending.tx.send(response).is_ok()
-        } else {
-            false
-        }
+        let mut pending = self.shared.pending_questions.lock().unwrap();
+        pending.remove(id).is_some_and(|tx| tx.send(response).is_ok())
     }
 
     /// Schedule a recurring wakeup loop on this thread.
@@ -602,18 +632,14 @@ impl EngineHandle {
         max_runs: Option<u64>,
     ) -> LoopSnapshot {
         let snap = self.shared.loops.add(interval, prompt, max_runs);
-        let _ = self.shared.events_tx.send(AgentEvent::LoopsUpdated {
-            loops: self.shared.loops.list(),
-        });
+        self.shared.loops_updated();
         snap
     }
 
     /// Cancel one loop by ID, or all loops when `id` is `None` / `Some("all")`.
     pub fn cancel_loop(&self, id: Option<&str>) -> Vec<String> {
         let removed = self.shared.loops.cancel(id);
-        let _ = self.shared.events_tx.send(AgentEvent::LoopsUpdated {
-            loops: self.shared.loops.list(),
-        });
+        self.shared.loops_updated();
         removed
     }
 
@@ -636,17 +662,14 @@ impl EngineHandle {
         let settings = self.settings();
         let session_id = self.session_id();
         let mut history = self.shared.history_snapshot.lock().unwrap().clone();
-        history.push(HistoryItem::User {
-            source: UserSource::Human,
-            text: format!(
+        history.push(HistoryItem::notice(
+            UserSource::Human,
+            format!(
                 "[Quick side question (/btw) — not added to the main thread; no tools available. \
 Answer concisely and directly.]\n\n{}",
                 question.trim()
             ),
-            images: Vec::new(),
-            audio: Vec::new(),
-            questions: Vec::new(),
-        });
+        ));
         let cfg = RequestConfig {
             model: model.slug.clone(),
             effort: model.clamp_effort(ReasoningEffort::Low),
@@ -677,14 +700,10 @@ Answer concisely and directly.]\n\n{}",
             });
             let res = client.stream_turn(&cfg, &history, wtx, cancel_rx).await;
             let _ = forward.await;
-            match res {
-                Ok(_) => {
-                    let _ = tx.send(BtwEvent::Done);
-                }
-                Err(e) => {
-                    let _ = tx.send(BtwEvent::Error(format!("{e:#}")));
-                }
-            }
+            let _ = tx.send(match res {
+                Ok(_) => BtwEvent::Done,
+                Err(e) => BtwEvent::Error(format!("{e:#}")),
+            });
         });
         (rx, cancel_tx)
     }
@@ -982,9 +1001,7 @@ impl Engine {
         let due_loops = self.shared.loops.take_due();
         if !due_loops.is_empty() {
             self.pending_loops.extend(due_loops);
-            self.emit(AgentEvent::LoopsUpdated {
-                loops: self.shared.loops.list(),
-            });
+            self.shared.loops_updated();
         }
         Wakeup {
             jobs: self.pending_job_notifications(),
@@ -1007,9 +1024,7 @@ impl Engine {
                 Some(m) = self.inbox_rx.recv() => self.pending_inbox.push(m),
                 fired = loops.wait_next_due() => {
                     self.pending_loops.extend(fired);
-                    self.emit(AgentEvent::LoopsUpdated {
-                        loops: self.shared.loops.list(),
-                    });
+                    self.shared.loops_updated();
                 }
                 else => std::future::pending::<()>().await,
             }
@@ -1070,21 +1085,23 @@ impl Engine {
         if !self.has_messages() {
             bail!("nothing to compact yet");
         }
+        let summary = self.prepare_rollover(true).await?;
+        self.roll_over(summary).await
+    }
+
+    /// A manual compaction covers the entire history. Automatic swaps can keep a verbatim tail.
+    async fn prepare_rollover(&mut self, require_full: bool) -> Result<CompactionRollover> {
         let waited = Instant::now();
+        let usable = |epoch, covered| {
+            epoch == self.epoch && (!require_full || covered == self.history.len())
+        };
         let ready = match self.compactor.take() {
-            Some(Compactor::Ready { epoch, covered, item })
-                if epoch == self.epoch && covered == self.history.len() =>
-            {
+            Some(Compactor::Ready { epoch, covered, item }) if usable(epoch, covered) => {
                 Some((covered, item))
             }
-            Some(Compactor::Running { epoch, covered, task })
-                if epoch == self.epoch && covered == self.history.len() =>
-            {
+            Some(Compactor::Running { epoch, covered, task }) if usable(epoch, covered) => {
                 self.emit(AgentEvent::CompactionStarted { background: false });
-                match task.await {
-                    Ok(Ok(item)) => Some((covered, item)),
-                    _ => None,
-                }
+                task.await.ok().and_then(Result::ok).map(|item| (covered, item))
             }
             Some(Compactor::Running { task, .. }) => {
                 task.abort();
@@ -1096,23 +1113,11 @@ impl Engine {
             Some(r) => r,
             None => {
                 self.emit(AgentEvent::CompactionStarted { background: false });
-                let covered = self.history.len();
-                let item = compact_history(
-                    self.model.fork(),
-                    self.build_config(),
-                    self.history.clone(),
-                )
-                .await?;
-                (covered, item)
+                let item = compact_history(self.model.fork(), self.build_config(), self.history.clone()).await?;
+                (self.history.len(), item)
             }
         };
-        let waited_ms = waited.elapsed().as_millis() as u64;
-        self.roll_over(CompactionRollover {
-            item,
-            covered,
-            waited_ms,
-        })
-        .await
+        Ok(CompactionRollover { item, covered, waited_ms: waited.elapsed().as_millis() as u64 })
     }
 
     /// The user's choice at the ceiling: keep going past it, at 2x cost, until the next compaction.
@@ -1148,7 +1153,16 @@ impl Engine {
         if self.applied_model.as_deref() != Some(model.slug.as_str()) {
             if self.applied_model.is_some() {
                 // Encrypted reasoning belongs to the model that wrote it.
+                let before = self.history.len();
                 self.history.retain(|i| !matches!(i, HistoryItem::Reasoning { .. }));
+                if self.history.len() != before {
+                    self.epoch += 1;
+                    if let Some(Compactor::Running { task, .. }) = self.compactor.take() {
+                        task.abort();
+                    }
+                    self.sent_len = self.history.len();
+                    *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+                }
             }
             self.emit(AgentEvent::ModelApplied {
                 model: model.slug.clone(),
@@ -1280,9 +1294,6 @@ impl Engine {
             turn_id: self.model_calls + 1,
         });
 
-        let mut final_text: String;
-        let mut cancelled: bool;
-
         loop {
             self.flush_pending_notices().await;
             self.maybe_compact(false).await;
@@ -1304,7 +1315,7 @@ impl Engine {
             let (out, results) = self.model_call_with_tools().await?;
             let wall_ms = call_started.elapsed().as_millis() as u64;
             // The user may interrupt after the stream finished, while tools were running.
-            cancelled = out.cancelled || *self.shared.cancel_tx.borrow();
+            let cancelled = out.cancelled || *self.shared.cancel_tx.borrow();
 
             // Telemetry for every model call, including cancelled ones.
             {
@@ -1325,22 +1336,13 @@ impl Engine {
             if !out.cancelled {
                 self.last_usage = out.usage.clone();
                 self.emit(AgentEvent::UsageUpdated {
-                    usage: out.usage.clone(),
-                    cache_drop_warning: out.cache_drop_warning.clone(),
+                    usage: out.usage,
+                    cache_drop_warning: out.cache_drop_warning,
                 });
             }
 
-            final_text = out
-                .items
-                .iter()
-                .rev()
-                .find_map(|i| match i {
-                    HistoryItem::AssistantMessage { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-
             let had_tool_calls = !results.is_empty();
+            let first_item = self.history.len();
             for item in out.items {
                 self.push(item).await;
             }
@@ -1360,48 +1362,58 @@ impl Engine {
                     "[The user interrupted this turn.]".into(),
                 ))
                 .await;
-                final_text.clear();
-                break;
+                return Ok((String::new(), true, false));
             }
 
-            let continuing = had_tool_calls;
-
             if had_tool_calls {
-                // Finished jobs, subagent mail, and question answers go to the model now.
+                // Finished jobs, subagent mail, due loops, and question answers go to the model now.
                 let wake = self.take_wakeup();
-                if !wake.jobs.is_empty() || !wake.inbox.is_empty() {
+                if !wake.is_empty() {
                     self.push(HistoryItem::wakeup(wake.text(), wake.question_responses()))
                         .await;
                 }
             }
 
-            let steers = self.take_steers_or_finish(continuing);
+            let steers = self.take_steers_or_finish(had_tool_calls);
             if !steers.is_empty() {
-                let mut messages = Vec::with_capacity(steers.len());
-                let mut images = Vec::new();
-                let mut audio = Vec::new();
-                for steer in steers {
-                    self.record_user_words(&steer.text).await;
-                    messages.push(steer.text);
-                    images.extend(steer.images);
-                    audio.extend(steer.audio);
-                }
-                let text = messages.join("\n\n");
-                self.push(HistoryItem::User {
-                    source: UserSource::Human,
-                    text: text.clone(),
-                    images,
-                    audio,
-                    questions: Vec::new(),
-                })
-                .await;
-                self.emit(AgentEvent::SteerInjected { text });
-            } else if !continuing {
-                break;
+                self.inject_steers(steers).await;
+            } else if !had_tool_calls {
+                let answer = self.history[first_item..].iter().rev().find_map(|item| match item {
+                    HistoryItem::AssistantMessage { text, .. } => Some(text.clone()),
+                    _ => None,
+                });
+                return Ok((answer.unwrap_or_default(), false, false));
             }
         }
+    }
 
-        Ok((final_text, cancelled, false))
+    async fn inject_steers(&mut self, steers: Vec<Steer>) {
+        // Parent mail is already visible via MessageSent. Acknowledge only human drafts,
+        // even when both kinds of message arrive at the same boundary.
+        let mut messages = Vec::with_capacity(steers.len());
+        let mut drafts = Vec::new();
+        let mut images = Vec::new();
+        let mut audio = Vec::new();
+        for steer in steers {
+            if !steer.from_parent {
+                self.record_user_words(&steer.text).await;
+                drafts.push(steer.text.clone());
+            }
+            messages.push(steer.text);
+            images.extend(steer.images);
+            audio.extend(steer.audio);
+        }
+        self.push(HistoryItem::User {
+            source: UserSource::Human,
+            text: messages.join("\n\n"),
+            images,
+            audio,
+            questions: Vec::new(),
+        })
+        .await;
+        if !drafts.is_empty() {
+            self.emit(AgentEvent::SteerInjected { text: drafts.join("\n\n") });
+        }
     }
 
     async fn flush_pending_notices(&mut self) {
@@ -1422,9 +1434,7 @@ impl Engine {
 
     /// One model call with overlapping tool execution, plus retries for failures that happen
     /// before anything was streamed.
-    async fn model_call_with_tools(
-        &mut self,
-    ) -> Result<(TurnOutput, Vec<(String, bool, ToolResult)>)> {
+    async fn model_call_with_tools(&mut self) -> Result<ModelCall> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1447,15 +1457,25 @@ impl Engine {
                             return Ok((TurnOutput::cancelled(Vec::new()), Vec::new()));
                         }
                     }
+                    // Deliver any queued steers or wakeups that arrived while the failed
+                    // request was hanging, so retries never leave user messages stuck behind.
+                    let wake = self.take_wakeup();
+                    if !wake.is_empty() {
+                        self.push(HistoryItem::wakeup(wake.text(), wake.question_responses()))
+                            .await;
+                    }
+                    let steers = self.take_steers_or_finish(true);
+                    if !steers.is_empty() {
+                        self.inject_steers(steers).await;
+                    }
+                    self.sent_len = self.history.len();
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    async fn model_call_once(
-        &mut self,
-    ) -> (Result<(TurnOutput, Vec<(String, bool, ToolResult)>)>, bool) {
+    async fn model_call_once(&mut self) -> (Result<ModelCall>, bool) {
         let cfg = self.request_config();
         self.emit(AgentEvent::ModelRequestStarted {
             model_call: self.model_calls,
@@ -1471,7 +1491,6 @@ impl Engine {
         let model = self.model.clone();
         let history = &self.history;
         let events_tx = self.events_tx.clone();
-
         let stream = async move { model.stream_turn(&cfg, history, wtx, cancel_rx).await };
 
         let (seq_tx, mut seq_rx) =
@@ -1504,47 +1523,41 @@ impl Engine {
             let mut item_to_call: HashMap<String, String> = HashMap::new();
 
             while let Some(ev) = wrx.recv().await {
-                match ev {
-                    WireEvent::ReasoningStarted { item_id } => {
-                        let _ = events_tx.send(AgentEvent::ReasoningStarted { item_id });
-                    }
-                    WireEvent::ReasoningDone { item_id } => {
-                        let _ = events_tx.send(AgentEvent::ReasoningDone { item_id });
-                    }
+                let event = match ev {
+                    WireEvent::ModelWaiting { waiting } => AgentEvent::ModelWaiting { waiting },
+                    WireEvent::ReasoningStarted { item_id } => AgentEvent::ReasoningStarted { item_id },
+                    WireEvent::ReasoningDone { item_id } => AgentEvent::ReasoningDone { item_id },
                     WireEvent::ReasoningSummaryDelta { item_id, delta } => {
                         streamed_anything = true;
-                        let _ =
-                            events_tx.send(AgentEvent::ReasoningSummaryDelta { item_id, delta });
+                        AgentEvent::ReasoningSummaryDelta { item_id, delta }
                     }
                     WireEvent::ReasoningSummaryDone { item_id, full } => {
-                        let _ = events_tx.send(AgentEvent::ReasoningSummaryDone { item_id, full });
+                        AgentEvent::ReasoningSummaryDone { item_id, full }
                     }
                     WireEvent::TextDelta { phase, delta, .. } => {
                         streamed_anything = true;
-                        let _ = events_tx.send(AgentEvent::TextDelta { phase, delta });
+                        AgentEvent::TextDelta { phase, delta }
                     }
-                    WireEvent::TextDone { phase, full, .. } => {
-                        let _ = events_tx.send(AgentEvent::TextDone { phase, full });
-                    }
-                    WireEvent::ToolCallStarted {
-                        id, call_id, name, ..
-                    } => {
+                    WireEvent::TextDone { phase, full, .. } => AgentEvent::TextDone { phase, full },
+                    WireEvent::ToolCallStarted { id, call_id, name, .. } => {
                         streamed_anything = true;
                         item_to_call.insert(id, call_id.clone());
-                        let _ = events_tx.send(AgentEvent::ToolCallStarted { call_id, name });
+                        AgentEvent::ToolCallStarted { call_id, name }
                     }
                     WireEvent::ToolCallArgsDelta { item_id, delta } => {
                         let call_id = item_to_call.get(&item_id).cloned().unwrap_or(item_id);
-                        let _ = events_tx.send(AgentEvent::ToolInputDelta { call_id, delta });
+                        AgentEvent::ToolInputDelta { call_id, delta }
                     }
                     WireEvent::ToolCallReady(tc) => {
                         streamed_anything = true;
                         if dispatched.insert(tc.call_id.clone()) {
-                            pending.push(schedule(&seq_tx, tc));
+                            pending.push(schedule(&seq_tx, tc, false));
                         }
+                        continue;
                     }
-                    WireEvent::Completed { .. } => {}
-                }
+                    WireEvent::Completed { .. } => continue,
+                };
+                let _ = events_tx.send(event);
             }
             (pending, dispatched, streamed_anything)
         };
@@ -1559,11 +1572,9 @@ impl Engine {
                 // The response is lost, but tools may already have run: wait for them and tell
                 // the model what happened so history matches reality.
                 if !pending.is_empty() {
-                    let mut lines = Vec::new();
+                    let mut lines = Vec::with_capacity(pending.len());
                     for p in pending {
-                        let r =
-                            p.rx.await
-                                .unwrap_or_else(|_| ToolResult::error("tool task failed"));
+                        let r = p.rx.await.unwrap_or_else(|_| ToolResult::error("tool task failed"));
                         lines.push(format!(
                             "- {}({}) -> {}",
                             p.name,
@@ -1607,18 +1618,12 @@ impl Engine {
                     is_custom: *is_custom,
                     arguments: arguments.clone(),
                 };
-                if out.cancelled {
-                    let (tx, rx) = oneshot::channel();
-                    let _ = tx.send(ToolResult::error("not run: the user interrupted this turn"));
-                    pending.push(PendingCall::new(&tc, rx));
-                } else {
-                    pending.push(schedule(&seq_tx, tc));
-                }
+                pending.push(schedule(&seq_tx, tc, out.cancelled));
             }
         }
         drop(seq_tx);
 
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(pending.len());
         for p in pending {
             let r = if out.cancelled {
                 match tokio::time::timeout(Duration::from_secs(5), p.rx).await {
@@ -1642,22 +1647,19 @@ impl Engine {
     async fn maybe_compact(&mut self, idle: bool) {
         let Some(at) = self.compact_at() else { return };
         // Collect a finished background summary; drop one made for a replaced history.
-        if let Some(Compactor::Running { task, .. }) = &self.compactor
-            && task.is_finished()
+        if matches!(&self.compactor, Some(Compactor::Running { task, .. }) if task.is_finished())
+            && let Some(Compactor::Running { epoch, covered, task }) = self.compactor.take()
         {
-            let Some(Compactor::Running { epoch, covered, task }) = self.compactor.take() else {
-                unreachable!()
-            };
             match task.await {
                 Ok(Ok(item)) => self.compactor = Some(Compactor::Ready { epoch, covered, item }),
                 Ok(Err(e)) => tracing::warn!("background compaction failed: {e:#}"),
                 Err(e) => tracing::warn!("background compaction panicked: {e}"),
             }
         }
-        if self.compactor.as_ref().is_some_and(|c| c.epoch() != self.epoch) {
-            if let Some(Compactor::Running { task, .. }) = self.compactor.take() {
-                task.abort();
-            }
+        if self.compactor.as_ref().is_some_and(|c| c.epoch() != self.epoch)
+            && let Some(Compactor::Running { task, .. }) = self.compactor.take()
+        {
+            task.abort();
         }
 
         let estimate = self.estimated_next_input();
@@ -1669,45 +1671,19 @@ impl Engine {
         let should_swap =
             self.compactions_this_turn < 3 && (estimate >= swap_at || (ready_now && estimate >= at.start));
         if should_swap {
-            if idle && !matches!(self.compactor, Some(Compactor::Ready { .. })) {
+            if idle && !ready_now {
                 // Never make an idle user wait; just make sure a summary is on its way.
                 if self.compactor.is_none() {
                     self.start_background_compaction();
                 }
                 return;
             }
-            let waited = Instant::now();
-            let ready = match self.compactor.take() {
-                Some(Compactor::Ready { covered, item, .. }) => Some((covered, item)),
-                Some(Compactor::Running { covered, task, .. }) => {
-                    self.emit(AgentEvent::CompactionStarted { background: false });
-                    match task.await {
-                        Ok(Ok(item)) => Some((covered, item)),
-                        _ => None,
-                    }
-                }
-                None => None,
-            };
-            let ready = match ready {
-                Some(r) => Some(r),
-                None => {
-                    self.emit(AgentEvent::CompactionStarted { background: false });
-                    let covered = self.history.len();
-                    match compact_history(self.model.fork(), self.build_config(), self.history.clone()).await {
-                        Ok(item) => Some((covered, item)),
-                        Err(e) => {
-                            tracing::warn!("compaction failed: {e:#}");
-                            None
-                        }
-                    }
-                }
-            };
-            if let Some((covered, item)) = ready {
-                let waited_ms = waited.elapsed().as_millis() as u64;
-                match self.roll_over(CompactionRollover { item, covered, waited_ms }).await {
+            match self.prepare_rollover(false).await {
+                Err(e) => tracing::warn!("compaction failed: {e:#}"),
+                Ok(summary) => match self.roll_over(summary).await {
                     Ok(()) => self.compactions_this_turn += 1,
                     Err(e) => tracing::warn!("could not switch to the compacted context: {e:#}"),
-                }
+                },
             }
         } else if estimate >= at.start {
             let stale_tail = match &self.compactor {
@@ -1841,6 +1817,7 @@ impl Engine {
         for i in tail {
             self.push(i).await;
         }
+        *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
         self.emit(AgentEvent::Compacted {
             new_session_id: new_id,
             prev_transcript_path: prev_transcript.display().to_string(),
@@ -1957,14 +1934,17 @@ impl ToolResult {
             ok: true,
         }
     }
-    fn error(msg: impl Into<String>) -> Self {
+    fn error(msg: impl std::fmt::Display) -> Self {
         Self {
-            output: format!("Error: {}", msg.into()),
+            output: format!("Error: {msg:#}"),
             images: Vec::new(),
             ok: false,
         }
     }
 }
+
+/// Stream output and tool results in call order (call ID, custom tool flag, result).
+type ModelCall = (TurnOutput, Vec<(String, bool, ToolResult)>);
 
 struct PendingCall {
     call_id: String,
@@ -1974,26 +1954,44 @@ struct PendingCall {
     rx: oneshot::Receiver<ToolResult>,
 }
 
-impl PendingCall {
-    fn new(tc: &WireToolCall, rx: oneshot::Receiver<ToolResult>) -> Self {
-        Self {
-            call_id: tc.call_id.clone(),
-            is_custom: tc.is_custom,
-            name: tc.name.clone(),
-            arguments: tc.arguments.clone(),
-            rx,
-        }
-    }
-}
-
 fn schedule(
     seq_tx: &mpsc::UnboundedSender<(WireToolCall, oneshot::Sender<ToolResult>)>,
     tc: WireToolCall,
+    cancelled: bool,
 ) -> PendingCall {
     let (tx, rx) = oneshot::channel();
-    let pc = PendingCall::new(&tc, rx);
-    let _ = seq_tx.send((tc, tx));
-    pc
+    let pending = PendingCall {
+        call_id: tc.call_id.clone(),
+        is_custom: tc.is_custom,
+        name: tc.name.clone(),
+        arguments: tc.arguments.clone(),
+        rx,
+    };
+    if cancelled {
+        let _ = tx.send(ToolResult::error(INTERRUPTED_CALL));
+    } else {
+        let _ = seq_tx.send((tc, tx));
+    }
+    pending
+}
+
+const INTERRUPTED_CALL: &str = "not run: the user interrupted this turn";
+
+// Freeform tools also accept a JSON wrapper with the input under `code` or `patch`.
+fn freeform(raw: String, key: &str) -> String {
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v[key].as_str().map(str::to_owned))
+        .unwrap_or(raw)
+}
+
+fn parse_args(raw: &str) -> Result<Value> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(raw).map_err(|e| {
+        anyhow!("arguments are not valid JSON ({e}): {}", truncate_one_line(raw, 200))
+    })
 }
 
 #[derive(Clone)]
@@ -2006,37 +2004,16 @@ struct ToolExec {
 
 impl ToolExec {
     async fn run(&self, tc: WireToolCall) -> ToolResult {
-        crate::broker::CALL_ID
-            .scope(tc.call_id.clone(), self.run_call(tc))
-            .await
-    }
-
-    async fn run_call(&self, tc: WireToolCall) -> ToolResult {
         // Never start a queued call after the user interrupted.
         if *self.cancel.borrow() || self.broker.cancel_gen() != self.generation {
-            return ToolResult::error("not run: the user interrupted this turn");
+            return ToolResult::error(INTERRUPTED_CALL);
         }
-        let mut r = match tc.name.as_str() {
-            "read" => self.read(&tc).await,
-            "bash" => self.bash(&tc).await,
-            "edit" => self.edit(&tc).await,
-            "agent" => self.agent(&tc).await,
-            "mcp" => self.mcp(&tc).await,
-            "message" => self.message(&tc).await,
-            "ask" => self.ask(&tc).await,
-            "loop" => self.loop_tool(&tc).await,
-            "code" => self.code(&tc).await,
-            other => ToolResult::error(format!(
-                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, loop, mcp, code."
-            )),
-        };
+        let mut r = crate::broker::CALL_ID
+            .scope(tc.call_id, self.dispatch(&tc.name, tc.arguments))
+            .await
+            .unwrap_or_else(ToolResult::error);
         if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
-            let path = self
-                .broker
-                .session
-                .lock()
-                .await
-                .save_log(&tc.name, &r.output);
+            let path = self.broker.session.lock().await.save_log(&tc.name, &r.output);
             r.output = format!(
                 "{}\n[output clipped from {} bytes; full output: {}]",
                 head_tail_clip(&r.output, profile::TOOL_OUTPUT_MAX_BYTES),
@@ -2047,266 +2024,127 @@ impl ToolExec {
         r
     }
 
-    async fn read(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let Some(path) = args.get("path").and_then(Value::as_str) else {
-            return ToolResult::error("read needs a `path`");
-        };
-        let start = args
-            .get("start_line")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        let end = args
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        match self
-            .broker
-            .read_file(path, start, end, false, false, false)
-            .await
-        {
-            Ok(rr) => ToolResult {
-                output: rr.text,
-                images: rr.image.into_iter().collect(),
-                ok: true,
-            },
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn bash(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let Some(command) = args.get("command").and_then(Value::as_str) else {
-            return ToolResult::error("bash needs a `command`");
-        };
-        let timeout = args.get("timeout_ms").and_then(Value::as_u64);
-        let cwd = args.get("cwd").and_then(Value::as_str);
-        let stdin_pipe = args.get("stdin").and_then(Value::as_bool).unwrap_or(false);
-        match self.broker.bash_run(command, cwd, timeout, stdin_pipe, false).await {
-            Ok(r) => {
-                let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
-                let clipped = r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES;
-                let mut out = match (&r.job_id, r.exit) {
-                    (Some(job), _) => format!(
-                        "Still running after {:.1}s, so it continues in the background as {job}. Its result will arrive when it exits (waking you even if your turn has ended).\n",
-                        r.duration_ms as f64 / 1000.0
-                    ),
-                    (None, Some(code)) => {
-                        format!("exit {code} · {:.1}s\n", r.duration_ms as f64 / 1000.0)
-                    }
-                    (None, None) => format!(
-                        "killed by a signal · {:.1}s\n",
-                        r.duration_ms as f64 / 1000.0
-                    ),
-                };
-                out.push_str(if body.is_empty() {
-                    "(no output)"
-                } else {
-                    &body
+    async fn dispatch(&self, name: &str, raw: String) -> Result<ToolResult> {
+        let output = match name {
+            "code" => {
+                let o = self.repl.eval_at(freeform(raw, "code"), self.generation).await?;
+                return Ok(ToolResult { output: o.output, images: o.images, ok: o.ok });
+            }
+            "edit" => {
+                let deltas = self.broker.edit_patch(&freeform(raw, "patch"), false).await?;
+                crate::patch::render_receipt(&deltas)
+            }
+            "read" => {
+                let args = parse_args(&raw)?;
+                let path = args["path"].as_str().ok_or_else(|| anyhow!("read needs a `path`"))?;
+                let line = |key: &str| args[key].as_u64().map(|n| n as usize);
+                let rr = self.broker.read_file(
+                    path, line("start_line"), line("end_line"), false, false, false,
+                ).await?;
+                return Ok(ToolResult {
+                    output: rr.text,
+                    images: rr.image.into_iter().collect(),
+                    ok: true,
                 });
-                if clipped {
-                    out.push_str(&format!("\n[full output: {}]", r.log));
-                }
-                ToolResult {
-                    output: out,
-                    images: Vec::new(),
-                    ok: r.exit.map(|c| c == 0).unwrap_or(r.job_id.is_some()),
-                }
             }
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn edit(&self, tc: &WireToolCall) -> ToolResult {
-        // Freeform patch text; accept a JSON {"patch": ...} wrapper too.
-        let patch = match serde_json::from_str::<Value>(&tc.arguments) {
-            Ok(v) if v.get("patch").and_then(Value::as_str).is_some() => {
-                v["patch"].as_str().unwrap().to_string()
-            }
-            _ => tc.arguments.clone(),
-        };
-        match self.broker.edit_patch(&patch, false).await {
-            Ok(deltas) => ToolResult::ok(crate::patch::render_receipt(&deltas)),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn agent(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
-            return ToolResult::error("agent needs a `prompt`");
-        };
-        let fork = args.get("fork").and_then(Value::as_bool);
-        let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
-        match self
-            .broker
-            .run_subagent(prompt.to_string(), fork, None, background, false)
-            .await
-        {
-            Ok(r) if background => ToolResult::ok(format!(
-                "Started {} in the background. Its report arrives when it finishes. Transcript: {}",
-                r.name,
-                r.transcript.display()
-            )),
-            Ok(r) => ToolResult::ok(format!(
-                "{}\n\n[{} · subagent transcript: {}]",
-                r.text,
-                r.name,
-                r.transcript.display()
-            )),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn message(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let (Some(to), Some(text)) = (
-            args.get("to").and_then(Value::as_str),
-            args.get("text").and_then(Value::as_str),
-        ) else {
-            return ToolResult::error("message needs `to` and `text`");
-        };
-        match self.broker.send_message(to, text.to_string(), false).await {
-            Ok(note) => ToolResult::ok(note),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn ask(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let questions = match parse_questions_value(&args) {
-            Ok(q) => q,
-            Err(e) => return ToolResult::error(format!("{e:#}")),
-        };
-        match self.broker.ask_user(questions).await {
-            Ok(id) => ToolResult::ok(format!(
-                "Question sent to the user ({id}). Their answer will arrive when they respond."
-            )),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn loop_tool(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let req = LoopRequest {
-            action: args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            interval: args
-                .get("interval")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            prompt: args
-                .get("prompt")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            max_runs: args.get("max_runs").and_then(Value::as_u64),
-            id: args.get("id").and_then(Value::as_str).map(str::to_owned),
-        };
-        match self.broker.loop_control(req).await {
-            Ok(v) => ToolResult::ok(
-                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
-            ),
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn mcp(&self, tc: &WireToolCall) -> ToolResult {
-        let args = match parse_args(&tc.arguments) {
-            Ok(a) => a,
-            Err(e) => return ToolResult::error(e),
-        };
-        let Some(server) = args.get("server").and_then(Value::as_str) else {
-            return ToolResult::error("mcp needs a `server`");
-        };
-        let describe = args.get("describe").and_then(Value::as_bool).unwrap_or(false);
-        let Some(tool) = args.get("tool").and_then(Value::as_str) else {
-            return match self.broker.mcp.describe_server(server).await {
-                Ok(text) => ToolResult::ok(text),
-                Err(e) => ToolResult::error(format!("{e:#}")),
-            };
-        };
-        if describe {
-            return match self.broker.mcp.describe_tool(server, tool).await {
-                Ok(text) => ToolResult::ok(text),
-                Err(e) => ToolResult::error(format!("{e:#}")),
-            };
-        }
-        let arguments = args.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
-        match self.broker.mcp_call(server, tool, arguments, false).await {
-            Ok((out, images)) => {
-                // Preserve multi-block / structuredContent envelopes without concatenating JSON + notices.
-                let output = if out.structured_content.is_some() || out.content.len() > 1 {
-                    let mut env = serde_json::json!({
-                        "content": out.content,
-                        "isError": out.is_error,
-                    });
-                    if let Some(sc) = &out.structured_content {
-                        env["structuredContent"] = sc.clone();
-                    }
-                    serde_json::to_string_pretty(&env).unwrap_or(out.text)
+            "bash" => return self.bash(&parse_args(&raw)?).await,
+            "mcp" => return self.mcp(&parse_args(&raw)?).await,
+            "agent" => {
+                let args = parse_args(&raw)?;
+                let prompt = args["prompt"].as_str().ok_or_else(|| anyhow!("agent needs a `prompt`"))?;
+                let fork = args["fork"].as_bool();
+                let background = args["background"].as_bool().unwrap_or(false);
+                let r = self.broker.run_subagent(prompt.to_owned(), fork, None, background, false).await?;
+                let path = r.transcript.display();
+                if background {
+                    format!(
+                        "Started {} in the background. Its report arrives when it finishes. Transcript: {path}",
+                        r.name
+                    )
                 } else {
-                    out.text
-                };
-                ToolResult {
-                    output,
-                    images,
-                    ok: !out.is_error,
+                    format!("{}\n\n[{} · subagent transcript: {path}]", r.text, r.name)
                 }
             }
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
-    }
-
-    async fn code(&self, tc: &WireToolCall) -> ToolResult {
-        // Freeform JS; accept a JSON {"code": ...} wrapper too.
-        let code = match serde_json::from_str::<Value>(&tc.arguments) {
-            Ok(v) if v.get("code").and_then(Value::as_str).is_some() => {
-                v["code"].as_str().unwrap().to_string()
+            "message" => {
+                let args = parse_args(&raw)?;
+                let (Some(to), Some(text)) = (args["to"].as_str(), args["text"].as_str()) else {
+                    bail!("message needs `to` and `text`");
+                };
+                self.broker.send_message(to, text.to_owned(), false).await?
             }
-            _ => tc.arguments.clone(),
+            "ask" => {
+                let questions = parse_questions_value(&parse_args(&raw)?)?;
+                let id = self.broker.ask_user(questions).await?;
+                format!("Question sent to the user ({id}). Their answer will arrive when they respond.")
+            }
+            "loop" => {
+                let args = parse_args(&raw)?;
+                let string = |key: &str| args[key].as_str().map(str::to_owned);
+                let req = LoopRequest {
+                    action: string("action").unwrap_or_default(),
+                    interval: string("interval"),
+                    prompt: string("prompt"),
+                    max_runs: args["max_runs"].as_u64(),
+                    id: string("id"),
+                };
+                let v = self.broker.loop_control(req).await?;
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+            }
+            other => bail!(
+                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, loop, mcp, code."
+            ),
         };
-        match self.repl.eval_at(code, self.generation).await {
-            Ok(o) => ToolResult {
-                output: o.output,
-                images: o.images,
-                ok: o.ok,
-            },
-            Err(e) => ToolResult::error(format!("{e:#}")),
-        }
+        Ok(ToolResult::ok(output))
     }
-}
 
-fn parse_args(raw: &str) -> std::result::Result<Value, String> {
-    if raw.trim().is_empty() {
-        return Ok(Value::Object(Default::default()));
+    async fn bash(&self, args: &Value) -> Result<ToolResult> {
+        let command = args["command"].as_str().ok_or_else(|| anyhow!("bash needs a `command`"))?;
+        let timeout = args["timeout_ms"].as_u64();
+        let cwd = args["cwd"].as_str();
+        let stdin_pipe = args["stdin"].as_bool().unwrap_or(false);
+        let r = self.broker.bash_run(command, cwd, timeout, stdin_pipe, false).await?;
+        let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
+        let seconds = r.duration_ms as f64 / 1000.0;
+        let mut output = match (&r.job_id, r.exit) {
+            (Some(job), _) => format!(
+                "Still running after {seconds:.1}s, so it continues in the background as {job}. Its result will arrive when it exits (waking you even if your turn has ended).\n"
+            ),
+            (None, Some(code)) => format!("exit {code} · {seconds:.1}s\n"),
+            (None, None) => format!("killed by a signal · {seconds:.1}s\n"),
+        };
+        output.push_str(if body.is_empty() { "(no output)" } else { &body });
+        if r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES {
+            output.push_str(&format!("\n[full output: {}]", r.log));
+        }
+        Ok(ToolResult {
+            output,
+            images: Vec::new(),
+            ok: r.exit.map(|c| c == 0).unwrap_or(r.job_id.is_some()),
+        })
     }
-    serde_json::from_str(raw).map_err(|e| {
-        format!(
-            "arguments are not valid JSON ({e}): {}",
-            truncate_one_line(raw, 200)
-        )
-    })
+
+    async fn mcp(&self, args: &Value) -> Result<ToolResult> {
+        let server = args["server"].as_str().ok_or_else(|| anyhow!("mcp needs a `server`"))?;
+        let Some(tool) = args["tool"].as_str() else {
+            return self.broker.mcp.describe_server(server).await.map(ToolResult::ok);
+        };
+        if args["describe"].as_bool() == Some(true) {
+            return self.broker.mcp.describe_tool(server, tool).await.map(ToolResult::ok);
+        }
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let (out, images) = self.broker.mcp_call(server, tool, arguments, false).await?;
+        // Preserve multi-block / structuredContent envelopes without concatenating JSON + notices.
+        let output = if out.structured_content.is_some() || out.content.len() > 1 {
+            let mut env = json!({ "content": out.content, "isError": out.is_error });
+            if let Some(sc) = out.structured_content {
+                env["structuredContent"] = sc;
+            }
+            serde_json::to_string_pretty(&env).unwrap_or(out.text)
+        } else {
+            out.text
+        };
+        Ok(ToolResult { output, images, ok: !out.is_error })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2327,6 +2165,12 @@ struct Hooks {
     parent_channel: Option<ParentChannel>,
     fence: Arc<std::sync::Mutex<FenceMode>>,
     trust_workspace: bool,
+}
+
+impl Hooks {
+    fn shared(&self) -> Result<Arc<Shared>> {
+        self.shared.upgrade().ok_or_else(|| anyhow!("engine is gone"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -2374,18 +2218,19 @@ impl EngineHooks for Hooks {
         let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
         // The prompt goes in verbatim; `<agent>` identity facts are appended in `Engine::new`
         // right after any inherited prefix so forked subagents keep KV prefix caching.
-        let task = prompt.clone();
         if fork {
             opts.initial_history = Some(shared.history_snapshot.lock().unwrap().clone());
             // Same cache key as the parent so the shared prefix hits the warm KV cache.
             opts.prompt_cache_key = Some(shared.session_id.lock().unwrap().clone());
         }
 
+        let agent_inbox_seq = Arc::new(AtomicU64::new(0));
         let parent_channel = ParentChannel {
             inbox: shared.inbox_tx.clone(),
             from: name.clone(),
             parent_name: self.self_name.clone(),
             inbox_seq: shared.inbox_seq.clone(),
+            agent_inbox_seq: agent_inbox_seq.clone(),
             wake_notify: shared.wake_notify.clone(),
         };
         opts.parent = Some(ParentLink {
@@ -2418,6 +2263,7 @@ impl EngineHooks for Hooks {
 
         let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
         let active = Arc::new(AtomicBool::new(true));
+        let pending_mail = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         shared.agents.lock().unwrap().insert(
             activity_id.clone(),
@@ -2426,6 +2272,8 @@ impl EngineHooks for Hooks {
                 handle: child_handle.clone(),
                 mailbox,
                 active: active.clone(),
+                pending_mail: pending_mail.clone(),
+                inbox_seq: agent_inbox_seq,
                 stopped: stopped.clone(),
             },
         );
@@ -2437,10 +2285,11 @@ impl EngineHooks for Hooks {
             first: (!background).then_some(first_tx),
             mailbox: mailbox_rx,
             active,
+            pending_mail,
             stopped,
             parent_channel,
             parent_jobs: self.job_tx.clone(),
-            task,
+            task: prompt,
         }));
         drop(shared);
 
@@ -2471,25 +2320,25 @@ impl EngineHooks for Hooks {
             parent
                 .send(InboxItem::Message {
                     from: parent.from.clone(),
-                    text,
+                    text: text.clone(),
                 })
                 .map_err(|_| anyhow!("the parent is gone"))?;
-            return Ok("Sent to parent.".into());
+        } else {
+            let shared = self.shared()?;
+            let agents = shared.agents.lock().unwrap();
+            let Some(agent) = agents.values().find(|a| a.name == to) else {
+                let mut names: Vec<_> = agents.values().map(|a| a.name.as_str()).collect();
+                names.sort();
+                bail!(
+                    "no subagent named {to:?}; yours: {}",
+                    if names.is_empty() { "none".into() } else { names.join(", ") }
+                );
+            };
+            if !agent.deliver(format!("[message from parent]: {text}"), true) {
+                bail!("the subagent is gone");
+            }
         }
-        let shared = self
-            .shared
-            .upgrade()
-            .ok_or_else(|| anyhow!("engine is gone"))?;
-        let agents = shared.agents.lock().unwrap();
-        let Some(agent) = agents.values().find(|a| a.name == to) else {
-            let mut names: Vec<_> = agents.values().map(|a| a.name.as_str()).collect();
-            names.sort();
-            bail!(
-                "no subagent named {to:?}; yours: {}",
-                if names.is_empty() { "none".into() } else { names.join(", ") }
-            );
-        };
-        agent.deliver(format!("[message from parent]: {text}"));
+        let _ = self.events_tx.send(AgentEvent::MessageSent { to: to.to_owned(), text });
         Ok(format!("Sent to {to}."))
     }
 
@@ -2500,21 +2349,32 @@ impl EngineHooks for Hooks {
             timeout_ms,
             mut cancelled,
         } = req;
-        let shared = self
-            .shared
-            .upgrade()
-            .ok_or_else(|| anyhow!("engine is gone"))?;
+        let shared = self.shared()?;
         let start_inbox = shared.inbox_seq.load(Ordering::SeqCst);
         let start_question = shared.question_done_seq.load(Ordering::SeqCst);
-        let watched_jobs: Vec<String> = self.job_table.running_job_ids().await;
-        let watched_agents: Vec<String> = shared
-            .agents
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|a| a.active.load(Ordering::SeqCst))
-            .map(|a| a.name.clone())
-            .collect();
+        let start_target_inbox = agent.as_ref().and_then(|name| {
+            shared
+                .agents
+                .lock()
+                .unwrap()
+                .values()
+                .find(|a| a.name == *name)
+                .map(|a| a.inbox_seq.load(Ordering::SeqCst))
+        });
+        // A specific target may have finished already. Only an untargeted wait
+        // snapshots all active jobs/agents and listens for question answers.
+        let untargeted = job.is_none() && agent.is_none();
+        let (watched_jobs, watched_agents) = match (job, agent) {
+            (Some(id), _) => (vec![id], Vec::new()),
+            (_, Some(name)) => (Vec::new(), vec![name]),
+            _ => (
+                self.job_table.running_job_ids().await,
+                shared.agents.lock().unwrap().values()
+                    .filter(|a| a.active.load(Ordering::SeqCst))
+                    .map(|a| a.name.clone())
+                    .collect(),
+            ),
+        };
         let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
         let job_notify = self.job_table.notify();
 
@@ -2530,9 +2390,9 @@ impl EngineHooks for Hooks {
                 return Ok(json!({ "event": "steer" }));
             }
 
-            if let Some(jid) = &job {
+            for jid in &watched_jobs {
                 match self.job_table.job_status(jid).await {
-                    None => bail!("unknown job {jid}"),
+                    None if !untargeted => bail!("unknown job {jid}"),
                     Some((false, exit, duration_ms)) => {
                         return Ok(json!({
                             "event": "job_completed",
@@ -2541,59 +2401,20 @@ impl EngineHooks for Hooks {
                             "duration_ms": duration_ms,
                         }));
                     }
-                    Some((true, _, _)) => {}
+                    _ => {}
                 }
-            } else if let Some(aname) = &agent {
-                let state = {
-                    let agents = shared.agents.lock().unwrap();
-                    agents
-                        .values()
-                        .find(|a| a.name == *aname)
-                        .map(|a| a.active.load(Ordering::SeqCst))
-                };
-                match state {
-                    None => bail!("unknown subagent {aname:?}"),
-                    Some(false) => {
-                        return Ok(json!({
-                            "event": "agent_finished",
-                            "agent": aname,
-                        }));
-                    }
-                    Some(true) => {
-                        if shared.inbox_seq.load(Ordering::SeqCst) != start_inbox {
-                            return Ok(json!({
-                                "event": "agent_message",
-                                "agent": aname,
-                            }));
-                        }
+            }
+            if !watched_agents.is_empty() {
+                let agents = shared.agents.lock().unwrap();
+                for name in &watched_agents {
+                    match agents.values().find(|a| a.name == *name) {
+                        None if !untargeted => bail!("unknown subagent {name:?}"),
+                        Some(a) if a.active.load(Ordering::SeqCst) => {}
+                        _ => return Ok(json!({ "event": "agent_finished", "agent": name })),
                     }
                 }
-            } else {
-                for jid in &watched_jobs {
-                    if let Some((false, exit, duration_ms)) = self.job_table.job_status(jid).await {
-                        return Ok(json!({
-                            "event": "job_completed",
-                            "job_id": jid,
-                            "exit": exit,
-                            "duration_ms": duration_ms,
-                        }));
-                    }
-                }
-                {
-                    let agents = shared.agents.lock().unwrap();
-                    for aname in &watched_agents {
-                        let still_active = agents
-                            .values()
-                            .find(|a| a.name == *aname)
-                            .is_some_and(|a| a.active.load(Ordering::SeqCst));
-                        if !still_active {
-                            return Ok(json!({
-                                "event": "agent_finished",
-                                "agent": aname,
-                            }));
-                        }
-                    }
-                }
+            }
+            if untargeted {
                 if shared.question_done_seq.load(Ordering::SeqCst) != start_question {
                     return Ok(json!({ "event": "question_answered" }));
                 }
@@ -2604,6 +2425,17 @@ impl EngineHooks for Hooks {
                 if watched_jobs.is_empty() && watched_agents.is_empty() && !has_pending_questions {
                     return Ok(json!({ "event": "idle" }));
                 }
+            } else if let Some(name) = watched_agents.first()
+                && let Some(start) = start_target_inbox
+                && shared
+                    .agents
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .find(|a| a.name == *name)
+                    .is_some_and(|a| a.inbox_seq.load(Ordering::SeqCst) != start)
+            {
+                return Ok(json!({ "event": "agent_message", "agent": name }));
             }
 
             tokio::select! {
@@ -2622,10 +2454,7 @@ impl EngineHooks for Hooks {
 
     async fn ask_user(&self, req: AskRequest) -> Result<String> {
         let AskRequest { questions } = req;
-        let shared = self
-            .shared
-            .upgrade()
-            .ok_or_else(|| anyhow!("engine is gone"))?;
+        let shared = self.shared()?;
         if self.depth > 0 {
             bail!("subagents cannot ask the user directly; report your question to the parent instead");
         }
@@ -2637,15 +2466,10 @@ impl EngineHooks for Hooks {
         let seq = shared.question_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("q_{seq}");
         let (tx, rx) = oneshot::channel();
-        let asked_questions: Vec<QuestionSpec> = questions.clone();
-        shared
-            .pending_questions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), PendingQuestion { tx });
+        shared.pending_questions.lock().unwrap().insert(id.clone(), tx);
         let _ = self.events_tx.send(AgentEvent::QuestionRequested {
             id: id.clone(),
-            questions,
+            questions: questions.clone(),
         });
 
         let weak_shared = Arc::downgrade(&shared);
@@ -2653,55 +2477,37 @@ impl EngineHooks for Hooks {
         let timeout = shared.question_timeout;
         let watch_id = id.clone();
         tokio::spawn(async move {
-            let fallback_answers = || {
-                asked_questions
-                    .iter()
-                    .map(|q| QuestionAnswer {
-                        question: q.question.clone(),
-                        header: q.header.clone(),
-                        selected: Vec::new(),
-                        other: None,
-                    })
-                    .collect::<Vec<_>>()
+            let unanswered = |timed_out| QuestionResponse {
+                answers: Vec::new(),
+                cancelled: true,
+                timed_out,
             };
-
-            let outcome: Option<QuestionResponse> = tokio::select! {
+            let (mut response, wake) = tokio::select! {
                 res = rx => match res {
-                    Ok(mut resp) => {
-                        if resp.answers.is_empty() {
-                            resp.answers = fallback_answers();
-                        }
-                        Some(resp)
-                    }
+                    Ok(resp) => (resp, true),
                     // Dropped by `handle.cancel()` or engine shutdown: close UI without waking.
-                    Err(_) => {
-                        let _ = events_tx.send(AgentEvent::QuestionAnswered {
-                            id: watch_id.clone(),
-                            response: QuestionResponse {
-                                answers: fallback_answers(),
-                                cancelled: true,
-                                timed_out: false,
-                            },
-                        });
-                        None
-                    }
+                    Err(_) => (unanswered(false), false),
                 },
                 _ = tokio::time::sleep(timeout) => {
                     let Some(shared) = weak_shared.upgrade() else { return };
-                    let removed = shared.pending_questions.lock().unwrap().remove(&watch_id);
-                    if removed.is_some() {
-                        Some(QuestionResponse {
-                            answers: fallback_answers(),
-                            cancelled: true,
-                            timed_out: true,
-                        })
-                    } else {
-                        None
+                    if shared.pending_questions.lock().unwrap().remove(&watch_id).is_none() {
+                        return;
                     }
+                    (unanswered(true), true)
                 }
             };
-
-            let Some(response) = outcome else { return };
+            if response.answers.is_empty() {
+                response.answers = questions.into_iter().map(|q| QuestionAnswer {
+                    question: q.question,
+                    header: q.header,
+                    selected: Vec::new(),
+                    other: None,
+                }).collect();
+            }
+            if !wake {
+                let _ = events_tx.send(AgentEvent::QuestionAnswered { id: watch_id, response });
+                return;
+            }
             let _ = events_tx.send(AgentEvent::QuestionAnswered {
                 id: watch_id.clone(),
                 response: response.clone(),
@@ -2721,24 +2527,16 @@ impl EngineHooks for Hooks {
     }
 
     async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
-        let shared = self
-            .shared
-            .upgrade()
-            .ok_or_else(|| anyhow!("engine is gone"))?;
+        let shared = self.shared()?;
         if self.depth > 0 {
             bail!("loops belong to the main thread; ask the parent to schedule recurring wakeups");
         }
         let action = req.action.trim().to_ascii_lowercase();
-        let action = if action.is_empty() {
-            if req.interval.is_some() || req.prompt.is_some() {
-                "add"
-            } else if req.id.is_some() {
-                "cancel"
-            } else {
-                "list"
-            }
-        } else {
-            action.as_str()
+        let action = match action.as_str() {
+            "" if req.interval.is_some() || req.prompt.is_some() => "add",
+            "" if req.id.is_some() => "cancel",
+            "" => "list",
+            action => action,
         };
         match action {
             "add" => {
@@ -2756,9 +2554,7 @@ impl EngineHooks for Hooks {
                     .ok_or_else(|| anyhow!("loop add needs a `prompt`"))?
                     .to_owned();
                 let snap = shared.loops.add(interval, prompt, req.max_runs);
-                let _ = self.events_tx.send(AgentEvent::LoopsUpdated {
-                    loops: shared.loops.list(),
-                });
+                shared.loops_updated();
                 Ok(json!({
                     "id": snap.id,
                     "every": format_interval(snap.interval_secs),
@@ -2783,13 +2579,11 @@ impl EngineHooks for Hooks {
                         })
                     })
                     .collect();
-                Ok(json!(list))
+                Ok(Value::Array(list))
             }
             "cancel" | "stop" | "remove" => {
                 let removed = shared.loops.cancel(req.id.as_deref());
-                let _ = self.events_tx.send(AgentEvent::LoopsUpdated {
-                    loops: shared.loops.list(),
-                });
+                shared.loops_updated();
                 Ok(json!({
                     "cancelled": removed,
                     "active": shared.loops.list().len(),
@@ -2808,6 +2602,7 @@ struct AgentActor {
     first: Option<oneshot::Sender<Result<SubagentReport>>>,
     mailbox: mpsc::UnboundedReceiver<String>,
     active: Arc<AtomicBool>,
+    pending_mail: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     parent_channel: ParentChannel,
     parent_jobs: mpsc::UnboundedSender<JobNotification>,
@@ -2818,71 +2613,77 @@ struct AgentActor {
 /// or subagents wakes it. It ends when the parent closes it or goes away. The subagent decides
 /// when a turn is done (by answering); the parent or the user decides when it's done for good.
 async fn run_agent(mut a: AgentActor) {
-    let mut input = Some(a.task.clone());
+    let mut text = a.task;
     loop {
-        if let Some(text) = input.take() {
-            a.active.store(true, Ordering::SeqCst);
-            let result = a.child.run_turn(&text, Vec::new()).await;
-            let stopped = a.stopped.swap(false, Ordering::SeqCst);
-            let outcome = match result {
-                Ok(r) if r.cancelled && stopped => Err(anyhow!("the user stopped this subagent")),
-                Ok(r) if r.cancelled => Err(anyhow!("interrupted by user")),
-                Ok(r) if r.context_full => Err(anyhow!(
-                    "its context is full ({}k of {}k tokens); it stopped before its next request",
-                    a.child.estimated_next_input() / 1000,
-                    a.child.ceiling() / 1000
-                )),
-                Ok(r) if r.final_text.trim().is_empty() => {
-                    Ok("(the subagent finished without a final message)".to_string())
-                }
-                Ok(r) => Ok(r.final_text),
-                Err(e) => Err(e),
-            };
-            match a.first.take() {
-                Some(tx) => {
-                    a.active.store(false, Ordering::SeqCst);
-                    a.parent_channel.wake_notify.notify_waiters();
-                    let _ = tx.send(outcome.map(|text| SubagentReport {
-                        name: a.name.clone(),
+        a.active.store(true, Ordering::SeqCst);
+        let result = a.child.run_turn(&text, Vec::new()).await;
+        a.transcript = a.child.transcript_path().await;
+        let stopped = a.stopped.swap(false, Ordering::SeqCst);
+        let outcome = match result {
+            Ok(r) if r.cancelled && stopped => Err(anyhow!("the user stopped this subagent")),
+            Ok(r) if r.cancelled => Err(anyhow!("interrupted by user")),
+            Ok(r) if r.context_full => Err(anyhow!(
+                "its context is full ({}k of {}k tokens); it stopped before its next request",
+                a.child.estimated_next_input() / 1000,
+                a.child.ceiling() / 1000
+            )),
+            Ok(r) if r.final_text.trim().is_empty() => {
+                Ok("(the subagent finished without a final message)".to_string())
+            }
+            Ok(r) => Ok(r.final_text),
+            Err(e) => Err(e),
+        };
+        let mark_idle = |active: &AtomicBool, pending: &AtomicUsize| {
+            if pending.load(Ordering::SeqCst) == 0 {
+                active.store(false, Ordering::SeqCst);
+            }
+        };
+        match a.first.take() {
+            Some(tx) => {
+                mark_idle(&a.active, &a.pending_mail);
+                a.parent_channel.wake_notify.notify_waiters();
+                let _ = tx.send(outcome.map(|text| SubagentReport {
+                    name: a.name.clone(),
+                    text,
+                    transcript: a.transcript.clone(),
+                }));
+            }
+            None => {
+                let item = match outcome {
+                    Ok(text) => InboxItem::Finished {
+                        from: a.name.clone(),
                         text,
                         transcript: a.transcript.clone(),
-                    }));
-                }
-                None => {
-                    let item = match outcome {
-                        Ok(text) => InboxItem::Finished {
-                            from: a.name.clone(),
-                            text,
-                            transcript: a.transcript.clone(),
-                        },
-                        Err(e) => InboxItem::Failed {
-                            from: a.name.clone(),
-                            error: format!("{e:#}"),
-                        },
-                    };
-                    a.active.store(false, Ordering::SeqCst);
-                    let _ = a.parent_channel.send(item);
-                }
+                    },
+                    Err(e) => InboxItem::Failed {
+                        from: a.name.clone(),
+                        error: format!("{e:#}"),
+                    },
+                };
+                mark_idle(&a.active, &a.pending_mail);
+                let _ = a.parent_channel.send(item);
             }
         }
-        tokio::select! {
+        text = tokio::select! {
             msg = a.mailbox.recv() => match msg {
-                Some(first) => {
+                Some(mut text) => {
+                    let mut drained = 1usize;
                     // Several messages while idle become one turn.
-                    let mut text = first;
                     while let Ok(more) = a.mailbox.try_recv() {
+                        drained += 1;
                         text.push_str("\n\n");
                         text.push_str(&more);
                     }
-                    input = Some(text);
+                    a.pending_mail.fetch_sub(drained, Ordering::SeqCst);
+                    text
                 }
                 None => break,
             },
             wake = a.child.next_wakeup() => {
                 a.child.next_turn_is_wake = true;
-                input = Some(wake.text());
+                wake.text()
             }
-        }
+        };
     }
     a.active.store(false, Ordering::SeqCst);
     a.parent_channel.wake_notify.notify_waiters();

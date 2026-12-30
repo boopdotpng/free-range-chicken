@@ -164,7 +164,7 @@ class Terminal:
             if exercise:
                 self.exercise()
             t = now()
-            os.write(self.fd, b'\x04')  # Ctrl+D
+            os.write(self.fd, b'\x04\x04')  # Ctrl+D twice to quit
             try:
                 while True:
                     self.read(t + 5)
