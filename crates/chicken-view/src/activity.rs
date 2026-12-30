@@ -144,8 +144,6 @@ pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String
             }
             file_name(&field("path")?)
         }
-        // The model's own label for the command, once it has arrived whole.
-        StepKind::Run if is_shell(tool) => one_line(&field("description")?, LABEL_CHARS),
         StepKind::Message => field("to")?,
         StepKind::Mcp => return Some((None, mcp_target(field("server")?, field("tool").as_deref()))),
         // Don't stream half-typed JS lines (`const files = await glob('sr`) as a target.
@@ -321,15 +319,6 @@ pub fn command_line(command: &str) -> String {
     }
 }
 
-/// The model's label on a recorded bash call.
-pub fn label_from_call(arguments: &str) -> Option<String> {
-    let args: Value = serde_json::from_str(arguments).ok()?;
-    let label = one_line(args.get("description")?.as_str()?, LABEL_CHARS);
-    (!label.is_empty()).then_some(label)
-}
-
-/// Longest label shown for a command.
-pub const LABEL_CHARS: usize = 72;
 /// Longest command quoted where a short name is wanted (receipts, job rows).
 pub const COMMAND_NAME_CHARS: usize = 40;
 
@@ -400,12 +389,6 @@ mod tests {
             peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/pat"),
             None
         );
-        // Bash shows the model's label once it is complete, never the command.
-        assert_eq!(peek_input("bash", r#"{"description":"Run carton te"#), None);
-        assert_eq!(
-            peek_input_target("bash", r#"{"description":"Run carton tests","command":"sh t"#),
-            Some("Run carton tests".into())
-        );
         assert_eq!(peek_input("bash", r#"{"command":"cargo test -p x"}"#), None);
         // Key name appearing inside a string value must not hijack field extraction.
         assert_eq!(
@@ -418,8 +401,6 @@ mod tests {
     fn commands_show_as_typed() {
         assert_eq!(command_line("  cd a && cargo test 2>&1 | tail -5 "), "cd a && cargo test 2>&1 | tail -5");
         assert_eq!(command_line("python3 - <<'PY'\nprint(1)\nPY"), "python3 - <<'PY' …");
-        assert_eq!(label_from_call(r#"{"command":"ls","description":"List files"}"#), Some("List files".into()));
-        assert_eq!(label_from_call(r#"{"command":"ls"}"#), None);
     }
 
     #[test]

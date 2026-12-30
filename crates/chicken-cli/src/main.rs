@@ -597,11 +597,17 @@ fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
         CompactionStarted { background: false } => "· Compacting context…".into(),
         Compacted {
             tokens_before,
+            tokens_after,
             waited_ms,
             ..
         } => {
+            let after = if tokens_after > 0 {
+                format!("~{}", chicken_view::format::tokens(tokens_after))
+            } else {
+                "fresh".to_owned()
+            };
             let mut line = format!(
-                "  Context compacted · {} → fresh",
+                "  Context compacted · {} → {after}",
                 chicken_view::format::tokens(tokens_before)
             );
             if waited_ms >= 1000 {

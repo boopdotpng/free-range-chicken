@@ -32,14 +32,28 @@ pub fn file_name(path: &str) -> String {
         .map_or_else(|| trimmed.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-/// `8s`, `1m 04s`, `1h 02m`: whole units, no decimals. Most tool calls take well under a
+/// `8s`, `1m 04s`, `30m`, `1h 02m`: whole units, no decimals. Most tool calls take well under a
 /// second, so human-facing text mostly uses [`took`], which shows nothing for those.
 pub fn duration(ms: u64) -> String {
     let s = ms / 1000;
     match s {
         0..60 => format!("{s}s"),
-        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
-        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+        60..3600 => {
+            let (m, rem) = (s / 60, s % 60);
+            if rem == 0 {
+                format!("{m}m")
+            } else {
+                format!("{m}m {rem:02}s")
+            }
+        }
+        _ => {
+            let (h, rem) = (s / 3600, s % 3600 / 60);
+            if rem == 0 {
+                format!("{h}h")
+            } else {
+                format!("{h}h {rem:02}m")
+            }
+        }
     }
 }
 
@@ -108,8 +122,12 @@ mod tests {
         assert_eq!(duration(4200), "4s");
         assert_eq!(duration(12_000), "12s");
         assert_eq!(duration(64_000), "1m 04s");
+        assert_eq!(duration(105_000), "1m 45s");
         assert_eq!(duration(185_000), "3m 05s");
+        assert_eq!(duration(1_800_000), "30m");
+        assert_eq!(duration(3_600_000), "1h");
         assert_eq!(duration(3_720_000), "1h 02m");
+        assert_eq!(duration(5_400_000), "1h 30m");
         assert_eq!(took(0), None);
         assert_eq!(took(999), None);
         assert_eq!(took(1000).as_deref(), Some("1s"));

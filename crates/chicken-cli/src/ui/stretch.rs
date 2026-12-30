@@ -143,7 +143,7 @@ pub fn layout(st: &Stretch, session: &Session, width: usize, expanded: bool) -> 
     let mut jobs = Vec::new();
     let mut image_rows = Vec::new();
 
-    for beat in st.beats(false) {
+    for beat in st.beats() {
         let row = lines.len();
         if let Some(path) = &beat.image_path {
             let label = path.file_name().map_or_else(

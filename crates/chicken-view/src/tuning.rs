@@ -1,5 +1,4 @@
-//! Every knob of the stretch display in one place, to tune against real Astra runs. Glyphs are
-//! plain characters, so any frontend can use them.
+//! Display thresholds and glyphs shared across frontends.
 use crate::activity::StepKind;
 use std::time::Duration;
 
@@ -9,12 +8,6 @@ pub const PHASE_HOLD: Duration = Duration::from_millis(300);
 pub const STREAMING_WINDOW: Duration = Duration::from_millis(400);
 /// Consecutive failed steps before the stretch is flagged as in trouble.
 pub const TROUBLE_STREAK: usize = 3;
-/// Between the parts of a settled stretch's summary.
-pub const SUMMARY_SEPARATOR: &str = " · ";
-/// Files named in a receipt before `+N`.
-pub const RECEIPT_FILES: usize = 3;
-/// Commands named in a receipt before `+N`.
-pub const RECEIPT_RUNS: usize = 2;
 
 pub const FAILED_GLYPH: char = '✗';
 /// A one-cell sun grows rays, lingering at the extremes of the cycle.
@@ -34,26 +27,6 @@ pub const JOB_GLYPH: char = '~';
 
 /// Newly committed prose warms up to full ink over this long.
 pub const INK_FADE: Duration = Duration::from_millis(120);
-/// A finished stretch's receipt glows, then cools to its resting color.
-pub const RECEIPT_GLOW: Duration = Duration::from_millis(900);
-
-/// After a run that went to the background, in the `ran` line.
-pub const BACKGROUND_NOTE: &str = "(background)";
-
-/// Recent chronological beats shown in a live action list before older ones roll up.
-pub const STORYLINE_BEATS: usize = 6;
-/// Settled stretches with at most this many folded beats stay inline with zero collapse snap.
-pub const SETTLED_INLINE_BEATS: usize = 5;
-
-/// Calm verbs swept with light on the bottom frontier while thinking between steps.
-pub const THINKING_VERBS: [&str; 6] = [
-    "Thinking…",
-    "Pondering…",
-    "Percolating…",
-    "Hatching…",
-    "Mulling…",
-    "Simmering…",
-];
 
 /// Columns left blank before the startup pixel chicken banner so it never touches the left edge.
 pub const BANNER_MARGIN: u16 = 2;
@@ -80,20 +53,6 @@ pub fn chick_name(wire_name: &str) -> String {
         }
     } else {
         wire_name.to_owned()
-    }
-}
-
-/// What the now-line says while the model writes a call of this kind.
-pub fn writing(kind: StepKind) -> &'static str {
-    match kind {
-        StepKind::Read => "writing a read",
-        StepKind::Search => "writing a search",
-        StepKind::Run => "writing a command",
-        StepKind::Edit => "writing an edit",
-        StepKind::Agent => "writing a task",
-        StepKind::Message => "writing a message",
-        StepKind::Mcp => "writing an MCP call",
-        StepKind::Wait | StepKind::Other => "writing a call",
     }
 }
 

@@ -11,13 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
-pub struct ThreadPicker<'a> {
-    threads: &'a [ThreadSummary],
-    pub query: String,
-    selected: usize,
-}
-
-/// What a key did to the picker.
+/// What a key did to the standalone picker.
 pub enum Picked {
     Pending,
     Cancel,
@@ -33,24 +27,59 @@ fn age(thread: &ThreadSummary) -> String {
     }
 }
 
-fn matching<'a>(threads: &'a [ThreadSummary], query: &str) -> impl Iterator<Item = &'a ThreadSummary> {
+fn matching<'a>(
+    threads: &'a [ThreadSummary],
+    query: &str,
+) -> impl Iterator<Item = &'a ThreadSummary> {
     let needle = query.to_lowercase();
     threads.iter().filter(move |t| {
         needle.is_empty() || t.title.to_lowercase().contains(&needle) || t.id.contains(&needle)
     })
 }
 
+/// Shared filter/selection state for both `chicken resume` and in-TUI `/resume`.
+#[derive(Default)]
+struct FilterState {
+    query: String,
+    selected: usize,
+}
+
+impl FilterState {
+    fn up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn down(&mut self, threads: &[ThreadSummary]) {
+        let max = matching(threads, &self.query).count().saturating_sub(1);
+        self.selected = (self.selected + 1).min(max);
+    }
+
+    fn backspace(&mut self) {
+        self.query.pop();
+        self.selected = 0;
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.query.push(c);
+        self.selected = 0;
+    }
+
+    fn selected_thread<'a>(&self, threads: &'a [ThreadSummary]) -> Option<&'a ThreadSummary> {
+        matching(threads, &self.query).nth(self.selected)
+    }
+}
+
+pub struct ThreadPicker<'a> {
+    threads: &'a [ThreadSummary],
+    state: FilterState,
+}
+
 impl<'a> ThreadPicker<'a> {
     pub fn new(threads: &'a [ThreadSummary]) -> Self {
         Self {
             threads,
-            query: String::new(),
-            selected: 0,
+            state: FilterState::default(),
         }
-    }
-
-    fn matches(&self) -> Vec<&'a ThreadSummary> {
-        matching(self.threads, &self.query).collect()
     }
 
     /// Draws the picker; returns where the cursor goes.
@@ -58,22 +87,28 @@ impl<'a> ThreadPicker<'a> {
         if area.width < 16 || area.height < 5 {
             return None;
         }
-        let matches = self.matches();
-        self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let matches: Vec<_> = matching(self.threads, &self.state.query).collect();
+        self.state.selected = self.state.selected.min(matches.len().saturating_sub(1));
         let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 2, 1);
         let height = area.height as usize - 4;
         let start = self
+            .state
             .selected
             .saturating_sub(height / 2)
             .min(matches.len().saturating_sub(height));
-        Span::styled("Resume a thread", accent()).bold().render(row(0), buf);
-        Line::from(vec![Span::styled("Search  ", muted()), Span::raw(self.query.clone())])
-            .render(row(1), buf);
+        Span::styled("Resume a thread", accent())
+            .bold()
+            .render(row(0), buf);
+        Line::from(vec![
+            Span::styled("Search  ", muted()),
+            Span::raw(self.state.query.clone()),
+        ])
+        .render(row(1), buf);
         if matches.is_empty() {
             Span::styled("No matching threads", muted()).render(row(3), buf);
         }
         for (i, thread) in matches.iter().skip(start).take(height).enumerate() {
-            let active = start + i == self.selected;
+            let active = start + i == self.state.selected;
             Line::from(vec![
                 Span::styled(if active { "❯ " } else { "  " }, accent()),
                 Span::styled(format!("{:<10}", age(thread)), muted()),
@@ -85,7 +120,7 @@ impl<'a> ThreadPicker<'a> {
             .render(row(i as u16 + 3), buf);
         }
         Some((
-            area.x + (9 + self.query.width()).min(area.width as usize - 1) as u16,
+            area.x + (9 + self.state.query.width()).min(area.width as usize - 1) as u16,
             area.y + 1,
         ))
     }
@@ -98,33 +133,28 @@ impl<'a> ThreadPicker<'a> {
                     return Picked::Cancel;
                 }
                 KeyCode::Enter => {
-                    if let Some(thread) = self.matches().get(self.selected) {
+                    if let Some(thread) = self.state.selected_thread(self.threads) {
                         return Picked::Thread(thread.id.clone());
                     }
                 }
-                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    let max = matching(self.threads, &self.query).count().saturating_sub(1);
-                    self.selected = (self.selected + 1).min(max);
-                }
-                KeyCode::Backspace => {
-                    self.query.pop();
-                    self.selected = 0;
-                }
+                KeyCode::Up => self.state.up(),
+                KeyCode::Down => self.state.down(self.threads),
+                KeyCode::Backspace => self.state.backspace(),
                 KeyCode::Char(c)
                     if !c.is_control()
                         && !k
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
                 {
-                    self.query.push(c);
-                    self.selected = 0;
+                    self.state.push_char(c);
                 }
                 _ => {}
             },
             Event::Paste(s) => {
-                self.query.push_str(&clean(s.trim()).replace('\n', " "));
-                self.selected = 0;
+                self.state
+                    .query
+                    .push_str(&clean(s.trim()).replace('\n', " "));
+                self.state.selected = 0;
             }
             _ => {}
         }
@@ -157,13 +187,11 @@ pub async fn pick_thread(threads: &[ThreadSummary]) -> anyhow::Result<Option<Str
     }
 }
 
-/// Compact bottom-anchored `/resume` overlay inside the TUI, matching `/model`, `/stats`, and
-/// `The flock`.
+/// Compact bottom-anchored `/resume` overlay inside the TUI.
 pub struct ResumeOverlay {
     threads: Vec<ThreadSummary>,
     current: String,
-    query: String,
-    selected: usize,
+    state: FilterState,
     /// Clickable rows: `(screen_row, match_index, thread_id)`.
     hits: Vec<(u16, usize, String)>,
 }
@@ -173,8 +201,7 @@ impl ResumeOverlay {
         Self {
             threads,
             current,
-            query: String::new(),
-            selected: 0,
+            state: FilterState::default(),
             hits: Vec::new(),
         }
     }
@@ -194,32 +221,32 @@ impl Component for ResumeOverlay {
         if !canvas.panel_fits(area, 28, 7, "Resume (widen)") {
             return;
         }
-        let matches: Vec<_> = matching(&self.threads, &self.query).collect();
-        self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let matches: Vec<_> = matching(&self.threads, &self.state.query).collect();
+        self.state.selected = self.state.selected.min(matches.len().saturating_sub(1));
         let max_list = area.height.saturating_sub(6).min(10) as usize;
         let list_rows = matches.len().max(1).min(max_list);
-        // top rule + search + blank + list + blank + hint
         let panel = canvas.panel(area, list_rows as u16 + 6, "Resume ", "");
         let row = super::panel::rows(panel);
 
-        // Search line.
         Line::from(vec![
             Span::styled("Search  ", dim()),
-            Span::styled(self.query.clone(), ink()),
+            Span::styled(self.state.query.clone(), ink()),
         ])
         .render(row(1), canvas.buf);
-        let cx_pos = (panel.x + 2 + 8 + self.query.width() as u16).min(panel.right().saturating_sub(2));
+        let cx_pos = (panel.x + 2 + 8 + self.state.query.width() as u16)
+            .min(panel.right().saturating_sub(2));
         canvas.cursor = Some((cx_pos, panel.y + 1));
 
         if matches.is_empty() {
             Span::styled("  No matching threads", muted()).render(row(3), canvas.buf);
         } else {
             let start = self
+                .state
                 .selected
                 .saturating_sub(list_rows.saturating_sub(1))
                 .min(matches.len().saturating_sub(list_rows));
             for (i, thread) in matches.iter().skip(start).take(list_rows).enumerate() {
-                let active = start + i == self.selected;
+                let active = start + i == self.state.selected;
                 let is_cur = thread.id == self.current;
                 let sy = panel.y + 3 + i as u16;
                 self.hits.push((sy, start + i, thread.id.clone()));
@@ -227,10 +254,7 @@ impl Component for ResumeOverlay {
                     Span::styled(if active { "❯ " } else { "  " }, accent()),
                     Span::styled(if is_cur { "● " } else { "  " }, straw()),
                     Span::styled(format!("{:<8} ", age(thread)), dim()),
-                    Span::styled(
-                        clean(&thread.title),
-                        super::panel::choice_style(active),
-                    ),
+                    Span::styled(clean(&thread.title), super::panel::choice_style(active)),
                 ];
                 canvas.choice(panel, sy, active, spans);
             }
@@ -246,17 +270,11 @@ impl Component for ResumeOverlay {
         }
         match key.code {
             KeyCode::Esc => return Outcome::Act(Action::Back),
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                let max = matching(&self.threads, &self.query).count().saturating_sub(1);
-                self.selected = (self.selected + 1).min(max);
-            }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.selected = 0;
-            }
+            KeyCode::Up => self.state.up(),
+            KeyCode::Down => self.state.down(&self.threads),
+            KeyCode::Backspace => self.state.backspace(),
             KeyCode::Enter => {
-                if let Some(thread) = matching(&self.threads, &self.query).nth(self.selected) {
+                if let Some(thread) = self.state.selected_thread(&self.threads) {
                     return self.open(&thread.id);
                 }
             }
@@ -266,8 +284,7 @@ impl Component for ResumeOverlay {
                         .modifiers
                         .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
             {
-                self.query.push(c);
-                self.selected = 0;
+                self.state.push_char(c);
             }
             _ => {}
         }
@@ -278,10 +295,10 @@ impl Component for ResumeOverlay {
 impl Overlay for ResumeOverlay {
     fn click(&mut self, _col: u16, row: u16) -> Outcome {
         if let Some((_, idx, id)) = self.hits.iter().find(|(y, _, _)| *y == row) {
-            if self.selected == *idx {
+            if self.state.selected == *idx {
                 return self.open(id);
             }
-            self.selected = *idx;
+            self.state.selected = *idx;
             return Outcome::Handled;
         }
         Outcome::Ignored

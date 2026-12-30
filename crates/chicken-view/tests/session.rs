@@ -56,11 +56,42 @@ fn turn_done(cancelled: bool) -> Value {
     json!({"type": "turn_finished", "elapsed_ms": 900, "summary": "x", "cancelled": cancelled})
 }
 
+fn describe_stretch(st: &Stretch) -> String {
+    st.steps
+        .iter()
+        .map(|s| {
+            let kind = match s.kind() {
+                StepKind::Read => "read",
+                StepKind::Search => "search",
+                StepKind::Run => "run",
+                StepKind::Edit => "edit",
+                StepKind::Agent => "agent",
+                StepKind::Message => "msg",
+                StepKind::Mcp => "mcp",
+                StepKind::Wait => "wait",
+                StepKind::Other => "other",
+            };
+            let target = s.targets.join(",");
+            let suffix = match &s.outcome {
+                Outcome::Failed(r) => format!("!{r}"),
+                Outcome::Writing => "...".into(),
+                _ => String::new(),
+            };
+            if target.is_empty() {
+                format!("{kind}{suffix}")
+            } else {
+                format!("{kind}({target}){suffix}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn labels(s: &Session) -> Vec<String> {
     s.items
         .iter()
         .map(|i| match &i.block {
-            Block::Stretch(st) => format!("[{}]", st.summary()),
+            Block::Stretch(st) => format!("[{}]", describe_stretch(st)),
             Block::Assistant(t, _) => format!("A: {t}"),
             Block::User(t) => format!("U: {t}"),
             Block::Steer(t) => format!("S: {t}"),
@@ -124,9 +155,9 @@ fn calls_between_prose_form_one_stretch_matched_by_call_id() {
         labels(&s),
         [
             "A: Looking. ",
-            "[Ran cargo test -p x ✗ exit 101, rg -n foo ✓ · read lib.rs]",
+            "[run(cargo test -p x)!exit 101;read(lib.rs);run(rg -n foo)]",
             "A: Found it. ",
-            "[Edited a file]"
+            "[edit...]"
         ]
     );
     let st = stretch(&s, 1);
@@ -158,7 +189,8 @@ fn code_programs_are_one_step_of_their_main_kind() {
         st.steps[0].notes,
         ["Read a.rs"]
     );
-    assert_eq!(st.summary(), "Explored 2 files, 1 search");
+    assert_eq!(st.steps[0].targets, ["a.rs", "b.rs"]);
+    assert_eq!(st.steps[0].patterns, ["TODO"]);
 }
 
 #[test]
@@ -180,13 +212,11 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
     s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
     assert_eq!(stretch(&s, 0).current().unwrap().outcome, Outcome::Running);
 
-    // A command is never parsed: it is named by the model's label once that has arrived.
-    let mut s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > src/a.rs"#)]);
-    assert_eq!(stretch(&s, 0).current().unwrap().preview_target, None);
-    s.apply(&ev(delta("c", r#" <<'EOF'\nx\nEOF","description":"Write a.rs"}"#)));
+    // Commands are never parsed while streaming.
+    let s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > src/a.rs"}"#)]);
     let step = stretch(&s, 0).current().unwrap();
     assert_eq!(step.kind(), StepKind::Run);
-    assert_eq!(step.preview_target.as_deref(), Some("Write a.rs"));
+    assert_eq!(step.preview_target, None);
 }
 
 #[test]
@@ -252,7 +282,7 @@ fn steers_settings_and_endings() {
     assert!(!s.is_running());
     assert_eq!(
         labels(&s),
-        ["[Looked around]", "S: check tests too"],
+        ["[read...]", "S: check tests too"],
         "no receipt"
     );
     s.begin_turn(Instant::now());
@@ -269,7 +299,7 @@ fn interrupted_turn_marks_open_steps() {
     ]);
     assert_eq!(
         labels(&s),
-        ["[Ran sleep 9 ✗ interrupted]", "N: Interrupted"]
+        ["[run(sleep 9)!interrupted]", "N: Interrupted"]
     );
     assert_eq!(stretch(&s, 0).steps[0].reason(), Some("interrupted"));
     assert!(matches!(s.items[1].block, Block::Note(_, Tone::Muted)));
@@ -317,9 +347,9 @@ fn subagents_are_full_nested_sessions() {
         labels(&agent.session),
         [
             "U: Find the flaky test\nin crates/",
-            "[Read a.rs]",
+            "[read(a.rs)]",
             "A: Found it. ",
-            "[Started 1 agent]"
+            "[agent]"
         ]
     );
     let all: Vec<_> = s
@@ -413,7 +443,7 @@ fn messages_flow_both_ways() {
     events.extend(reply.into_iter().map(|e| sub("ag1", e)));
     let mut s = replay(&events);
     let l = labels(&s);
-    assert_eq!(l[2], "[Messaged Pip]");
+    assert_eq!(l[2], "[msg(agent-1)]");
     assert_eq!(l[3], "M → agent-1: also run tests");
     assert_eq!(l[4], "M ← agent-1: tests pass");
     assert_eq!(stretch(&s, 2).steps[0].targets, ["agent-1"]);
@@ -423,7 +453,7 @@ fn messages_flow_both_ways() {
         [
             "U: watch the build",
             "M ← parent: also run tests",
-            "[Messaged parent]",
+            "[msg(parent)]",
             "M → parent: tests pass",
         ]
     );
@@ -487,7 +517,7 @@ fn restore_rebuilds_stretches_with_targets() {
     assert_eq!(s.restore(&history), 1);
     assert_eq!(
         labels(&s),
-        ["U: look", "I: [Image #1]", "[Ran python3 bench.py · read main.rs]", "A: Done."]
+        ["U: look", "I: [Image #1]", "[read(main.rs);run(python3 bench.py)]", "A: Done."]
     );
     assert_eq!(stretch(&s, 2).steps[1].targets, ["python3 bench.py"]);
     assert_eq!(
@@ -511,7 +541,7 @@ fn resume_omits_old_job_batches_without_splitting_receipts() {
     ]));
     assert_eq!(labels(&s), [
         "U: [Background job job_13 (build)] what does this mean?",
-        "[Read a.rs, b.rs]",
+        "[read(a.rs);read(b.rs)]",
         "A: Done.",
     ]);
 }
@@ -547,9 +577,10 @@ fn restored_checks_only_show_a_pass_for_a_recorded_success() {
         {"kind":"tool_call", "id":"fc_3", "call_id":"c3", "name":"bash", "is_custom":false,
             "arguments":"{\"command\":\"cargo test\"}"}
     ]));
-    assert_eq!(stretch(&s, 0).summary(), "Ran cargo test ✗ exit 101, cargo check ✓");
-    assert_eq!(stretch(&s, 2).summary(), "Ran cargo test");
-    assert_eq!(stretch(&s, 2).beats(false)[0].ok, None);
+    let b0 = stretch(&s, 0).beats();
+    assert_eq!((b0[0].ok, b0[0].reason.as_deref()), (Some(false), Some("exit 101")));
+    assert_eq!(b0[1].ok, Some(true));
+    assert_eq!(stretch(&s, 2).beats()[0].ok, None);
     assert_eq!(stretch(&s, 0).steps[0].run_ms(), Some(1200));
 }
 
@@ -568,11 +599,25 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     s.apply_at(
         &ev(json!({"type": "compacted", "new_session_id": "s2",
             "prev_transcript_path": "/h/sessions/s1.jsonl", "waited_ms": 0,
-            "tokens_before": 247_000})),
+            "tokens_before": 247_000, "tokens_after": 18_400})),
         t0,
     );
     assert!(!s.compacting);
     assert!(s.usage.is_none(), "the old context meter must not survive a swap");
+    assert_eq!(labels(&s), ["D: context compacted · 247k → ~18k"]);
+    // Next response refines the estimate in-place to the server-reported fresh context size.
+    s.apply_at(
+        &AgentEvent::UsageUpdated {
+            usage: chicken_core::types::TokenUsage {
+                input_tokens: 21_300,
+                output_tokens: 100,
+                ..Default::default()
+            },
+            cache_drop_warning: None,
+        },
+        t0,
+    );
+    assert_eq!(labels(&s), ["D: context compacted · 247k → 21k"]);
     // Foreground: the clock also reflects the wait.
     let t1 = t0 + Duration::from_secs(1);
     s.apply_at(&ev(json!({"type": "compaction_started", "background": false})), t1);
@@ -588,7 +633,7 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     assert_eq!(
         labels(&s),
         [
-            "D: context compacted · 247k → fresh",
+            "D: context compacted · 247k → 21k",
             "D: context compacted · 251k → fresh · waited 12s"
         ]
     );
@@ -596,6 +641,21 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
         Block::Divider { detail, .. } => assert_eq!(detail, "/h/sessions/s2.jsonl"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn turn_finished_shows_worked_duration_when_at_least_one_second() {
+    let s = replay(&[
+        done("All done."),
+        json!({"type": "turn_finished", "elapsed_ms": 5_400_000, "summary": "x", "cancelled": false}),
+    ]);
+    assert_eq!(labels(&s), ["A: All done.", "D: Worked for 1h 30m"]);
+
+    let quick = replay(&[
+        done("Instant."),
+        json!({"type": "turn_finished", "elapsed_ms": 500, "summary": "x", "cancelled": false}),
+    ]);
+    assert_eq!(labels(&quick), ["A: Instant."]);
 }
 
 #[test]
@@ -724,7 +784,7 @@ fn recent_edits_roll_across_prose_but_not_across_turns() {
 }
 
 #[test]
-fn streaming_edit_accumulates_live_plus_minus_and_shell_tail_clears_on_finish() {
+fn streaming_edit_updates_preview_target_across_files() {
     let s = replay(&[
         call("e1", "edit"),
         json!({"type": "tool_input_delta", "call_id": "e1", "delta": "*** Begin Patch\n*** Update File: src/app.rs\n@@\n-old1\n-old2\n+new1\n"}),
@@ -732,21 +792,7 @@ fn streaming_edit_accumulates_live_plus_minus_and_shell_tail_clears_on_finish() 
         json!({"type": "tool_input_delta", "call_id": "e1", "delta": " unchanged context\n"}),
     ]);
     let step = &stretch(&s, 0).steps[0];
-    assert_eq!(step.live_diffstat, Some((4, 2)));
     assert_eq!(step.preview_target.as_deref(), Some("ui.rs +1"));
-
-    let mut s = replay(&[
-        call("b1", "bash"),
-        start("a1", "b1", "bash", Some("cargo test"), false),
-        json!({"type": "tool_output_tail", "activity_id": "a1", "call_id": "b1",
-            "lines": ["Compiling chicken-cli", "running 28 tests"]}),
-    ]);
-    assert_eq!(
-        stretch(&s, 0).steps[0].live_tail,
-        ["Compiling chicken-cli", "running 28 tests"]
-    );
-    s.apply(&ev(finish("a1", "bash", true, "Ran `cargo test`", "ok")));
-    assert!(stretch(&s, 0).steps[0].live_tail.is_empty());
 }
 
 #[test]
@@ -766,7 +812,7 @@ fn standalone_image_closes_open_stretch_so_subsequent_work_goes_below() {
     ]);
     assert_eq!(
         labels(&s),
-        ["[Read main.rs]", "I: chart.png", "[Read lib.rs]"]
+        ["[read(main.rs)]", "I: chart.png", "[read(lib.rs)]"]
     );
 }
 

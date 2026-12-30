@@ -44,8 +44,6 @@ pub struct Laid {
     pub jobs: Vec<(usize, String)>,
     /// (row, label, path) of `read` image beats/steps (click to expand).
     pub image_rows: Vec<(usize, String, PathBuf)>,
-    /// Number of clickable receipt/header rows for a stretch block (0 for non-stretches).
-    pub receipt_rows: usize,
     /// Inline image frames inside this block (for Retina placement + click-to-expand).
     pub images: Vec<ImageBox>,
 }
@@ -109,12 +107,24 @@ pub fn layout(
             laid.image_rows = s.image_rows;
             s.lines
         }
-        Block::Status { text, failed } => {
+        Block::Status { text, failed, detail } => {
             let dot = if *failed { theme::failed() } else { muted() };
             let shown = rewrite_chick_prefix(text);
-            let mut lines = prefixed("◆ ", "  ", &[Span::styled(shown, settled())], width);
+            let mut spans = vec![Span::styled(shown, settled())];
+            if !cx.details && detail.is_some() {
+                spans.push(Span::styled(" · ctrl+o", dim()));
+            }
+            let mut lines = prefixed("◆ ", "  ", &spans, width);
             if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
                 first.style = Style::new().fg(dot);
+            }
+            if cx.details
+                && let Some(report) = detail.as_deref()
+                && !report.trim().is_empty()
+            {
+                let inner_w = width.saturating_sub(2).max(4);
+                let md = markdown::render(report, inner_w);
+                lines.extend(hanging("  ", Style::default(), md));
             }
             lines
         }
@@ -132,6 +142,10 @@ pub fn layout(
                 .collect()
         }
         Block::Message { peer, outgoing, text } => {
+            // Hide subagent ↔ main chatter in main's default view; Ctrl+O reveals every message.
+            if !cx.details && cx.agent.is_none() {
+                return Laid::default();
+            }
             let peer_name = chick_name(peer);
             if !cx.details {
                 let self_name = cx
@@ -447,16 +461,28 @@ mod tests {
         let outgoing = Block::Message { peer: "agent-1".into(), outgoing: true, text: long.into() };
 
         let compact_in = layout(&incoming, false, 48, false, &HashSet::new(), &cx);
-        assert_eq!(compact_in.lines.len(), 1);
-        assert_eq!(compact_in.lines[0].to_string(), "  Pip → main");
+        assert!(compact_in.lines.is_empty(), "hidden in main default view");
 
         let compact_out = layout(&outgoing, false, 48, false, &HashSet::new(), &cx);
-        assert_eq!(compact_out.lines.len(), 1);
-        assert_eq!(compact_out.lines[0].to_string(), "  main → Pip");
+        assert!(compact_out.lines.is_empty(), "hidden in main default view");
+
+        let status = Block::Status {
+            text: "agent-1 finished".into(),
+            failed: false,
+            detail: Some("All 41 checks passed.".into()),
+        };
+        let compact_status = layout(&status, false, 48, false, &HashSet::new(), &cx);
+        assert_eq!(compact_status.lines.len(), 1);
+        assert!(compact_status.lines[0].to_string().contains("Pip finished"));
+        assert!(compact_status.lines[0].to_string().contains("ctrl+o"));
 
         cx.details = true;
         let full_in = layout(&incoming, false, 48, true, &HashSet::new(), &cx);
         assert!(full_in.lines.len() >= 3);
         assert!(full_in.lines[0].to_string().starts_with("← Pip: "));
+
+        let full_status = layout(&status, false, 48, true, &HashSet::new(), &cx);
+        assert!(full_status.lines.len() >= 2);
+        assert!(full_status.lines[1].to_string().contains("All 41 checks passed."));
     }
 }

@@ -555,13 +555,6 @@ pub enum AgentEvent {
         ok: bool,
         from_code_mode: bool,
     },
-    /// Throttled rolling tail of stdout/stderr from a running foreground command.
-    ToolOutputTail {
-        activity_id: String,
-        #[serde(default)]
-        call_id: Option<String>,
-        lines: Vec<String>,
-    },
     CodeBlockExecuted {
         /// The `code` tool call that ran this program.
         #[serde(default)]
@@ -635,6 +628,9 @@ pub enum AgentEvent {
         /// How long the model waited for it (0 when a background summary was ready).
         waited_ms: u64,
         tokens_before: u64,
+        /// Estimated tokens in the freshly compacted context (refined on the next API response).
+        #[serde(default)]
+        tokens_after: u64,
     },
     /// The model a request went out on: sent for the first request and after every switch.
     ModelApplied {

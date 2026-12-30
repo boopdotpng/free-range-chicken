@@ -20,4 +20,4 @@ pub use session::{
     AgentStatus, AgentView, Applied, Block, Fresh, ImageRef, Item, Job, Phase, QuestionEntry,
     QuestionOutcome, Session, Tone, Turn, Voice,
 };
-pub use stretch::{Bit, Ink, Outcome, Step, Stretch};
+pub use stretch::{Outcome, Step, Stretch};

@@ -4,7 +4,7 @@
 //! only scheduled while recording. Ctrl+O on a chip plays it back with `afplay` (macOS).
 //!
 //! Voice chips become `AudioAttachment`s for new messages and steers alike.
-use super::App;
+use super::{App, Focus};
 use crate::audio::{self, Mic};
 use crate::ui::composer::RecordingView;
 use anyhow::{Context, Result};
@@ -89,7 +89,7 @@ impl App {
             self.stop_recording();
             return;
         }
-        if self.pane().agent.is_some() {
+        if self.active_agent.is_some() {
             self.show_toast("Voice notes can only be recorded in main chat");
             return;
         }
@@ -113,7 +113,7 @@ impl App {
         let dir = self.attachments.clone();
         match mic.stop(&dir) {
             Ok(att) => {
-                let composer = &mut self.stack[0].composer.model;
+                let composer = &mut self.main_pane.composer.model;
                 let i = composer.add_audio(att.path, att.duration_ms, att.bytes);
                 composer.draft.insert_chip(i);
                 self.warn_modality("audio");
@@ -124,11 +124,7 @@ impl App {
 
     /// Keys that control an active recording; everything else (typing) passes through.
     pub(super) fn recording_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.voice.recording()
-            || self.overlay.is_some()
-            || !self.questions.is_empty()
-            || self.dock.focused
-        {
+        if !self.voice.recording() || self.focus() != Focus::Composer {
             return false;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);

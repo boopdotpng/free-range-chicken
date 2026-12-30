@@ -867,29 +867,6 @@ impl McpManager {
         Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
     }
 
-    /// OpenAI Responses `additional_tools` entries (`mcp__<server>__<tool>`) + server instructions.
-    pub async fn wire_tools_for_server(
-        &self,
-        server_name: &str,
-    ) -> Result<(Vec<Value>, Option<String>)> {
-        let srv = self.resolve_server(server_name).await?;
-        let prefix = &srv.summary.js_name;
-        let tools = srv
-            .summary
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "name": format!("mcp__{prefix}__{}", sanitize_ident(&t.name)),
-                    "description": t.description,
-                    "parameters": t.input_schema
-                })
-            })
-            .collect();
-        Ok((tools, srv.summary.instructions.clone()))
-    }
-
     pub async fn call_tool(
         &self,
         server_name: &str,

@@ -1138,11 +1138,11 @@ async fn finished_background_job_wakes_an_idle_engine() {
     );
 
     // Nothing polls: the engine sleeps until the command exits.
-    let jobs = tokio::time::timeout(Duration::from_secs(5), eng.next_job_completions())
+    let wake = tokio::time::timeout(Duration::from_secs(5), eng.next_wakeup())
         .await
         .expect("job never woke the engine");
-    assert_eq!(jobs.len(), 1);
-    let report = eng.run_job_turn(&jobs).await.unwrap();
+    assert_eq!(wake.jobs.len(), 1);
+    let report = eng.run_wakeup_turn(&wake).await.unwrap();
     assert_eq!(report.final_text, "build finished");
     let woke_with = user_texts(&model.requests()[2]).pop().unwrap();
     assert!(woke_with.contains("exited 0") && woke_with.contains("built-ok"), "{woke_with}");

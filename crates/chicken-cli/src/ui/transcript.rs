@@ -97,12 +97,8 @@ pub struct TranscriptView {
     hits: Vec<(u16, String)>,
     /// (screen row, job ID) of background job lines drawn last frame, for log peek clicks.
     job_hits: Vec<(u16, String)>,
-    /// (screen row, item index) of stretch header rows drawn last frame, for click-to-unfold.
-    stretch_hits: Vec<(u16, usize)>,
     /// (screen rect, label, path, is_inline_frame) of images drawn last frame.
     image_hits: Vec<(Rect, String, PathBuf, bool)>,
-    /// Stretches toggled open/closed individually (XOR with global `cx.details`).
-    toggled: HashSet<usize>,
     /// Inline transcript images currently expanded in-place (click to toggle, Claude Code style).
     expanded_images: HashSet<PathBuf>,
     /// Incremented whenever `expanded_images` changes so image blocks re-layout.
@@ -128,9 +124,7 @@ impl TranscriptView {
             epoch: Instant::now(),
             hits: Vec::new(),
             job_hits: Vec::new(),
-            stretch_hits: Vec::new(),
             image_hits: Vec::new(),
-            toggled: HashSet::new(),
             expanded_images: HashSet::new(),
             img_gen: 0,
         }
@@ -183,18 +177,6 @@ impl TranscriptView {
             .map(|(_, id)| id.as_str())
     }
 
-    /// Toggle an individual stretch open/closed when the user clicks its header row.
-    pub fn toggle_stretch_at(&mut self, row: u16) -> bool {
-        let Some(&(_, idx)) = self.stretch_hits.iter().find(|(y, _)| *y == row) else {
-            return false;
-        };
-        if !self.toggled.remove(&idx) {
-            self.toggled.insert(idx);
-        }
-        self.folded = true;
-        true
-    }
-
     pub fn scroll_by(&mut self, rows: i32) {
         self.scroll = self
             .scroll
@@ -236,7 +218,7 @@ impl TranscriptView {
                 Block::Image(img) => cx.gallery.tag(&img.path),
                 _ => 0,
             };
-            let expanded = cx.details ^ self.toggled.contains(&i);
+            let expanded = cx.details;
             let streaming = cx.session.is_running()
                 && cx.session.prose_rev().is_some()
                 && i + 1 == items.len()
@@ -398,10 +380,6 @@ impl Component for TranscriptView {
         let light = super::theme::is_light();
         if width != self.width || cx.details != self.details || light != self.light {
             self.width = width;
-            if cx.details != self.details {
-                // Global Ctrl+O resets individual per-stretch overrides so all match.
-                self.toggled.clear();
-            }
             self.details = cx.details;
             self.light = light;
             self.cache.clear();
@@ -410,7 +388,6 @@ impl Component for TranscriptView {
         let total = self.layout(cx);
         self.hits.clear();
         self.job_hits.clear();
-        self.stretch_hits.clear();
         self.image_hits.clear();
         let height = area.height as usize;
         let banner = self.banner_rows(area);
@@ -516,9 +493,6 @@ impl Component for TranscriptView {
             let mut hit_bot: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
             for (li, line) in cached.laid.lines.iter().enumerate() {
                 let Some(sy) = put(&mut v, &mut y) else { continue };
-                if li < cached.laid.receipt_rows {
-                    self.stretch_hits.push((sy, i));
-                }
                 if let Some((_, id)) = cached.laid.agents.iter().find(|(r, _)| *r == li) {
                     self.hits.push((sy, id.clone()));
                 }

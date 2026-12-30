@@ -226,7 +226,7 @@ fn a_user_stop_is_not_a_failure() {
         .items
         .iter()
         .filter_map(|i| match &i.block {
-            Block::Status { text, failed } => Some((text.as_str(), *failed)),
+            Block::Status { text, failed, .. } => Some((text.as_str(), *failed)),
             _ => None,
         })
         .collect();
