@@ -2,7 +2,7 @@
 use crate::activity::StepKind;
 use crate::tuning::TROUBLE_STREAK;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -32,11 +32,8 @@ pub struct Step {
     pub ended: Option<Instant>,
     /// Recorded run duration recovered on session resume.
     pub restored_run_ms: Option<u64>,
-    /// Bytes of arguments streamed so far.
-    pub written: usize,
     /// Kinds of operations a code program ran.
     pub ops: Vec<StepKind>,
-    pub failed_ops: usize,
     /// What the one-line view can't say (a message's words, a program's operations), for
     /// Ctrl+O. Never a restatement of the step itself.
     pub notes: Vec<String>,
@@ -74,9 +71,7 @@ impl Step {
             run_started: None,
             ended: None,
             restored_run_ms: None,
-            written: 0,
             ops: Vec::new(),
-            failed_ops: 0,
             notes: Vec::new(),
             command: None,
             patterns: Vec::new(),
@@ -171,12 +166,6 @@ impl Step {
         Some(self.ended?.saturating_duration_since(from).as_millis() as u64)
     }
 
-    pub fn duration(&self, now: Instant) -> Duration {
-        self.ended
-            .unwrap_or(now)
-            .saturating_duration_since(self.started)
-    }
-
     pub fn finish(&mut self, outcome: Outcome, now: Instant) {
         // A call with several activities fails if any of them did.
         if !self.failed() {
@@ -193,10 +182,9 @@ pub fn is_run(kind: StepKind) -> bool {
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Stretch {
     pub steps: Vec<Step>,
-    pub started: Instant,
     /// Set when prose arrives or the turn ends.
     pub ended: Option<Instant>,
     /// Subagents started in this stretch, by activity ID.
@@ -209,9 +197,8 @@ pub struct Stretch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Beat {
     pub kind: StepKind,
-    pub verb: String,
+    pub is_code: bool,
     pub targets: Vec<String>,
-    pub patterns: Vec<String>,
     pub ok: Option<bool>,
     pub reason: Option<String>,
     pub error_hint: Option<String>,
@@ -226,24 +213,12 @@ pub struct Beat {
 }
 
 impl Stretch {
-    pub fn new(now: Instant) -> Self {
-        Self {
-            steps: Vec::new(),
-            started: now,
-            ended: None,
-            agents: Vec::new(),
-            jobs: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn live(&self) -> bool {
         self.ended.is_none()
-    }
-
-    pub fn elapsed(&self, now: Instant) -> Duration {
-        self.ended
-            .unwrap_or(now)
-            .saturating_duration_since(self.started)
     }
 
     /// The step being written or run, if any.
@@ -270,7 +245,7 @@ impl Stretch {
                 continue;
             }
             let kind = step.kind();
-            let is_code_pure = step.tool == "code" && step.ops.is_empty();
+            let is_code = step.tool == "code" && step.ops.is_empty();
             let background = step.job.is_some();
             let done = step.outcome != Outcome::Unknown && (!background || step.job_ended.is_some());
             let ok = done.then(|| !step.failed());
@@ -283,37 +258,13 @@ impl Stretch {
                 .into_iter()
                 .filter(|t| !t.is_empty())
                 .collect();
-            let patterns: Vec<String> = if kind == StepKind::Search {
-                Vec::new()
-            } else {
-                step.patterns
-                    .iter()
-                    .filter(|p| !p.is_empty())
-                    .cloned()
-                    .collect()
-            };
             if targets.is_empty()
-                && patterns.is_empty()
-                && is_code_pure
+                && is_code
                 && let Some(h) = &step.code_hint
                 && !h.is_empty()
             {
                 targets.push(h.clone());
             }
-            let verb = if is_code_pure {
-                "js"
-            } else {
-                match kind {
-                    StepKind::Read => "read",
-                    StepKind::Search => "searched",
-                    StepKind::Edit => "edited",
-                    StepKind::Run | StepKind::Other => "ran",
-                    StepKind::Agent => "started",
-                    StepKind::Message => "messaged",
-                    StepKind::Mcp => "mcp",
-                    StepKind::Wait => "waited",
-                }
-            };
             // Clear stale error hints on earlier failed steps for the same target once it passes.
             if ok == Some(true) && !targets.is_empty() {
                 for prev in &mut beats {
@@ -324,13 +275,10 @@ impl Stretch {
             }
             let mut deduped = Vec::new();
             extend_unique(&mut deduped, targets);
-            let mut deduped_patterns = Vec::new();
-            extend_unique(&mut deduped_patterns, patterns);
             beats.push(Beat {
                 kind,
-                verb: verb.to_owned(),
+                is_code,
                 targets: deduped,
-                patterns: deduped_patterns,
                 ok,
                 reason: step.reason().map(str::to_owned),
                 error_hint: step.failed().then(|| step.error_hint.clone()).flatten(),
@@ -412,7 +360,7 @@ mod tests {
     #[test]
     fn repeated_failures_are_trouble() {
         let t = Instant::now();
-        let mut st = Stretch::new(t);
+        let mut st = Stretch::new();
         st.steps.push(step("bash", "test.py", Outcome::Ok, t));
         for _ in 0..4 {
             st.steps.push(step("bash", "test.py", Outcome::Failed("exit 1".into()), t));
@@ -420,7 +368,7 @@ mod tests {
         }
         assert_eq!(st.fail_streak(), 0);
         assert!(st.trouble());
-        let mut st = Stretch::new(t);
+        let mut st = Stretch::new();
         for f in ["a", "b", "c"] {
             st.steps.push(step("bash", f, Outcome::Failed("exit 2".into()), t));
         }
@@ -439,7 +387,7 @@ mod tests {
     #[test]
     fn colliding_paths_disambiguate_in_beats() {
         let t = Instant::now();
-        let mut st = Stretch::new(t);
+        let mut st = Stretch::new();
         let mut s1 = step("read", "Cargo.toml", Outcome::Ok, t);
         s1.paths.push("Cargo.toml".into());
         let mut s2 = step("read", "Cargo.toml", Outcome::Ok, t);

@@ -1,4 +1,3 @@
-use crate::auth::chicken_home;
 use crate::types::{AudioAttachment, HistoryItem, TokenUsage, UserSource};
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
@@ -28,14 +27,6 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    pub fn create_new(cwd: &Path, model: &str) -> Result<Self> {
-        Self::open(&chicken_home(), None, cwd, model, None)
-    }
-
-    pub fn open_existing(session_id: &str, cwd: &Path, model: &str) -> Result<Self> {
-        Self::open(&chicken_home(), Some(session_id), cwd, model, None)
-    }
-
     pub(crate) fn open(
         home: &Path,
         resume: Option<&str>,
@@ -117,7 +108,7 @@ impl SessionStore {
     /// Appends something the user said (a message or steer) to `user_words.jsonl`.
     pub fn record_user_words(&self, w: &crate::handoff::UserWords) -> Result<()> {
         let mut f = append_file(self.session_dir.join("user_words.jsonl"))?;
-        write_json_line(&mut f, &json!({"time": w.time, "text": w.text}))
+        write_json_line(&mut f, w)
     }
 
     /// Everything the user said in this context, oldest first.
@@ -133,7 +124,7 @@ impl SessionStore {
     pub fn set_origin(&self, w: &crate::handoff::UserWords) -> Result<()> {
         fs::write(
             self.session_dir.join("origin.json"),
-            json!({"time": w.time, "text": w.text}).to_string(),
+            serde_json::to_string(w)?,
         )?;
         Ok(())
     }
@@ -376,47 +367,6 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn query_context_rot_stats(&self) -> Result<String> {
-        let conn = self.telemetry.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT
-                CASE
-                    WHEN input_tokens < 50000 THEN '000-050k'
-                    WHEN input_tokens < 100000 THEN '050-100k'
-                    WHEN input_tokens < 150000 THEN '100-150k'
-                    WHEN input_tokens < 200000 THEN '150-200k'
-                    ELSE '200-272k'
-                END AS bucket,
-                COUNT(*),
-                ROUND(100.0 * SUM(cached_input_tokens) / MAX(1, SUM(input_tokens)), 1),
-                SUM(tool_calls),
-                SUM(tool_errors),
-                SUM(duplicate_reads),
-                SUM(aborted)
-             FROM turn_telemetry
-             GROUP BY 1
-             ORDER BY 1",
-        )?;
-        type Stats = (String, i64, f64, i64, i64, i64, i64);
-        let rows = stmt.query_map([], |r| Stats::try_from(r))?;
-
-        let mut out = String::from("Context-Rot & Cache Telemetry (by input token bucket):\n");
-        out.push_str("  Bucket    | Calls | Cache% | Tools | Errs | DupReads | Aborts\n");
-        out.push_str("  ----------+-------+--------+-------+------+----------+-------\n");
-        let mut any = false;
-        for row in rows.flatten() {
-            any = true;
-            out.push_str(&format!(
-                "  {:9} | {:5} | {:5.1}% | {:5} | {:4} | {:8} | {:6}\n",
-                row.0, row.1, row.2, row.3, row.4, row.5, row.6
-            ));
-        }
-        if !any {
-            out.push_str("  (no turns recorded yet)\n");
-        }
-        Ok(out)
-    }
-
     pub fn save_log(&self, prefix: &str, content: &str) -> PathBuf {
         let name = format!("{prefix}-{}.log", Uuid::now_v7());
         let p = self.logs_dir.join(name);
@@ -445,27 +395,31 @@ struct Header {
     title: Option<String>,
 }
 
+fn scan_session_headers(home: &Path) -> Vec<(Header, SystemTime)> {
+    let Ok(dir) = fs::read_dir(home.join("sessions")) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|entry| {
+            let (meta, reader) = read_header(&entry.path().join("events.jsonl")).ok()?;
+            let modified = reader.get_ref().metadata().ok()?.modified().ok()?;
+            Some((meta, modified))
+        })
+        .collect()
+}
+
 /// Subagent threads started by `parent_id`, oldest first. Each can be opened with `--resume`
 /// like any thread; the resume picker leaves them out.
 pub fn child_threads(home: &Path, parent_id: &str) -> Result<Vec<ThreadSummary>> {
-    let mut out = Vec::new();
-    let Ok(dir) = fs::read_dir(home.join("sessions")) else {
-        return Ok(out);
-    };
-    for entry in dir.flatten() {
-        let events = entry.path().join("events.jsonl");
-        let Ok((meta, reader)) = read_header(&events) else {
-            continue;
-        };
-        if meta.parent_session.as_deref() != Some(parent_id) {
-            continue;
-        }
-        out.push(ThreadSummary {
+    let mut out: Vec<_> = scan_session_headers(home)
+        .into_iter()
+        .filter(|(meta, _)| meta.parent_session.as_deref() == Some(parent_id))
+        .map(|(meta, modified)| ThreadSummary {
             id: meta.session_id,
             title: meta.title.unwrap_or_default(),
-            modified: reader.get_ref().metadata()?.modified()?,
-        });
-    }
+            modified,
+        })
+        .collect();
     out.sort_by_key(|t| t.modified);
     Ok(out)
 }
@@ -486,9 +440,9 @@ pub struct ThreadSummary {
     pub modified: SystemTime,
 }
 
-/// Save a concise generated title for a session so `/resume` and window titles reuse it.
-pub fn save_thread_title(home: &Path, session_id: &str, title: &str) -> Result<()> {
-    let clean: String = title
+/// Strip control characters, surrounding quotes, and trailing periods from a thread title.
+pub fn clean_title(title: &str) -> String {
+    title
         .chars()
         .filter(|c| !c.is_control())
         .collect::<String>()
@@ -496,7 +450,12 @@ pub fn save_thread_title(home: &Path, session_id: &str, title: &str) -> Result<(
         .trim_matches(['"', '\'', '`'])
         .trim_end_matches('.')
         .trim()
-        .to_owned();
+        .to_owned()
+}
+
+/// Save a concise generated title for a session so `/resume` and window titles reuse it.
+pub fn save_thread_title(home: &Path, session_id: &str, title: &str) -> Result<()> {
+    let clean = clean_title(title);
     if clean.is_empty() {
         return Ok(());
     }
@@ -577,14 +536,22 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
     let Ok(conn) = Connection::open(&db) else {
         return (TokenUsage::default(), 0);
     };
+    // Scan session headers once and build parent -> children adjacency instead of O(N²) disk scans.
+    let mut children_by_parent: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (meta, _) in scan_session_headers(home) {
+        if let Some(parent) = meta.parent_session {
+            children_by_parent.entry(parent).or_default().push(meta.session_id);
+        }
+    }
     let mut queue = std::collections::VecDeque::from([session_id.to_owned()]);
     let mut seen = std::collections::HashSet::from([session_id.to_owned()]);
     let mut ids = Vec::new();
     while let Some(id) = queue.pop_front() {
-        if let Ok(children) = child_threads(home, &id) {
-            for c in children {
-                if seen.insert(c.id.clone()) {
-                    queue.push_back(c.id);
+        if let Some(children) = children_by_parent.get(&id) {
+            for child in children {
+                if seen.insert(child.clone()) {
+                    queue.push_back(child.clone());
                 }
             }
         }
@@ -607,11 +574,13 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
         ) else {
             continue;
         };
-        total.input_tokens = total.input_tokens.saturating_add(inp.max(0) as u64);
-        total.cached_input_tokens = total.cached_input_tokens.saturating_add(cached.max(0) as u64);
-        total.output_tokens = total.output_tokens.saturating_add(out.max(0) as u64);
-        total.reasoning_output_tokens =
-            total.reasoning_output_tokens.saturating_add(reason.max(0) as u64);
+        total.add_usage(&TokenUsage {
+            input_tokens: inp.max(0) as u64,
+            cached_input_tokens: cached.max(0) as u64,
+            output_tokens: out.max(0) as u64,
+            reasoning_output_tokens: reason.max(0) as u64,
+            ..Default::default()
+        });
         calls = calls.saturating_add(n.max(0) as u64);
     }
     (total, calls)
@@ -673,11 +642,7 @@ fn read_words(path: &Path) -> Vec<crate::handoff::UserWords> {
         return Vec::new();
     };
     s.lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .map(|v| crate::handoff::UserWords {
-            time: v["time"].as_str().unwrap_or("").to_string(),
-            text: v["text"].as_str().unwrap_or("").to_string(),
-        })
+        .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
 }
 

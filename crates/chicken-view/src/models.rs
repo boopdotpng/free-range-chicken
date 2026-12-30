@@ -1,6 +1,6 @@
 //! Models as a frontend shows them: short names for the composer rule, the `/model` picker's
 //! list and selection, `/model <query>` matching, and each model's own effort levels.
-use crate::controls::{EFFORTS, Shown, shown};
+use crate::controls::{Shown, shown};
 use crate::format::tokens;
 use chicken_core::models::ModelInfo;
 use chicken_core::types::{DEFAULT_MODEL, ReasoningEffort};
@@ -39,18 +39,9 @@ pub fn display_from_slug(slug: &str) -> String {
         .join("-")
 }
 
-/// `272k`, `500k`, `1M`.
-pub fn context_label(window: u64) -> String {
-    if window >= 1_000_000 && window % 1_000_000 == 0 {
-        format!("{}M", window / 1_000_000)
-    } else {
-        tokens(window)
-    }
-}
-
 /// The note when a request first goes out on a different model: `now on GPT-6.2-Sol · 500k`.
 pub fn applied_note(slug: &str, context_window: u64) -> String {
-    format!("now on {} · {}", display_from_slug(slug), context_label(context_window))
+    format!("now on {} · {}", display_from_slug(slug), tokens(context_window))
 }
 
 /// Compact version-first name for the footer, independent of `/model` aliases.
@@ -76,7 +67,7 @@ pub fn label(requested: &str, applied: Option<&str>, initial: &str) -> Shown<Str
 /// Never Codex's harness modes (`ultra`, `persistent`): the API rejects them as efforts.
 pub fn efforts(model: &ModelInfo) -> Vec<ReasoningEffort> {
     let api: Vec<_> = model.efforts.iter().copied().filter(|e| e.is_api_level()).collect();
-    if api.is_empty() { EFFORTS.to_vec() } else { api }
+    if api.is_empty() { ReasoningEffort::API_LEVELS.to_vec() } else { api }
 }
 
 /// Shift+Tab / bare `/effort`: the next of this model's levels, wrapping.
@@ -105,15 +96,17 @@ pub fn resolve<'a>(catalog: &'a [ModelInfo], query: &str) -> Result<&'a ModelInf
         return Ok(m);
     }
     let listed = || catalog.iter().filter(|m| m.listed);
-    type Test<'q> = Box<dyn Fn(&ModelInfo) -> bool + 'q>;
-    let tries: [Test; 3] = [
-        Box::new(|m| short_name(&m.slug) == q || m.display_name.eq_ignore_ascii_case(&q)
-            || footer_name(&m.slug).eq_ignore_ascii_case(&q)),
-        Box::new(|m| m.slug.starts_with(&q) || m.slug.strip_prefix("gpt-").is_some_and(|s| s.starts_with(&q))),
-        Box::new(|m| short_name(&m.slug).starts_with(&q)),
+    let tries: [fn(&ModelInfo, &str) -> bool; 3] = [
+        |m, q| {
+            short_name(&m.slug) == q
+                || m.display_name.eq_ignore_ascii_case(q)
+                || footer_name(&m.slug).eq_ignore_ascii_case(q)
+        },
+        |m, q| m.slug.starts_with(q) || m.slug.strip_prefix("gpt-").is_some_and(|s| s.starts_with(q)),
+        |m, q| short_name(&m.slug).starts_with(q),
     ];
-    for t in &tries {
-        let found: Vec<&ModelInfo> = listed().filter(|m| t(m)).collect();
+    for t in tries {
+        let found: Vec<&ModelInfo> = listed().filter(|m| t(m, &q)).collect();
         match found.len() {
             0 => continue,
             1 => return Ok(found[0]),
@@ -211,8 +204,6 @@ mod tests {
         assert_eq!(short_name("gpt-6.3-astra"), "astra");
         assert_eq!(short_name("codex-auto-review"), "codex-auto-review");
         assert_eq!(display_from_slug("gpt-6.2-sol"), "GPT-6.2-Sol");
-        assert_eq!(context_label(272_000), "272k");
-        assert_eq!(context_label(1_000_000), "1M");
         assert_eq!(applied_note("gpt-6.2-sol", 500_000), "now on GPT-6.2-Sol · 500k");
     }
 
@@ -313,7 +304,7 @@ mod tests {
         assert_eq!(next_effort(Ultra, sol), Low);
         // A model that lists no levels falls back to the classic five.
         let bare = &catalog()[5];
-        assert_eq!(efforts(bare), EFFORTS.to_vec());
+        assert_eq!(efforts(bare), ReasoningEffort::API_LEVELS.to_vec());
     }
 
     #[test]

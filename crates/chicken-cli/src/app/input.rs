@@ -110,7 +110,6 @@ impl App {
             | Action::UnfocusDock
             | Action::SelectMain
             | Action::StopMain
-            | Action::OpenAgents
             | Action::OpenAgent(_)
             | Action::StopAgent(_)
             | Action::CloseAgent(_)
@@ -198,7 +197,7 @@ impl App {
                                     // the jobs line again) cleanly dismisses it.
                                     let inside = self.overlay_rect
                                         .is_some_and(|r| r.contains((m.column, m.row).into()));
-                                    if !o.fullscreen() && !inside {
+                                    if !inside {
                                         return self.act(Action::Back);
                                     }
                                     return Next::Stay;
@@ -226,13 +225,13 @@ impl App {
                                 Outcome::Handled => return Next::Stay,
                                 Outcome::Ignored => {}
                             }
-                            if self.stash_row == Some(m.row) {
+                            if self.pane_ref().stash_line.row == Some(m.row) {
                                 self.click_stash();
                                 return Next::Stay;
                             }
                         }
                         if self.bottom_row == Some(m.row) {
-                            if let Some((x0, x1)) = self.footer_cols
+                            if let Some((x0, x1)) = self.pane_ref().footer.hit_cols
                                 && m.column >= x0
                                 && m.column < x1
                             {
@@ -410,7 +409,7 @@ impl App {
         match key.code {
             // An agent view: Esc goes back to the thread it came from.
             KeyCode::Esc if self.active_agent.is_some() => return self.act(Action::Back),
-            KeyCode::Char('t') if ctrl => return self.act(Action::OpenAgents),
+            KeyCode::Char('t') if ctrl => return self.act(Action::FocusDock),
             KeyCode::Esc if running => self.handle.cancel(),
             KeyCode::Esc if self.overlay.is_none() && self.pane().transcript.scroll > 0 => {
                 self.pane().transcript.scroll = 0;

@@ -8,10 +8,8 @@ use crate::workspace::WorkspaceContext;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub const MODEL: &str = "gpt-6.3-astra";
-
 /// Hard ceiling: past 272k input tokens the backend bills at 2x.
-pub const CONTEXT_CEILING: u64 = 272_000;
+pub const CONTEXT_CEILING: u64 = crate::types::DEFAULT_CONTEXT_WINDOW;
 
 /// When automatic compaction runs, in estimated input tokens.
 #[derive(Debug, Clone, Copy)]
@@ -52,31 +50,6 @@ pub const BASH_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
 /// Subagents can spawn subagents, but only this deep.
 pub const MAX_SUBAGENT_DEPTH: u32 = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolMode {
-    /// Direct `read`/`bash`/`edit`/`agent`/`mcp` tools for step-by-step work, plus `code` for bulk work.
-    Hybrid,
-    /// Only the `code` tool (pure Code Mode, as in the original spec).
-    Code,
-}
-
-impl ToolMode {
-    pub fn from_str_loose(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "hybrid" | "h" => Some(Self::Hybrid),
-            "code" | "c" => Some(Self::Code),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Hybrid => "hybrid",
-            Self::Code => "code",
-        }
-    }
-}
 
 /// Adjacent calls in the same group run at the same time; anything else is an ordering barrier.
 /// Reads can't conflict; parallel subagents are what the model asks for by emitting several.
@@ -128,15 +101,12 @@ pub const EDIT_TOOL_DESCRIPTION: &str = r#"Edit files with a patch. Atomic: if a
 
 Context and removed lines must match the file exactly (leave out the line-number prefix that read shows). An @@ line with a nearby unique line (like a function signature) helps place a hunk. To rename, put "*** Move to: new/path" right after the Update File line."#;
 
-pub fn tool_definitions(mode: ToolMode, has_mcp: bool) -> Vec<Value> {
+pub fn tool_definitions(has_mcp: bool) -> Vec<Value> {
     let code = json!({
         "type": "custom",
         "name": "code",
         "description": CODE_TOOL_DESCRIPTION,
     });
-    if mode == ToolMode::Code {
-        return vec![code];
-    }
     let mut tools = vec![
         json!({
             "type": "function",

@@ -42,24 +42,49 @@ pub struct Term {
     last_progress_sent: std::time::Instant,
 }
 
-/// Idempotent full terminal restoration (used both on normal drop and in the panic hook).
-pub fn restore_terminal() {
+fn strip_ctrl(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn enter_screen(mouse: bool) -> io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
     let mut out = io::stdout();
-    if let Some(seq) = images::protocol_delete_all(Graphics::detect()) {
-        let _ = out.write_all(seq.as_bytes());
+    crossterm::execute!(
+        out,
+        crossterm::terminal::EnterAlternateScreen,
+        EnableBracketedPaste
+    )?;
+    out.write_all(FOCUS_ON.as_bytes())?;
+    if mouse {
+        out.write_all(MOUSE_ON.as_bytes())?;
     }
-    let _ = out.write_all(PROGRESS_CLEAR.as_bytes());
-    let _ = out.write_all(b"\x1b]0;\x07");
-    let _ = out.write_all(FOCUS_OFF.as_bytes());
-    let _ = out.write_all(MOUSE_OFF.as_bytes());
-    let _ = crossterm::execute!(
+    out.flush()
+}
+
+fn leave_screen(graphics: Option<Graphics>, reset_title: bool) -> io::Result<()> {
+    let mut out = io::stdout();
+    if let Some(seq) = graphics.and_then(images::protocol_delete_all) {
+        out.write_all(seq.as_bytes())?;
+    }
+    out.write_all(PROGRESS_CLEAR.as_bytes())?;
+    if reset_title {
+        out.write_all(b"\x1b]0;\x07")?;
+    }
+    out.write_all(FOCUS_OFF.as_bytes())?;
+    out.write_all(MOUSE_OFF.as_bytes())?;
+    crossterm::execute!(
         out,
         EndSynchronizedUpdate,
         DisableBracketedPaste,
         crossterm::cursor::Show,
         crossterm::terminal::LeaveAlternateScreen
-    );
-    let _ = crossterm::terminal::disable_raw_mode();
+    )?;
+    crossterm::terminal::disable_raw_mode()
+}
+
+/// Idempotent full terminal restoration (used both on normal drop and in the panic hook).
+pub fn restore_terminal() {
+    let _ = leave_screen(Some(Graphics::detect()), true);
 }
 
 /// Restores the terminal however the app exits, panics included.
@@ -83,21 +108,10 @@ impl Term {
                 prev(info);
             }));
         });
-        crossterm::terminal::enable_raw_mode()?;
         let restore = Restore;
-        crossterm::execute!(
-            io::stdout(),
-            crossterm::terminal::EnterAlternateScreen,
-            EnableBracketedPaste
-        )?;
+        enter_screen(mouse)?;
         let term =
             DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
-        let mut out = io::stdout();
-        out.write_all(FOCUS_ON.as_bytes())?;
-        if mouse {
-            out.write_all(MOUSE_ON.as_bytes())?;
-        }
-        out.flush()?;
         Ok((
             Self {
                 term,
@@ -143,7 +157,7 @@ impl Term {
     /// Update the terminal window/tab title (OSC 0) and native progress indicator (OSC 9;4),
     /// emitting escapes only when either actually changes.
     pub fn set_chrome(&mut self, title: &str, progress: Progress) -> io::Result<()> {
-        let clean_title: String = title.chars().filter(|c| !c.is_control()).collect();
+        let clean_title = strip_ctrl(title);
         let mut out = String::new();
         if clean_title != self.last_title {
             out.push_str(&format!("\x1b]0;{clean_title}\x07"));
@@ -173,7 +187,7 @@ impl Term {
     /// Send a native desktop notification (OSC 9, supported by Ghostty/iTerm2) when a long
     /// turn finishes while the terminal is unfocused.
     pub fn notify(&mut self, message: &str) -> io::Result<()> {
-        let clean: String = message.chars().filter(|c| !c.is_control()).collect();
+        let clean = strip_ctrl(message);
         let mut stdout = io::stdout();
         write!(stdout, "\x1b]9;{clean}\x07")?;
         // Force a fresh OSC 9;4 progress update on the next draw in case the terminal
@@ -205,8 +219,8 @@ impl Term {
         let mut out = String::new();
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
-            let url: String = link.url.chars().filter(|c| !c.is_control()).collect();
-            let text: String = link.text.chars().filter(|c| !c.is_control()).collect();
+            let url = strip_ctrl(&link.url);
+            let text = strip_ctrl(&link.text);
             out.push_str(&format!(
                 "\x1b7\x1b[{};{}H\x1b[0m\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\\x1b8",
                 link.y + 1,
@@ -257,32 +271,12 @@ impl Term {
 
     /// Hand the terminal to another program (Vim) and take it back afterwards.
     pub async fn suspend<T>(&mut self, run: impl Future<Output = T>) -> io::Result<T> {
-        let mut out = io::stdout();
-        if !self.placed.is_empty() {
-            self.placed.clear();
-            if let Some(seq) = images::protocol_delete_all(self.graphics) {
-                out.write_all(seq.as_bytes())?;
-            }
-        }
-        out.write_all(PROGRESS_CLEAR.as_bytes())?;
+        let had_images = !self.placed.is_empty();
+        self.placed.clear();
         self.last_progress = Progress::Hidden;
-        out.write_all(FOCUS_OFF.as_bytes())?;
-        out.write_all(MOUSE_OFF.as_bytes())?;
-        crossterm::execute!(out, DisableBracketedPaste, crossterm::cursor::Show)?;
-        ratatui::try_restore()?;
+        leave_screen(had_images.then_some(self.graphics), false)?;
         let result = run.await;
-        crossterm::terminal::enable_raw_mode()?;
-        crossterm::execute!(
-            io::stdout(),
-            crossterm::terminal::EnterAlternateScreen,
-            EnableBracketedPaste
-        )?;
-        let mut out = io::stdout();
-        out.write_all(FOCUS_ON.as_bytes())?;
-        if self.mouse {
-            out.write_all(MOUSE_ON.as_bytes())?;
-        }
-        out.flush()?;
+        enter_screen(self.mouse)?;
         // Start with an empty diff buffer. Terminal::clear asks the TTY for a cursor
         // position, which can block over SSH or consume input meant for the composer.
         self.term =
@@ -344,12 +338,33 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
     out.flush()
 }
 
+#[cfg(unix)]
+fn poll_stdin_into(buf: &mut Vec<u8>, timeout_ms: libc::c_int) -> bool {
+    use std::io::Read as _;
+    let mut pfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: valid pollfd pointing to stdin fd 0.
+    if unsafe { libc::poll(&mut pfd, 1, timeout_ms) } <= 0 {
+        return false;
+    }
+    let mut tmp = [0u8; 64];
+    match io::stdin().read(&mut tmp) {
+        Ok(n) if n > 0 => {
+            buf.extend_from_slice(&tmp[..n]);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Query the terminal's current color scheme (DSR `?996n`, supported by Ghostty/Kitty/WezTerm)
 /// and background RGB color (OSC 11, supported by nearly all modern terminals) with a short
 /// non-blocking timeout so unsupported or slow terminals never stall startup.
 #[cfg(unix)]
 fn query_terminal_light_mode() -> Option<bool> {
-    use std::io::Read as _;
     use std::time::{Duration, Instant};
 
     let mut out = io::stdout();
@@ -362,50 +377,16 @@ fn query_terminal_light_mode() -> Option<bool> {
     let drain_ms: u64 = if is_ssh { 40 } else { 12 };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = Vec::with_capacity(128);
-    let mut stdin = io::stdin();
-    let mut tmp = [0u8; 64];
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
+        if rem.is_zero() || !poll_stdin_into(&mut buf, rem.as_millis().min(timeout_ms as u128) as libc::c_int) {
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: valid pollfd pointing to stdin fd 0.
-        let rc = unsafe {
-            libc::poll(&mut pfd, 1, rem.as_millis().min(timeout_ms as u128) as libc::c_int)
-        };
-        if rc <= 0 {
-            break;
-        }
-        let Ok(n) = stdin.read(&mut tmp) else { break };
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
         if let Some(light) = parse_terminal_theme_reply(&buf) {
             // If the terminal answered both probes already, don't wait for a third.
             // Otherwise drain the other reply so it doesn't leak into `EventStream`.
             let drain_until = Instant::now() + Duration::from_millis(drain_ms);
-            while !both_theme_replies(&buf) && Instant::now() < drain_until {
-                let mut pfd = libc::pollfd {
-                    fd: 0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 5) };
-                if rc <= 0 {
-                    break;
-                }
-                let n = stdin.read(&mut tmp).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
+            while !both_theme_replies(&buf) && Instant::now() < drain_until && poll_stdin_into(&mut buf, 5) {}
             return Some(light);
         }
     }

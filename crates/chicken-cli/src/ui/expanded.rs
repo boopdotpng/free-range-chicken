@@ -8,7 +8,7 @@ use crate::images::{self, Graphics, Slot};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -49,10 +49,7 @@ impl Component for ExpandedImage {
         );
         let img_h = lines.len() as u16;
         let img_w = lines.first().map_or(0, |l| l.width()) as u16;
-        let panel_h = (img_h + 3).min(area.height);
-        let panel = Rect::new(area.x, area.bottom() - panel_h, area.width, panel_h);
-        canvas.overlay_rect = Some(panel);
-        Clear.render(panel, canvas.buf);
+        let panel = canvas.clear_panel(area, img_h + 3);
 
         Span::styled("─".repeat(panel.width as usize), rule())
             .render(Rect::new(panel.x, panel.y, panel.width, 1), canvas.buf);
@@ -108,10 +105,6 @@ impl Component for ExpandedImage {
 }
 
 impl Overlay for ExpandedImage {
-    fn fullscreen(&self) -> bool {
-        false
-    }
-
     fn click(&mut self, _col: u16, _row: u16) -> Outcome {
         Outcome::Act(Action::Back)
     }

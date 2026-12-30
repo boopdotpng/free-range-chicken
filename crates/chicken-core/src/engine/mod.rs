@@ -19,12 +19,13 @@ mod hooks;
 mod turn;
 
 pub use handle::{BtwEvent, EngineHandle};
+pub(crate) use hooks::EngineCtx;
 pub use turn::ToolResult;
 
 use agents::AgentEntry;
 use crate::broker::{JobNotification, JobTable, ToolBroker, truncate_one_line};
 use crate::loops::{LoopFired, LoopTable};
-use crate::profile::{self, ToolMode};
+use crate::profile;
 use crate::repl::CodeRepl;
 use crate::security::FenceMode;
 use crate::session::{ParentLink, SessionStore};
@@ -36,7 +37,6 @@ use crate::wire::{ModelClient, RequestConfig};
 use crate::workspace::discover_workspace_filtered;
 use anyhow::Result;
 use chicken_mcp::{McpManager, discover_mcp_configs};
-use hooks::Hooks;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,7 +77,6 @@ pub struct EngineOptions {
     pub effort: ReasoningEffort,
     pub summary_mode: ReasoningSummaryMode,
     pub fast: bool,
-    pub tool_mode: ToolMode,
     /// Continue an existing session instead of starting a new one.
     pub resume_session: Option<String>,
     /// Discover `.mcp.json` from `cwd` and connect. Ignored if `mcp` is given.
@@ -147,6 +146,8 @@ impl InboxItem {
 /// what to do about it.
 pub const YOLO_ENABLED_NOTICE: &str = "<environment_update>\ncredential_fence: off (the user ran /yolo)\napplies_to: this session and its subagents\n</environment_update>";
 pub const YOLO_DISABLED_NOTICE: &str = "<environment_update>\ncredential_fence: on (the user turned /yolo off)\napplies_to: this session and its subagents\n</environment_update>";
+/// Prefix applied to messages delivered from a parent agent to its subagent.
+pub const PARENT_MESSAGE_PREFIX: &str = "[message from parent]: ";
 
 /// What woke an idle engine: finished background jobs, subagent mail, question answers, or loops.
 #[derive(Debug, Default)]
@@ -193,7 +194,6 @@ impl EngineOptions {
             effort: ReasoningEffort::High,
             summary_mode: ReasoningSummaryMode::Off,
             fast: false,
-            tool_mode: ToolMode::Hybrid,
             resume_session: None,
             connect_mcp: true,
             mcp: None,
@@ -268,7 +268,6 @@ pub struct Settings {
     pub effort: ReasoningEffort,
     pub summary_mode: ReasoningSummaryMode,
     pub fast: bool,
-    pub tool_mode: ToolMode,
 }
 
 #[derive(Default)]
@@ -465,7 +464,6 @@ impl Engine {
                 effort: opts.effort,
                 summary_mode: opts.summary_mode,
                 fast: opts.fast,
-                tool_mode: opts.tool_mode,
             }),
             session_id: std::sync::Mutex::new(session_id),
             agents: std::sync::Mutex::default(),
@@ -490,24 +488,15 @@ impl Engine {
             .map(|p| p.from.clone())
             .unwrap_or_else(|| "main".into());
 
-        broker
-            .set_hooks(Arc::new(Hooks {
-                shared: Arc::downgrade(&shared),
-                model: opts.model.clone(),
-                cwd: opts.cwd.clone(),
-                home: opts.home.clone(),
-                mcp: mcp.clone(),
-                http: opts.http.clone(),
-                depth: opts.depth,
-                self_name,
-                events_tx: events_tx.clone(),
-                job_tx,
-                job_table: broker.job_table(),
-                parent_channel: opts.parent_channel.clone(),
-                fence: fence_cell,
-                trust_workspace: opts.trust_workspace,
-            }))
-            .await;
+        broker.set_engine_ctx(EngineCtx {
+            shared: Arc::downgrade(&shared),
+            model: opts.model.clone(),
+            http: opts.http.clone(),
+            depth: opts.depth,
+            self_name,
+            parent_channel: opts.parent_channel.clone(),
+            trust_workspace: opts.trust_workspace,
+        });
 
         let has_mcp = !mcp.list_summaries().await.is_empty();
         let handle = EngineHandle {
@@ -583,24 +572,6 @@ impl Engine {
     /// Tokens in context after the last model call.
     pub fn context_tokens(&self) -> u64 {
         self.last_usage.input_tokens + self.last_usage.output_tokens
-    }
-
-    pub fn last_usage(&self) -> &TokenUsage {
-        &self.last_usage
-    }
-
-
-    pub async fn mcp_servers(&self) -> Vec<String> {
-        self.mcp
-            .list_summaries()
-            .await
-            .into_iter()
-            .map(|s| s.name)
-            .collect()
-    }
-
-    pub async fn telemetry_report(&self) -> Result<String> {
-        self.session.lock().await.query_context_rot_stats()
     }
 
     pub async fn running_jobs(&self) -> usize {
@@ -747,7 +718,7 @@ impl Engine {
             summary_mode: s.summary_mode,
             fast_tier: s.fast,
             session_id,
-            tools: profile::tool_definitions(s.tool_mode, self.has_mcp),
+            tools: profile::tool_definitions(self.has_mcp),
         }
     }
 
@@ -793,7 +764,6 @@ async fn base_history(
 fn approx_tokens(item: &HistoryItem) -> u64 {
     let chars = match item {
         HistoryItem::Developer { text } => text.len(),
-        HistoryItem::AdditionalTools { tools } => serde_json::to_string(tools).map_or(0, |s| s.len()),
         HistoryItem::User { text, images, audio, .. } => {
             text.len() + images.len() * 6_000 + audio.iter().map(|a| a.duration_ms as usize).sum::<usize>() / 10
         }

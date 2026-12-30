@@ -12,6 +12,7 @@ use super::theme::{accent, dim, green, ink, muted, paper, rule};
 use super::wrap::{truncate, wrap};
 use super::{Action, Canvas, Component, Cx, Outcome};
 use chicken_core::types::{QuestionAnswer, QuestionResponse, QuestionSpec};
+use chicken_view::draft::Draft;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -28,9 +29,7 @@ struct TabState {
     /// Chosen option indices (`len <= 1` when `!spec.multi_select`).
     selected: Vec<usize>,
     /// Free-text entry for `"Other…"`.
-    other_text: String,
-    /// Byte cursor inside `other_text`.
-    other_cursor: usize,
+    other: Draft,
     /// Whether the user has explicitly answered this tab (for green `✓` step indicator).
     answered: bool,
 }
@@ -41,8 +40,7 @@ impl TabState {
             spec,
             cursor: 0,
             selected: Vec::new(),
-            other_text: String::new(),
-            other_cursor: 0,
+            other: Draft::default(),
             answered: false,
         }
     }
@@ -77,7 +75,7 @@ impl TabState {
                     answer.selected.push(opt.label.clone());
                 }
             }
-            let other = self.other_text.trim();
+            let other = self.other.text.trim();
             answer.other = (!other.is_empty()).then(|| other.to_owned());
         }
         answer
@@ -165,8 +163,8 @@ impl QuestionPrompt {
         self.tab_mut().cursor = idx;
         if idx == other_idx {
             self.editing_other = true;
-            let len = self.tab().other_text.len();
-            self.tab_mut().other_cursor = len;
+            let tab = self.tab_mut();
+            tab.other.cursor = tab.other.text.len();
             return Outcome::Handled;
         }
         if self.tab().spec.multi_select {
@@ -177,14 +175,14 @@ impl QuestionPrompt {
                 tab.selected.push(idx);
                 tab.selected.sort_unstable();
             }
-            tab.answered = !tab.selected.is_empty() || !tab.other_text.trim().is_empty();
+            tab.answered = !tab.selected.is_empty() || !tab.other.text.trim().is_empty();
             Outcome::Handled
         } else {
             let tab = self.tab_mut();
             tab.selected.clear();
             tab.selected.push(idx);
-            tab.other_text.clear();
-            tab.other_cursor = 0;
+            tab.other.text.clear();
+            tab.other.cursor = 0;
             tab.answered = true;
             self.advance_or_submit()
         }
@@ -193,7 +191,7 @@ impl QuestionPrompt {
     fn confirm_current(&mut self) -> Outcome {
         let editing = self.editing_other;
         let tab = self.tab_mut();
-        let has_text = !tab.other_text.trim().is_empty();
+        let has_text = !tab.other.text.trim().is_empty();
         if editing {
             if !has_text && tab.selected.is_empty() {
                 self.editing_other = false;
@@ -235,9 +233,7 @@ impl QuestionPrompt {
         self.editing_other = true;
         let tab = self.tab_mut();
         tab.cursor = tab.other_index();
-        let pos = tab.other_cursor.min(tab.other_text.len());
-        tab.other_text.insert_str(pos, &clean);
-        tab.other_cursor = pos + clean.len();
+        tab.other.insert(&clean);
         true
     }
 
@@ -270,8 +266,6 @@ impl QuestionPrompt {
     fn key_editing_other(&mut self, key: &KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let tab = self.tab_mut();
-        let text = &mut tab.other_text;
-        let pos = tab.other_cursor;
         match key.code {
             KeyCode::Esc => self.editing_other = false,
             KeyCode::Enter => return self.confirm_current(),
@@ -279,44 +273,18 @@ impl QuestionPrompt {
                 tab.cursor = tab.cursor.saturating_sub(1);
                 self.editing_other = false;
             }
-            KeyCode::Left | KeyCode::Backspace => {
-                let prev = text[..pos].char_indices().next_back().map_or(0, |(i, _)| i);
-                if key.code == KeyCode::Backspace {
-                    text.drain(prev..pos);
-                }
-                tab.other_cursor = prev;
-            }
-            KeyCode::Right | KeyCode::Delete => {
-                let next = pos + text[pos..].chars().next().map_or(0, char::len_utf8);
-                if key.code == KeyCode::Delete {
-                    text.drain(pos..next);
-                } else {
-                    tab.other_cursor = next;
-                }
-            }
-            KeyCode::Home | KeyCode::Char('a') if key.code == KeyCode::Home || ctrl => {
-                tab.other_cursor = 0;
-            }
-            KeyCode::End | KeyCode::Char('e') if key.code == KeyCode::End || ctrl => {
-                tab.other_cursor = text.len();
-            }
-            KeyCode::Char('u' | 'w') if ctrl => {
-                let start = if key.code == KeyCode::Char('w') {
-                    text[..pos]
-                        .trim_end()
-                        .char_indices()
-                        .rev()
-                        .find(|(_, c)| c.is_whitespace())
-                        .map_or(0, |(i, c)| i + c.len_utf8())
-                } else {
-                    0
-                };
-                text.drain(start..pos);
-                tab.other_cursor = start;
-            }
+            KeyCode::Left => tab.other.cursor = tab.other.left(),
+            KeyCode::Right => tab.other.cursor = tab.other.right(),
+            KeyCode::Backspace => tab.other.backspace(),
+            KeyCode::Delete => tab.other.delete(),
+            KeyCode::Home => tab.other.cursor = 0,
+            KeyCode::End => tab.other.cursor = tab.other.text.len(),
+            KeyCode::Char('a') if ctrl => tab.other.cursor = 0,
+            KeyCode::Char('e') if ctrl => tab.other.cursor = tab.other.text.len(),
+            KeyCode::Char('u') if ctrl => tab.other.kill_to_start(),
+            KeyCode::Char('w') if ctrl => tab.other.delete_word_back(),
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                text.insert(pos, c);
-                tab.other_cursor += c.len_utf8();
+                tab.other.insert(&c.to_string());
             }
             _ => return Outcome::Ignored,
         }
@@ -341,7 +309,7 @@ impl QuestionPrompt {
 
         // Reserve the actual prefix, including the check mark on answered tabs and digit width.
         let answered =
-            !tab.selected.is_empty() || (!self.editing_other && !tab.other_text.trim().is_empty());
+            !tab.selected.is_empty() || (!self.editing_other && !tab.other.text.trim().is_empty());
         let num_digits = tab.row_count().to_string().len();
         let num_w = num_digits + 2;
         let prefix_w = 2 + if multi { 4 } else if answered { 2 } else { 0 } + num_w;
@@ -362,7 +330,7 @@ impl QuestionPrompt {
             let active = idx == tab.cursor;
             let other = idx == tab.other_index();
             let checked = if other {
-                !tab.other_text.trim().is_empty()
+                !tab.other.text.trim().is_empty()
             } else {
                 tab.selected.contains(&idx)
             };
@@ -385,9 +353,9 @@ impl QuestionPrompt {
                 let label = if room > 8 { "Other: " } else { "" };
                 prefix.push(Span::styled(label, muted()));
                 let avail = room - label.width();
-                let before = &tab.other_text[..tab.other_cursor];
+                let before = &tab.other.text[..tab.other.cursor];
                 let mut left = 0;
-                let mut offset = tab.other_cursor;
+                let mut offset = tab.other.cursor;
                 for (i, ch) in before.char_indices().rev() {
                     let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                     if left + w >= avail {
@@ -397,17 +365,17 @@ impl QuestionPrompt {
                     offset = i;
                 }
                 body.cursor_col = Some(prefix_w + label.width() + left);
-                prefix.push(if tab.other_text.is_empty() {
+                prefix.push(if tab.other.text.is_empty() {
                     Span::styled("type your answer…", dim())
                 } else {
-                    Span::styled(tab.other_text[offset..].to_owned(), ink())
+                    Span::styled(tab.other.text[offset..].to_owned(), ink())
                 });
                 body.rows.push(truncate(prefix, inner));
             } else {
                 let (label, desc) = if let Some(opt) = tab.spec.options.get(idx) {
                     (opt.label.clone(), opt.description.as_deref())
                 } else if checked {
-                    (format!("Other: {}", tab.other_text.trim()), None)
+                    (format!("Other: {}", tab.other.text.trim()), None)
                 } else {
                     ("Other…".into(), columns.then_some("Type your own answer"))
                 };
@@ -846,8 +814,6 @@ mod tests {
     #[test]
     fn single_and_multi_question_keyboard_flow() {
         let mut q = QuestionPrompt::new("q1".into(), sample_questions());
-        let dummy = || unreachable!();
-        let _ = dummy;
         // Pick option 1 ("SQLite") via number key -> advances to tab 2 ("Auth").
         let out = q.activate_option(0);
         assert_eq!(out, Outcome::Handled);

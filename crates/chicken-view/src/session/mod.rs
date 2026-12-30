@@ -12,9 +12,7 @@ use crate::chunker::Chunker;
 use crate::format::{clean, duration, one_line};
 use crate::stretch::{Outcome, Step, Stretch};
 use crate::tuning::{self, PHASE_HOLD};
-use chicken_core::types::{
-    ImageAttachment, ReasoningEffort, ReasoningSummaryMode, TokenUsage,
-};
+use chicken_core::types::{ImageAttachment, ReasoningEffort, TokenUsage};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -193,10 +191,6 @@ pub struct Turn {
     /// sub-second bursts don't flicker.
     pub shown: Phase,
     pub shown_since: Instant,
-    /// Output tokens of finished model calls this turn.
-    pub tokens: u64,
-    /// Streamed bytes of the current model call, as a live estimate.
-    pub streamed_bytes: usize,
     /// When the model last streamed anything (prose, tool input, a reasoning summary).
     pub last_byte: Option<Instant>,
 }
@@ -212,8 +206,6 @@ impl Turn {
             phase: Phase::Waiting,
             shown: Phase::Waiting,
             shown_since: now,
-            tokens: 0,
-            streamed_bytes: 0,
             last_byte: None,
         }
     }
@@ -274,10 +266,6 @@ impl Turn {
         false
     }
 
-    pub fn streamed_tokens(&self) -> u64 {
-        self.tokens + self.streamed_bytes as u64 / 4
-    }
-
     /// Whether bytes are arriving right now, as opposed to waiting on the server.
     pub fn streaming(&self, now: Instant) -> bool {
         self.last_byte
@@ -297,7 +285,6 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied {
     pub effort: ReasoningEffort,
-    pub summary_mode: ReasoningSummaryMode,
     pub fast: bool,
 }
 
@@ -334,8 +321,6 @@ pub struct AgentView {
     /// Its own thread, resumable once it is closed.
     pub session_id: Option<String>,
     pub task: String,
-    /// Started from a `code` program rather than a direct call.
-    pub from_code: bool,
     pub stopped: bool,
     pub closed: bool,
     pub failed: Option<String>,
@@ -502,8 +487,6 @@ pub struct Session {
     closed_diffstat: (usize, usize),
     /// The last turn stopped at the context ceiling and the user hasn't chosen what to do.
     pub context_full: bool,
-    /// A background compaction is in flight (the model keeps working meanwhile).
-    pub compacting: bool,
     /// Messages typed during the turn and not yet sent (the frontend pushes; events clear).
     pub queue: crate::controls::Queue,
     rev: u64,
@@ -538,7 +521,7 @@ struct PendingCompaction {
     waited_ms: u64,
 }
 
-fn compaction_divider_text(
+pub fn compaction_divider_text(
     tokens_before: u64,
     tokens_after: Option<u64>,
     exact: bool,
@@ -592,25 +575,6 @@ impl PatchHeader {
     }
 }
 
-fn is_image_path(path: &str) -> bool {
-    matches!(
-        std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
-    )
-}
-
-// Timing fields and total_tokens belong to individual requests, not the cumulative counters.
-fn accumulate(total: &mut TokenUsage, usage: &TokenUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
-    total.cached_input_tokens = total.cached_input_tokens.saturating_add(usage.cached_input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
-    total.reasoning_output_tokens = total.reasoning_output_tokens.saturating_add(usage.reasoning_output_tokens);
-}
-
 impl Session {
     pub fn new() -> Self {
         Self::default()
@@ -662,7 +626,7 @@ impl Session {
         let mut calls = self.usage_calls;
         for agent in self.agents.values() {
             let (u, c) = agent.session.session_usage();
-            accumulate(&mut total, &u);
+            total.add_usage(&u);
             calls = calls.saturating_add(c);
         }
         (total, calls)
@@ -699,7 +663,7 @@ impl Session {
                 self.closed_diffstat.1 += removed;
             }
             let (usage, calls) = agent.session.session_usage();
-            accumulate(&mut self.total_usage, &usage);
+            self.total_usage.add_usage(&usage);
             self.usage_calls += calls;
         } else if !self.agents.values_mut().any(|a| a.session.remove_agent(activity_id)) {
             return false;
@@ -787,7 +751,6 @@ impl Session {
             self.settle(error.is_some(), now);
         }
         self.turn = None;
-        self.compacting = false;
         if let Some(e) = error {
             self.note(format!("Failed: {e}"), Tone::Muted);
         }
@@ -852,9 +815,8 @@ impl Session {
         self.items[i].rev = self.rev;
     }
 
-    fn count(&mut self, bytes: usize, now: Instant) {
+    fn note_stream(&mut self, now: Instant) {
         if let Some(turn) = &mut self.turn {
-            turn.streamed_bytes += bytes;
             turn.last_byte = Some(now);
             turn.waiting_since = None;
         }
@@ -866,7 +828,7 @@ impl Session {
         let i = match self.stretch {
             Some(i) => i,
             None => {
-                let i = self.push(Block::Stretch(Stretch::new(step.started)), true);
+                let i = self.push(Block::Stretch(Stretch::new()), true);
                 self.stretch = Some(i);
                 i
             }

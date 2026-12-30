@@ -6,7 +6,7 @@ use super::status::BOTTOM_INSET;
 use super::theme::{accent, dim, failed, green, muted, rule};
 use super::{Canvas, Component, Cx};
 use chicken_core::engine::Settings;
-use chicken_view::controls::{EffortShown, FastLabel, Shown, effort_shown, fast_shown};
+use chicken_view::controls::{FastLabel, Shown, shown};
 use chicken_view::tuning::EFFORT_PENDING;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -49,7 +49,7 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
         spans.push(Span::styled(" · ", rule()));
     }
     let applied_fast = cx.session.applied.map(|a| a.fast);
-    if let Some(fast_label) = FastLabel::from_shown(fast_shown(cx.settings.fast, applied_fast, initial.fast)) {
+    if let Some(fast_label) = FastLabel::from_shown(shown(cx.settings.fast, applied_fast, initial.fast)) {
         let (text, color) = match fast_label {
             FastLabel::On => (format!("⚡ {}", fast_label.text()), accent()),
             FastLabel::TurningOn => (format!("⚡ {}", fast_label.text()), muted()),
@@ -73,11 +73,11 @@ fn label(cx: &Cx, initial: Settings, initial_model: &str) -> Vec<Span<'static>> 
     }
     spans.push(Span::raw(" "));
     let applied = cx.session.applied.map(|a| a.effort);
-    match effort_shown(cx.settings.effort, applied, initial.effort) {
-        EffortShown::Settled(e) => {
+    match shown(cx.settings.effort, applied, initial.effort) {
+        Shown::Settled(e) => {
             spans.push(Span::styled(e.as_wire(), muted()));
         }
-        EffortShown::Pending { from, to } => {
+        Shown::Pending { from, to } => {
             spans.push(Span::styled(from.as_wire(), dim()));
             spans.push(Span::styled(EFFORT_PENDING, muted()));
             spans.push(Span::styled(to.as_wire(), muted()));

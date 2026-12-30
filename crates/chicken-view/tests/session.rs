@@ -207,7 +207,6 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
     let step = stretch(&s, 0).current().unwrap();
     // Raw JS lines don't flicker into the live target while streaming.
     assert_eq!(step.preview_target, None);
-    assert!(step.written > 2048);
     assert_eq!(step.outcome, Outcome::Writing);
     s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
     assert_eq!(stretch(&s, 0).current().unwrap().outcome, Outcome::Running);
@@ -590,10 +589,10 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     let t0 = Instant::now();
     s.begin_turn(t0);
     let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
-    // Background: the model keeps working; the clock still shows the flag.
+    // Background: the model keeps working silently without showing Compacting.
     s.usage = Some(Default::default());
     s.apply_at(&ev(json!({"type": "compaction_started", "background": true})), t0);
-    assert!(s.compacting);
+    assert!(!s.is_compacting());
     assert_eq!(shown(&s), Phase::Waiting);
     assert!(s.items.is_empty());
     s.apply_at(
@@ -602,7 +601,7 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
             "tokens_before": 247_000, "tokens_after": 18_400})),
         t0,
     );
-    assert!(!s.compacting);
+    assert!(!s.is_compacting());
     assert!(s.usage.is_none(), "the old context meter must not survive a swap");
     assert_eq!(labels(&s), ["D: context compacted · 247k → ~18k"]);
     // Next response refines the estimate in-place to the server-reported fresh context size.
@@ -618,10 +617,10 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
         t0,
     );
     assert_eq!(labels(&s), ["D: context compacted · 247k → 21k"]);
-    // Foreground: the clock also reflects the wait.
+    // Foreground: the phase reflects the wait.
     let t1 = t0 + Duration::from_secs(1);
     s.apply_at(&ev(json!({"type": "compaction_started", "background": false})), t1);
-    assert!(!s.compacting);
+    assert!(s.is_compacting());
     assert_eq!(shown(&s), Phase::Compacting);
     s.apply_at(
         &ev(json!({"type": "compacted", "new_session_id": "s3",

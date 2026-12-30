@@ -1,6 +1,6 @@
 //! Turn loop, model streaming + retry, and tool call scheduling / dispatch.
 use super::{Engine, MODEL_RETRIES, PastCeiling, Steer, TurnReport};
-use crate::broker::{LoopRequest, ToolBroker, clip_shell_output, head_tail_clip, truncate_one_line};
+use crate::broker::{LoopRequest, ToolBroker, clip_shell_output, truncate_one_line};
 use crate::handoff::UserWords;
 use crate::profile;
 use crate::repl::CodeRepl;
@@ -354,7 +354,6 @@ impl Engine {
                         }
                         continue;
                     }
-                    WireEvent::Completed { .. } => continue,
                 };
                 let _ = events_tx.send(event);
             }
@@ -554,15 +553,10 @@ impl ToolExec {
             .scope(tc.call_id, self.dispatch(&tc.name, tc.arguments))
             .await
             .unwrap_or_else(ToolResult::error);
-        if r.output.len() > profile::TOOL_OUTPUT_MAX_BYTES {
-            let path = self.broker.session.lock().await.save_log(&tc.name, &r.output);
-            r.output = format!(
-                "{}\n[output clipped from {} bytes; full output: {}]",
-                head_tail_clip(&r.output, profile::TOOL_OUTPUT_MAX_BYTES),
-                r.output.len(),
-                path.display()
-            );
-        }
+        r.output = self
+            .broker
+            .clip_and_log(&tc.name, r.output, profile::TOOL_OUTPUT_MAX_BYTES)
+            .await;
         r
     }
 
@@ -620,15 +614,8 @@ impl ToolExec {
                 format!("Question sent to the user ({id}). Their answer will arrive when they respond.")
             }
             "loop" => {
-                let args = parse_args(&raw)?;
-                let string = |key: &str| args[key].as_str().map(str::to_owned);
-                let req = LoopRequest {
-                    action: string("action").unwrap_or_default(),
-                    interval: string("interval"),
-                    prompt: string("prompt"),
-                    max_runs: args["max_runs"].as_u64(),
-                    id: string("id"),
-                };
+                let req: LoopRequest = serde_json::from_value(parse_args(&raw)?)
+                    .unwrap_or_default();
                 let v = self.broker.loop_control(req).await?;
                 serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
             }

@@ -120,7 +120,6 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
 #[derive(Default)]
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
-    pub trouble: bool,
     /// (row, activity ID) of subagent rows, to open that chick's view on click.
     pub agents: Vec<(usize, String)>,
     /// (row, job ID) of background job rows, to peek at its log tail on click.
@@ -130,12 +129,8 @@ pub struct Laid {
 }
 
 pub fn layout(st: &Stretch, session: &Session, width: usize, expanded: bool) -> Laid {
-    let trouble = st.live() && st.trouble();
     if !expanded {
-        return Laid {
-            trouble,
-            ..Laid::default()
-        };
+        return Laid::default();
     }
 
     let mut lines = Vec::new();
@@ -165,7 +160,6 @@ pub fn layout(st: &Stretch, session: &Session, width: usize, expanded: bool) -> 
 
     Laid {
         lines,
-        trouble,
         agents,
         jobs,
         image_rows,
@@ -180,7 +174,7 @@ fn step_lines(beat: &Beat, session: &Session, width: usize) -> Vec<Line<'static>
 
     let (tool, arg) = if let Some(agent) = beat.agent.as_ref().and_then(|id| session.agents.get(id)) {
         ("Agent", agent.chick_title())
-    } else if beat.verb == "js" {
+    } else if beat.is_code {
         (
             "Code",
             beat.targets
@@ -200,9 +194,8 @@ fn step_lines(beat: &Beat, session: &Session, width: usize) -> Vec<Line<'static>
             ),
             StepKind::Search => (
                 "Search",
-                beat.patterns
+                beat.targets
                     .first()
-                    .or(beat.targets.first())
                     .map(|p| format!("\"{p}\""))
                     .unwrap_or_else(|| "files".into()),
             ),
@@ -377,7 +370,7 @@ mod tests {
     #[test]
     fn default_hides_stretches_and_ctrl_o_expands_steps() {
         let now = Instant::now();
-        let mut st = Stretch::new(now);
+        let mut st = Stretch::new();
         let mut read = Step::new(None, "read", now);
         read.targets.push("live.rs".into());
         read.finish(Outcome::Ok, now);

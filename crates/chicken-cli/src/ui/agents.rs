@@ -437,48 +437,22 @@ mod tests {
             },
             now,
         );
-        let model = chicken_core::models::ModelInfo::default_model();
-        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
-        let cx = Cx {
-            now,
-            session: &root,
-            settings: chicken_core::engine::Settings {
-                effort: model.default_effort,
-                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
-                fast: false,
-                tool_mode: chicken_core::profile::ToolMode::Hybrid,
-            },
-            model: &model,
-            gallery: &gallery,
-            graphics: crate::images::Graphics::Halfblocks,
-            details: false,
-            yolo: false,
-            dock_focused: false,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: &[],
-            reduced_motion: true,
-            screen_height: 24,
-            scrolled: false,
-            mouse: true,
-            root: &root,
-            diffstat: None,
-            agent: None,
-        };
-        let mut dock = AgentDock::default();
-        let h = dock.height(90, &cx);
-        let area = Rect::new(0, 0, 90, h);
-        let mut buf = Buffer::empty(area);
-        dock.render(area, &mut Canvas::new(&mut buf), &cx);
-        let rows: Vec<String> = buf
-            .content
-            .chunks(90)
-            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
-            .collect();
-        assert!(rows[1].contains("main") && !rows[1].contains("14k") && !rows[1].contains("running"), "row 1: {}", rows[1]);
-        assert!(rows[2].contains("Pip (agent-1)") && rows[2].contains("Trim bloat") && rows[2].contains("42k") && rows[2].contains("running"), "row 2: {}", rows[2]);
-        assert!(!rows[2].contains("63k"), "chick should show current context, not cumulative: {}", rows[2]);
-        assert!(!rows[2].contains("working"));
+        crate::ui::with_test_cx(&root, |cx| {
+            cx.now = now;
+            let mut dock = AgentDock::default();
+            let h = dock.height(90, cx);
+            let area = Rect::new(0, 0, 90, h);
+            let mut buf = Buffer::empty(area);
+            dock.render(area, &mut Canvas::new(&mut buf), cx);
+            let rows: Vec<String> = buf
+                .content
+                .chunks(90)
+                .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+                .collect();
+            assert!(rows[1].contains("main") && !rows[1].contains("14k") && !rows[1].contains("running"), "row 1: {}", rows[1]);
+            assert!(rows[2].contains("Pip (agent-1)") && rows[2].contains("Trim bloat") && rows[2].contains("42k") && rows[2].contains("running"), "row 2: {}", rows[2]);
+            assert!(!rows[2].contains("63k"), "chick should show current context, not cumulative: {}", rows[2]);
+            assert!(!rows[2].contains("working"));
+        });
     }
 }

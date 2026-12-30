@@ -157,8 +157,6 @@ pub enum Action {
     SelectMain,
     /// Stop the main thread's running turn (from the dock).
     StopMain,
-    /// Ctrl+T (or `/agents`): focus dock (legacy action name kept for commands).
-    OpenAgents,
     /// Show one subagent's live view (by activity ID).
     OpenAgent(String),
     /// Stop a subagent's running turn; it stays and can be messaged.
@@ -209,12 +207,8 @@ pub trait Component {
     }
 }
 
-/// A layer drawn over the panes that takes input first while open.
+/// A layer drawn over the transcript area that takes input first while open.
 pub trait Overlay: Component {
-    /// Drawn over the whole screen instead of just the transcript area.
-    fn fullscreen(&self) -> bool {
-        false
-    }
     /// Left click (without dragging) while this overlay is open. Default ignores it.
     fn click(&mut self, _col: u16, _row: u16) -> Outcome {
         Outcome::Ignored
@@ -223,4 +217,37 @@ pub trait Overlay: Component {
     fn scroll(&mut self, _delta: i32) -> bool {
         false
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_cx<R>(session: &Session, run: impl FnOnce(&mut Cx) -> R) -> R {
+    let model = chicken_core::models::ModelInfo::default_model();
+    let gallery = Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
+    let mut cx = Cx {
+        now: Instant::now(),
+        session,
+        settings: Settings {
+            effort: model.default_effort,
+            summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
+            fast: false,
+        },
+        model: &model,
+        gallery: &gallery,
+        graphics: Graphics::Halfblocks,
+        details: false,
+        yolo: false,
+        dock_focused: false,
+        quit_armed: None,
+        quit_confirm: None,
+        toast: None,
+        stash: &[],
+        reduced_motion: true,
+        screen_height: 24,
+        scrolled: false,
+        mouse: true,
+        root: session,
+        diffstat: None,
+        agent: None,
+    };
+    run(&mut cx)
 }

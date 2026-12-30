@@ -295,7 +295,7 @@ mod tests {
         let mut session = Session::new();
         let start = Instant::now();
         session.begin_turn(start);
-        let mut st = Stretch::new(start);
+        let mut st = Stretch::new();
         let mut step = chicken_view::Step::new(None, "bash", start);
         step.command = Some("cargo test -p chicken-view".into());
         step.outcome = Outcome::Running;
@@ -334,7 +334,7 @@ mod tests {
         let mut session = Session::new();
         let start = Instant::now();
         session.begin_turn(start);
-        let mut st = Stretch::new(start);
+        let mut st = Stretch::new();
         for _ in 0..tuning::TROUBLE_STREAK {
             let mut step = chicken_view::Step::new(None, "bash", start);
             step.finish(Outcome::Failed("exit 1".into()), start);

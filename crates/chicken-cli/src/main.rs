@@ -313,24 +313,25 @@ async fn main() -> Result<ExitCode> {
                 handle_ref.settings().effort,
                 handle_ref.yolo(),
             );
+            let empty_new = !engine.has_messages() && !is_resumed;
+            let is_quit = matches!(result, app::Exit::Quit);
             let resume_session = match result {
                 app::Exit::Quit => {
                     if engine.has_messages() && !cli.demo {
                         eprintln!("chicken resume {}", engine.session_id().await);
-                    } else if !is_resumed {
-                        let dir = engine.session_dir().await;
-                        drop(engine);
-                        let _ = std::fs::remove_dir_all(dir);
                     }
-                    return Ok(ExitCode::SUCCESS);
+                    None
                 }
                 app::Exit::NewThread => None,
                 app::Exit::OpenThread(thread) => Some(thread),
             };
-            if !engine.has_messages() && !is_resumed {
+            if empty_new {
                 let dir = engine.session_dir().await;
                 drop(engine);
                 let _ = std::fs::remove_dir_all(dir);
+            }
+            if is_quit {
+                return Ok(ExitCode::SUCCESS);
             }
             is_resumed = resume_session.is_some();
             let fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
@@ -600,24 +601,15 @@ fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
             tokens_after,
             waited_ms,
             ..
-        } => {
-            let after = if tokens_after > 0 {
-                format!("~{}", chicken_view::format::tokens(tokens_after))
-            } else {
-                "fresh".to_owned()
-            };
-            let mut line = format!(
-                "  Context compacted · {} → {after}",
-                chicken_view::format::tokens(tokens_before)
-            );
-            if waited_ms >= 1000 {
-                line.push_str(&format!(
-                    " · waited {}",
-                    chicken_view::format::duration(waited_ms)
-                ));
-            }
-            line
-        }
+        } => format!(
+            "  {}",
+            chicken_view::session::compaction_divider_text(
+                tokens_before,
+                (tokens_after > 0).then_some(tokens_after),
+                false,
+                waited_ms,
+            )
+        ),
         Error { message } => format!("! {message}"),
         _ => return None,
     })

@@ -34,8 +34,6 @@ pub struct Laid {
     pub lines: Vec<Line<'static>>,
     /// (row, column, label, url) of a label to hyperlink.
     pub link: Option<(usize, usize, String, String)>,
-    /// A streak of failures turns the sun red.
-    pub trouble: bool,
     /// Child rows have independent clocks and heartbeats.
     pub volatile: bool,
     /// (row, activity ID) of subagent lines, to open that chick's view on click.
@@ -69,28 +67,17 @@ pub fn layout(
             } else {
                 std::borrow::Cow::Borrowed(text.as_str())
             };
-            let (md_lines, md_images) = markdown::render_with_images(
+            let (md_lines, mut md_images) = markdown::render_with_images(
                 &shown,
                 width.saturating_sub(2),
                 gallery,
                 expanded_images,
                 cx.screen_height,
             );
-            laid.images = md_images
-                .into_iter()
-                .map(|img| ImageBox {
-                    label: img.label,
-                    path: img.path,
-                    tag: img.tag,
-                    block_start: img.block_start,
-                    block_rows: img.block_rows,
-                    row_start: img.row_start,
-                    col_start: img.col_start + 2, // hanging `"● "` / `"  "` indent
-                    cols: img.cols,
-                    rows: img.rows,
-                    ready: img.ready,
-                })
-                .collect();
+            for img in &mut md_images {
+                img.col_start += 2; // hanging `"● "` / `"  "` indent
+            }
+            laid.images = md_images;
             // The answer gets the yolk; words said along the way a quieter dot.
             let dot = match voice {
                 Voice::Answer => accent(),
@@ -100,7 +87,6 @@ pub fn layout(
         }
         Block::Stretch(st) => {
             let s = stretch::layout(st, cx.session, width, expanded);
-            laid.trouble = s.trouble;
             laid.volatile = !s.jobs.is_empty();
             laid.agents = s.agents;
             laid.jobs = s.jobs;
@@ -114,10 +100,7 @@ pub fn layout(
             if !cx.details && detail.is_some() {
                 spans.push(Span::styled(" · ctrl+o", dim()));
             }
-            let mut lines = prefixed("◆ ", "  ", &spans, width);
-            if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                first.style = Style::new().fg(dot);
-            }
+            let mut lines = prefixed("◆ ", "  ", Style::new().fg(dot), &spans, width);
             if cx.details
                 && let Some(report) = detail.as_deref()
                 && !report.trim().is_empty()
@@ -131,15 +114,13 @@ pub fn layout(
         Block::Job { text, failed } => {
             let color = if *failed { theme::failed() } else { dim() };
             let glyph = format!("{} ", chicken_view::tuning::JOB_GLYPH);
-            prefixed(&glyph, "  ", &[Span::styled(text.clone(), color)], width)
-                .into_iter()
-                .map(|mut l| {
-                    if let Some(first) = l.spans.first_mut() {
-                        first.style = Style::new().fg(color);
-                    }
-                    l
-                })
-                .collect()
+            prefixed(
+                &glyph,
+                "  ",
+                Style::new().fg(color),
+                &[Span::styled(text.clone(), color)],
+                width,
+            )
         }
         Block::Message { peer, outgoing, text } => {
             // Hide subagent ↔ main chatter in main's default view; Ctrl+O reveals every message.
@@ -173,11 +154,7 @@ pub fn layout(
                     Span::styled(format!("{peer_name}: "), Style::new().fg(name_color)),
                     Span::styled(text.trim_end().to_owned(), ink()),
                 ];
-                let mut lines = prefixed(arrow, "  ", &spans, width);
-                if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                    first.style = Style::new().fg(arrow_color);
-                }
-                lines
+                prefixed(arrow, "  ", Style::new().fg(arrow_color), &spans, width)
             }
         }
         Block::Note(text, tone) => {
@@ -187,20 +164,24 @@ pub fn layout(
                 Tone::Good => super::theme::green(),
                 Tone::Error => theme::failed(),
             };
-            prefixed("", "", &[Span::styled(text.clone(), color)], width)
+            prefixed("", "", Style::default(), &[Span::styled(text.clone(), color)], width)
         }
         Block::Divider { text, detail } => {
             let dim = Style::new().fg(super::theme::dim());
-            let mut lines = prefixed("── ", "   ", &[Span::styled(text.clone(), dim)], width);
-            if let Some(first) = lines.first_mut().and_then(|l| l.spans.first_mut()) {
-                first.style = Style::new().fg(super::theme::rule());
-            }
+            let mut lines = prefixed(
+                "── ",
+                "   ",
+                Style::new().fg(super::theme::rule()),
+                &[Span::styled(text.clone(), dim)],
+                width,
+            );
             // Ctrl+O: where the thread before it lives.
             if cx.details && !detail.is_empty() {
                 let row = lines.len();
                 lines.extend(prefixed(
                     "   ",
                     "   ",
+                    Style::default(),
                     &[Span::styled(detail.clone(), dim)],
                     width,
                 ));
@@ -214,14 +195,9 @@ pub fn layout(
             let rail = Style::new().fg(rail_color);
             let bg = Style::new().bg(theme::paper());
             let rail_line = |spans: &[Span<'static>]| -> Vec<Line<'static>> {
-                prefixed("▎ ", "▎ ", spans, width)
+                prefixed("▎ ", "▎ ", rail, spans, width)
                     .into_iter()
-                    .map(|mut l| {
-                        if let Some(first) = l.spans.first_mut() {
-                            first.style = rail;
-                        }
-                        l.style(bg)
-                    })
+                    .map(|l| l.style(bg))
                     .collect()
             };
             let mut out = Vec::new();
@@ -311,18 +287,19 @@ fn rewrite_chick_prefix(text: &str) -> String {
 /// A user message or delivered steer: a marker and text on a full-width paper background.
 fn paper(marker: &str, text: &str, width: usize) -> Vec<Line<'static>> {
     let ink = [Span::styled(text.trim_end().to_owned(), ink())];
-    prefixed(marker, "  ", &ink, width)
+    prefixed(marker, "  ", Style::new().fg(muted()), &ink, width)
         .into_iter()
-        .map(|mut line| {
-            if let Some(first) = line.spans.first_mut() {
-                first.style = Style::new().fg(muted());
-            }
-            line.style(Style::new().bg(theme::paper()))
-        })
+        .map(|line| line.style(Style::new().bg(theme::paper())))
         .collect()
 }
 
-fn prefixed(first: &str, rest: &str, spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
+pub(super) fn prefixed(
+    first: &str,
+    rest: &str,
+    prefix_style: Style,
+    spans: &[Span<'static>],
+    width: usize,
+) -> Vec<Line<'static>> {
     let avail = width
         .saturating_sub(unicode_width::UnicodeWidthStr::width(first))
         .max(1);
@@ -330,7 +307,8 @@ fn prefixed(first: &str, rest: &str, spans: &[Span<'static>], width: usize) -> V
         .into_iter()
         .enumerate()
         .map(|(i, row)| {
-            let mut line = vec![Span::raw(if i == 0 { first } else { rest }.to_owned())];
+            let lead = if i == 0 { first } else { rest };
+            let mut line = vec![Span::styled(lead.to_owned(), prefix_style)];
             line.extend(row);
             Line::from(line)
         })
@@ -338,7 +316,11 @@ fn prefixed(first: &str, rest: &str, spans: &[Span<'static>], width: usize) -> V
 }
 
 /// Already-wrapped lines under a marker, indented to match it.
-fn hanging(marker: &str, style: Style, lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+pub(super) fn hanging(
+    marker: &str,
+    style: Style,
+    lines: Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
     let indent = " ".repeat(unicode_width::UnicodeWidthStr::width(marker));
     lines
         .into_iter()
@@ -356,6 +338,63 @@ fn hanging(marker: &str, style: Style, lines: Vec<Line<'static>>) -> Vec<Line<'s
         .collect()
 }
 
+/// Shared inline thumbnail framing for `Block::Image` and assistant Markdown images.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_frame(
+    path: &std::path::Path,
+    label: String,
+    data_base64: Option<&str>,
+    gallery: &Gallery,
+    expanded: bool,
+    screen_height: u16,
+    avail_cols: u16,
+    thumb_cols: u16,
+    thumb_rows: u16,
+    indent: usize,
+    block_start: usize,
+    row_start: usize,
+) -> (Vec<Line<'static>>, Option<ImageBox>) {
+    gallery.request(path, data_base64);
+    let (thumb, note) = match gallery.get(path) {
+        Some(Slot::Ready(t)) => (Some(t), String::new()),
+        Some(Slot::Failed(e)) => (None, format!("can't show image: {e}")),
+        _ => (None, "loading…".into()),
+    };
+    let (cols, rows) = if expanded {
+        (
+            avail_cols.min(110),
+            ((screen_height as usize * 60) / 100).clamp(14, 28) as u16,
+        )
+    } else {
+        (thumb_cols.min(avail_cols), thumb_rows)
+    };
+    if cols < 4 {
+        return (Vec::new(), None);
+    }
+    let tag = gallery.tag(path);
+    let (fit_cols, fit_rows, ready) = match &thumb {
+        Some(t) => {
+            let (c, r) = images::fit(t.width, t.height, cols, rows);
+            (c, r, true)
+        }
+        None => (cols, 1, false),
+    };
+    let frame = images::framed_with(thumb.as_deref(), &note, cols, rows, indent, false);
+    let img_box = ImageBox {
+        label,
+        path: path.to_path_buf(),
+        tag,
+        block_start,
+        block_rows: 1 + frame.len(),
+        row_start,
+        col_start: (indent + 1) as u16,
+        cols: fit_cols,
+        rows: fit_rows,
+        ready,
+    };
+    (frame, Some(img_box))
+}
+
 /// `  └ [Image #N]`, then a framed thumbnail indented under it, plus the interior rect for
 /// Retina Kitty/iTerm2 protocol rendering. Clicking toggles inline expansion.
 fn image(
@@ -365,7 +404,6 @@ fn image(
     expanded: bool,
     screen_height: u16,
 ) -> (Vec<Line<'static>>, Option<ImageBox>) {
-    gallery.request(&img.path, img.data_base64.as_deref());
     let mut lines = vec![Line::from(vec![
         Span::styled("  └ ", muted()),
         Span::styled(img.label.clone(), ink()),
@@ -378,44 +416,21 @@ fn image(
             dim(),
         ),
     ])];
-    let (thumb, note) = match gallery.get(&img.path) {
-        Some(Slot::Ready(t)) => (Some(t), String::new()),
-        Some(Slot::Failed(e)) => (None, format!("can't show image: {e}")),
-        _ => (None, "loading…".into()),
-    };
-    let indent = 4usize;
-    let avail_cols = width.saturating_sub(8) as u16;
-    let (cols, rows) = if expanded {
-        let c = avail_cols.min(110);
-        let r = ((screen_height as usize * 60) / 100).clamp(14, 28) as u16;
-        (c, r)
-    } else {
-        (THUMB_COLS.min(avail_cols), THUMB_ROWS)
-    };
-    let mut img_box = None;
-    if cols >= 4 {
-        let tag = gallery.tag(&img.path);
-        let (fit_cols, fit_rows, ready) = match &thumb {
-            Some(t) => {
-                let (c, r) = images::fit(t.width, t.height, cols, rows);
-                (c, r, true)
-            }
-            None => (cols, 1, false),
-        };
-        lines.extend(images::framed(thumb.as_deref(), &note, cols, rows, indent));
-        img_box = Some(ImageBox {
-            label: img.label.clone(),
-            path: img.path.clone(),
-            tag,
-            block_start: 0,
-            block_rows: lines.len(),
-            row_start: 2,
-            col_start: (indent + 1) as u16,
-            cols: fit_cols,
-            rows: fit_rows,
-            ready,
-        });
-    }
+    let (frame, img_box) = inline_frame(
+        &img.path,
+        img.label.clone(),
+        img.data_base64.as_deref(),
+        gallery,
+        expanded,
+        screen_height,
+        width.saturating_sub(8) as u16,
+        THUMB_COLS,
+        THUMB_ROWS,
+        4,
+        0,
+        2,
+    );
+    lines.extend(frame);
     (lines, img_box)
 }
 
@@ -427,62 +442,35 @@ mod tests {
     #[test]
     fn agent_messages_are_compact_one_liners_in_focus_and_expand_with_details() {
         let session = chicken_view::Session::new();
-        let model = chicken_core::models::ModelInfo::default_model();
-        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
-        let mut cx = Cx {
-            now: std::time::Instant::now(),
-            session: &session,
-            settings: chicken_core::engine::Settings {
-                effort: model.default_effort,
-                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
-                fast: false,
-                tool_mode: chicken_core::profile::ToolMode::Hybrid,
-            },
-            model: &model,
-            gallery: &gallery,
-            graphics: crate::images::Graphics::Halfblocks,
-            details: false,
-            yolo: false,
-            dock_focused: false,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: &[],
-            reduced_motion: true,
-            screen_height: 24,
-            scrolled: false,
-            mouse: true,
-            root: &session,
-            diffstat: None,
-            agent: None,
-        };
-        let long = "My edits are complete across auth, session, wire, and MCP. All 52 tests passed and no further edits are planned.";
-        let incoming = Block::Message { peer: "agent-1".into(), outgoing: false, text: long.into() };
-        let outgoing = Block::Message { peer: "agent-1".into(), outgoing: true, text: long.into() };
+        crate::ui::with_test_cx(&session, |cx| {
+            let long = "My edits are complete across auth, session, wire, and MCP. All 52 tests passed and no further edits are planned.";
+            let incoming = Block::Message { peer: "agent-1".into(), outgoing: false, text: long.into() };
+            let outgoing = Block::Message { peer: "agent-1".into(), outgoing: true, text: long.into() };
 
-        let compact_in = layout(&incoming, false, 48, false, &HashSet::new(), &cx);
-        assert!(compact_in.lines.is_empty(), "hidden in main default view");
+            let compact_in = layout(&incoming, false, 48, false, &HashSet::new(), cx);
+            assert!(compact_in.lines.is_empty(), "hidden in main default view");
 
-        let compact_out = layout(&outgoing, false, 48, false, &HashSet::new(), &cx);
-        assert!(compact_out.lines.is_empty(), "hidden in main default view");
+            let compact_out = layout(&outgoing, false, 48, false, &HashSet::new(), cx);
+            assert!(compact_out.lines.is_empty(), "hidden in main default view");
 
-        let status = Block::Status {
-            text: "agent-1 finished".into(),
-            failed: false,
-            detail: Some("All 41 checks passed.".into()),
-        };
-        let compact_status = layout(&status, false, 48, false, &HashSet::new(), &cx);
-        assert_eq!(compact_status.lines.len(), 1);
-        assert!(compact_status.lines[0].to_string().contains("Pip finished"));
-        assert!(compact_status.lines[0].to_string().contains("ctrl+o"));
+            let status = Block::Status {
+                text: "agent-1 finished".into(),
+                failed: false,
+                detail: Some("All 41 checks passed.".into()),
+            };
+            let compact_status = layout(&status, false, 48, false, &HashSet::new(), cx);
+            assert_eq!(compact_status.lines.len(), 1);
+            assert!(compact_status.lines[0].to_string().contains("Pip finished"));
+            assert!(compact_status.lines[0].to_string().contains("ctrl+o"));
 
-        cx.details = true;
-        let full_in = layout(&incoming, false, 48, true, &HashSet::new(), &cx);
-        assert!(full_in.lines.len() >= 3);
-        assert!(full_in.lines[0].to_string().starts_with("← Pip: "));
+            cx.details = true;
+            let full_in = layout(&incoming, false, 48, true, &HashSet::new(), cx);
+            assert!(full_in.lines.len() >= 3);
+            assert!(full_in.lines[0].to_string().starts_with("← Pip: "));
 
-        let full_status = layout(&status, false, 48, true, &HashSet::new(), &cx);
-        assert!(full_status.lines.len() >= 2);
-        assert!(full_status.lines[1].to_string().contains("All 41 checks passed."));
+            let full_status = layout(&status, false, 48, true, &HashSet::new(), cx);
+            assert!(full_status.lines.len() >= 2);
+            assert!(full_status.lines[1].to_string().contains("All 41 checks passed."));
+        });
     }
 }

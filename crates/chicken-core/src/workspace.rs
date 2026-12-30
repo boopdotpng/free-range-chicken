@@ -6,30 +6,14 @@ pub struct WorkspaceContext {
     pub instruction_files: Vec<(PathBuf, String)>,
 }
 
-/// Strictly project-scoped discovery: walks up from `cwd` to git root (or home boundary).
-pub fn discover_workspace(cwd: &Path) -> WorkspaceContext {
-    discover_workspace_filtered(cwd, true)
-}
-
-/// Like `discover_workspace`, optionally skipping repo-level `AGENTS.md` / `CLAUDE.md` when
-/// the workspace has not been trusted by the user.
+/// Strictly project-scoped discovery: walks up from `cwd` to git root (or home boundary),
+/// optionally skipping repo-level `AGENTS.md` / `CLAUDE.md` when the workspace is not trusted.
 pub fn discover_workspace_filtered(cwd: &Path, load_instructions: bool) -> WorkspaceContext {
-    let home = dirs::home_dir();
-    let mut dirs_chain = Vec::new();
-    let mut cur = Some(cwd.to_path_buf());
-    while let Some(d) = cur {
-        let is_git = d.join(".git").exists();
-        dirs_chain.push(d.clone());
-        if is_git || home.as_deref() == Some(d.as_path()) {
-            break;
-        }
-        cur = d.parent().map(|p| p.to_path_buf());
-    }
+    let dirs_chain = chicken_mcp::project_ancestors(cwd);
     let root = dirs_chain
-        .last()
+        .first()
         .cloned()
         .unwrap_or_else(|| cwd.to_path_buf());
-    dirs_chain.reverse();
 
     let mut instruction_files = Vec::new();
 

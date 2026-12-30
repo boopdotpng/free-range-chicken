@@ -1,14 +1,15 @@
 //! Live `AgentEvent` and `Wakeup` reduction into [`Session`].
 use super::{
-    accumulate, compaction_divider_text, fence_divider, is_image_path, job_row, question_block,
-    step_at, AgentView, Applied, Block, Job, PendingCompaction, Phase, Session, Tone, Voice,
+    compaction_divider_text, fence_divider, job_row, question_block, step_at, AgentView, Applied,
+    Block, Job, PendingCompaction, Phase, Session, Tone, Voice,
 };
 use crate::activity::{self, StepKind};
 use crate::format::{clean, one_line};
 use crate::stretch::{Outcome, Step};
-use chicken_core::engine::{InboxItem, Wakeup};
+use chicken_core::broker::image_mime_for_path;
+use chicken_core::engine::{InboxItem, PARENT_MESSAGE_PREFIX, Wakeup};
 use chicken_core::types::AgentEvent;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 impl Session {
@@ -41,7 +42,7 @@ impl Session {
                 }
             }
             TextDelta { delta, phase } => {
-                self.count(delta.len(), now);
+                self.note_stream(now);
                 self.voice = Voice::from_phase(phase.as_deref());
                 if let Some(chunk) = self.text_chunks.push(delta, now) {
                     self.append_text(&chunk, now);
@@ -62,25 +63,19 @@ impl Session {
                     self.push(Block::Assistant(clean(full), self.voice), true);
                 }
             }
-            // Reasoning summaries aren't shown; they only feed the live token estimate.
-            ReasoningSummaryDelta { delta, .. } => self.count(delta.len(), now),
+            ReasoningSummaryDelta { .. } => self.note_stream(now),
             ReasoningSummaryDone { .. } => {}
             ToolInputDelta { call_id, delta } => {
-                self.count(delta.len(), now);
+                self.note_stream(now);
                 if let Some(args) = self.message_args.get_mut(call_id) {
                     args.push_str(delta);
                 }
                 let Some(&at) = self.calls.get(call_id) else { return };
                 let step = step_at(&mut self.items, at);
-                step.written += delta.len();
-                // Don't keep parsing the same first kilobyte throughout a long edit.
+                // Don't keep parsing the same first kilobyte throughout a long call.
                 if let Some(buf) = self.call_args.get_mut(call_id).filter(|s| s.len() < 1024) {
                     buf.push_str(&delta[..delta.ceil_char_boundary(1024 - buf.len())]);
-                    // After the first edit header, PatchCounter follows the latest file.
-                    if (step.base != StepKind::Edit || step.preview_target.is_none())
-                        && let Some((kind, target)) = activity::peek_input(&step.tool, buf)
-                    {
-                        step.base = kind.unwrap_or(step.base);
+                    if let Some(target) = activity::peek_input(&step.tool, buf) {
                         step.preview_target = Some(target);
                     }
                 }
@@ -102,7 +97,9 @@ impl Session {
                 if name == "message" {
                     self.message_args.insert(call_id.clone(), String::new());
                 }
-                self.call_args.insert(call_id.clone(), String::new());
+                if activity::peeks_input(name) {
+                    self.call_args.insert(call_id.clone(), String::new());
+                }
                 let at = self.add_step(Step::new(Some(call_id.clone()), name, now));
                 self.calls.insert(call_id.clone(), at);
                 if name == "code" {
@@ -158,9 +155,7 @@ impl Session {
                         step.diffstat = Some((pa + a, pd + d));
                     }
                 }
-                if nested {
-                    step.failed_ops += usize::from(!ok);
-                } else {
+                if !nested {
                     let outcome = if *ok {
                         Outcome::Ok
                     } else {
@@ -254,11 +249,7 @@ impl Session {
                 usage,
                 cache_drop_warning,
             } => {
-                if let Some(turn) = &mut self.turn {
-                    turn.tokens += usage.output_tokens;
-                    turn.streamed_bytes = 0;
-                }
-                accumulate(&mut self.total_usage, usage);
+                self.total_usage.add_usage(usage);
                 self.usage_calls += 1;
                 self.speed.record(usage);
                 self.usage = Some(usage.clone());
@@ -281,14 +272,9 @@ impl Session {
                     self.note(format!("↳ {warning}"), Tone::Accent);
                 }
             }
-            SettingsApplied {
-                effort,
-                summary_mode,
-                fast,
-            } => {
+            SettingsApplied { effort, fast, .. } => {
                 self.applied = Some(Applied {
                     effort: *effort,
-                    summary_mode: *summary_mode,
                     fast: *fast,
                 });
             }
@@ -373,10 +359,10 @@ impl Session {
                 self.close_stretch(now);
                 // The parent's `message` reached this subagent mid-turn: the same message the
                 // parent's call already showed here, if it was a direct call.
-                if text.starts_with(PARENT_PREFIX) {
-                    let sep = format!("\n\n{PARENT_PREFIX}");
+                if text.starts_with(PARENT_MESSAGE_PREFIX) {
+                    let sep = format!("\n\n{PARENT_MESSAGE_PREFIX}");
                     for part in text.split(&sep) {
-                        let said = clean(part.strip_prefix(PARENT_PREFIX).unwrap_or(part));
+                        let said = clean(part.strip_prefix(PARENT_MESSAGE_PREFIX).unwrap_or(part));
                         if !said.is_empty() && !self.has_recent_message("parent", false, &said) {
                             self.push(
                                 Block::Message {
@@ -413,7 +399,7 @@ impl Session {
                 );
                 self.note(text, Tone::Accent);
             }
-            CompactionStarted { background } => self.compacting = *background,
+            CompactionStarted { .. } => {}
             Compacted {
                 prev_transcript_path,
                 waited_ms,
@@ -421,7 +407,6 @@ impl Session {
                 tokens_after,
                 ..
             } => {
-                self.compacting = false;
                 self.context_full = false;
                 self.usage = None;
                 self.end_prose(now);
@@ -519,11 +504,9 @@ impl Session {
     ) {
         if kind == StepKind::Agent {
             let task = target.as_deref().unwrap_or("");
-            let agent = self
-                .agents
+            self.agents
                 .entry(activity_id.to_owned())
                 .or_insert_with(|| AgentView::new(activity_id, task));
-            agent.from_code = from_code_mode;
         }
         let owner = call_id.as_ref().and_then(|c| self.calls.get(c)).copied();
         let program = owner.or(self.code_steps.front().copied().filter(|_| from_code_mode));
@@ -571,7 +554,7 @@ impl Session {
             if !norm.is_empty() && !matches!(norm.as_str(), "." | "..") {
                 step.paths.push(norm);
             }
-            if is_image_path(raw) {
+            if image_mime_for_path(Path::new(raw)).is_some() {
                 step.image_path = Some(PathBuf::from(raw));
             }
         }
@@ -835,9 +818,6 @@ impl Session {
         }
     }
 }
-
-/// How the engine signs a parent's message to a subagent.
-const PARENT_PREFIX: &str = "[message from parent]: ";
 
 /// `to` and `text` of a `message` call's JSON arguments.
 fn parse_message(args: &str) -> Option<(String, String)> {

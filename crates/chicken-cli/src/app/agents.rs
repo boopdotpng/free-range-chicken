@@ -17,7 +17,7 @@ impl App {
     pub(super) fn agent_action(&mut self, action: Action) -> Next {
         self.dirty = true;
         match action {
-            Action::FocusDock | Action::OpenAgents => {
+            Action::FocusDock => {
                 if !matches!(self.focus(), Focus::Composer | Focus::Dock) {
                     return Next::Stay;
                 }

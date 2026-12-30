@@ -31,9 +31,6 @@ enum ReplCmd {
         call_id: Option<String>,
         reply: oneshot::Sender<Result<ReplOutcome>>,
     },
-    Reset {
-        reply: oneshot::Sender<()>,
-    },
 }
 
 /// Persistent QuickJS Code Mode runtime on its own thread. Top-level bindings persist across
@@ -63,42 +60,35 @@ impl CodeRepl {
                     let mut state = None;
 
                     while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            ReplCmd::Reset { reply } => {
-                                state = None;
-                                let _ = reply.send(());
-                            }
-                            ReplCmd::Eval {
-                                code,
-                                generation,
-                                call_id,
-                                reply,
-                            } => {
-                                if state.is_none() {
-                                    match init_js_env(broker.clone()).await {
-                                        Ok(env) => state = Some(env),
-                                        Err(err) => {
-                                            let _ = reply.send(Err(err));
-                                            continue;
-                                        }
-                                    }
+                        let ReplCmd::Eval {
+                            code,
+                            generation,
+                            call_id,
+                            reply,
+                        } = cmd;
+                        if state.is_none() {
+                            match init_js_env(broker.clone()).await {
+                                Ok(env) => state = Some(env),
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                    continue;
                                 }
-                                let eval = eval_in_env(
-                                    state.as_ref().unwrap(),
-                                    &broker,
-                                    &code,
-                                    generation,
-                                );
-                                let (outcome, forced) = match call_id {
-                                    Some(id) => crate::broker::CALL_ID.scope(id, eval).await,
-                                    None => eval.await,
-                                };
-                                if forced {
-                                    state = None;
-                                }
-                                let _ = reply.send(Ok(outcome));
                             }
                         }
+                        let eval = eval_in_env(
+                            state.as_ref().unwrap(),
+                            &broker,
+                            &code,
+                            generation,
+                        );
+                        let (outcome, forced) = match call_id {
+                            Some(id) => crate::broker::CALL_ID.scope(id, eval).await,
+                            None => eval.await,
+                        };
+                        if forced {
+                            state = None;
+                        }
+                        let _ = reply.send(Ok(outcome));
                     }
                 });
             })
@@ -111,16 +101,6 @@ impl CodeRepl {
     /// further tool calls from this script fail, and interrupts pure JS execution.
     pub fn interrupt(&self) {
         self.broker.cancel_foreground();
-    }
-
-    pub async fn reset(&self) {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.cmd_tx.send(ReplCmd::Reset { reply: tx });
-        let _ = rx.await;
-    }
-
-    pub async fn eval(&self, code: String) -> Result<ReplOutcome> {
-        self.eval_at(code, self.broker.cancel_gen()).await
     }
 
     pub(crate) async fn eval_at(&self, code: String, generation: u64) -> Result<ReplOutcome> {
@@ -305,14 +285,8 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                 Ok(serde_json::json!({ "id": id, "status": "asked" }).to_string())
             });
             bind!("loop", |env, req| {
-                let val = parse_json(&req);
-                let req = crate::broker::LoopRequest {
-                    action: val["action"].as_str().unwrap_or("").to_owned(),
-                    interval: val["interval"].as_str().map(String::from),
-                    prompt: val["prompt"].as_str().map(String::from),
-                    max_runs: val["max_runs"].as_u64(),
-                    id: val["id"].as_str().map(String::from),
-                };
+                let req: crate::broker::LoopRequest =
+                    serde_json::from_value(parse_json(&req)).unwrap_or_default();
                 Ok(env.broker.loop_control(req).await?.to_string())
             });
             bind!("show", |env, path| {
@@ -867,17 +841,9 @@ async fn eval_in_env(
         }
     };
 
-    let output = if raw_output.len() > REPL_OUTPUT_CLIP_BYTES {
-        let log_path = broker.session.lock().await.save_log("code", &raw_output);
-        format!(
-            "{}\n[full output ({} bytes) saved to {}]",
-            head_tail_clip(&raw_output, REPL_OUTPUT_CLIP_BYTES),
-            raw_output.len(),
-            log_path.display()
-        )
-    } else {
-        raw_output
-    };
+    let output = broker
+        .clip_and_log("code", raw_output, REPL_OUTPUT_CLIP_BYTES)
+        .await;
 
     let _ = broker.events_tx.send(AgentEvent::CodeBlockExecuted {
         call_id: crate::broker::current_call_id(),

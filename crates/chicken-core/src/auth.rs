@@ -32,9 +32,6 @@ pub struct StoredAuth {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
-    /// True if borrowed read-only from ~/.codex/auth.json (never rotate its refresh token).
-    #[serde(default, skip_serializing)]
-    pub borrowed_from_codex: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +39,15 @@ pub struct AuthCredentials {
     pub access_token: String,
     pub account_id: String,
     pub plan_type: Option<String>,
+}
+
+impl AuthCredentials {
+    /// Attach standard Codex ChatGPT-OAuth headers (`Authorization`, `ChatGPT-Account-Id`, `originator`).
+    pub fn apply_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Authorization", format!("Bearer {}", self.access_token))
+            .header("ChatGPT-Account-Id", &self.account_id)
+            .header("originator", ORIGINATOR)
+    }
 }
 
 pub fn chicken_home() -> PathBuf {
@@ -227,7 +233,6 @@ fn store_tokens(
         account_id,
         expires_at,
         updated_at: Some(Utc::now()),
-        borrowed_from_codex: false,
     };
     write_auth_atomic(path, &updated)?;
     Ok(updated)

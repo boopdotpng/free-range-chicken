@@ -10,6 +10,12 @@ use unicode_width::UnicodeWidthStr;
 const CHIP_BASE: u32 = 0xF0000;
 const CHIP_LIMIT: u32 = 0xFFFFD;
 
+/// Private-use marker character representing chip index `idx` inside a draft string.
+pub fn chip_marker(idx: usize) -> Option<char> {
+    let code = CHIP_BASE.checked_add(idx as u32)?;
+    (code <= CHIP_LIMIT).then(|| char::from_u32(code)).flatten()
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageChip {
     /// Number shown to the user and the model, counting images in this conversation.
@@ -40,10 +46,7 @@ impl AudioChip {
 }
 
 /// `m:ss` for recording timers and audio chips.
-pub fn clock(ms: u64) -> String {
-    let secs = ms / 1000;
-    format!("{}:{:02}", secs / 60, secs % 60)
-}
+pub use chicken_core::types::format_clock as clock;
 
 /// A large pasted text block folded into a single compact chip in the composer, expanded back
 /// to its full contents when submitted to the model.
@@ -115,7 +118,7 @@ fn word_len<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
     bytes
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Draft {
     pub text: String,
     pub cursor: usize,
@@ -190,6 +193,11 @@ impl Draft {
     /// Alt+Delete / Alt+D.
     pub fn delete_word_forward(&mut self) {
         self.delete_range(self.cursor, self.word_right());
+    }
+
+    /// Ctrl+U: delete from start of draft to cursor.
+    pub fn kill_to_start(&mut self) {
+        self.delete_range(0, self.cursor);
     }
 
     pub fn invalidate(&mut self, at: usize) {

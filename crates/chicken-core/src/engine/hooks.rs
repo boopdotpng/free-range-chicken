@@ -1,80 +1,95 @@
-//! `EngineHooks` implementation: subagents, `message`, `wait`, `ask`, and `loop`.
+//! Engine-side `ToolBroker` operations: subagents, `message`, `wait`, `ask`, and `loop`.
 use super::agents::{AgentActor, AgentEntry, run_agent};
-use super::{Engine, EngineOptions, InboxItem, ParentChannel, Shared};
-use crate::broker::{
-    AskRequest, EngineHooks, JobNotification, JobTable, LoopRequest, SubagentReport,
-    SubagentRequest, WaitRequest,
-};
+use super::{Engine, EngineOptions, InboxItem, PARENT_MESSAGE_PREFIX, ParentChannel, Shared};
+use crate::broker::{LoopRequest, SubagentReport, ToolBroker, truncate_one_line, truncate_preview};
 use crate::loops::{format_interval, parse_interval};
 use crate::profile;
-use crate::security::FenceMode;
 use crate::session::ParentLink;
 use crate::types::{
-    AgentEvent, QuestionAnswer, QuestionResponse, ReasoningEffort, ReasoningSummaryMode,
+    ActivityCategory, AgentEvent, QuestionAnswer, QuestionResponse, QuestionSpec, ReasoningEffort,
+    ReasoningSummaryMode,
 };
 use crate::wire::ModelClient;
 use anyhow::{Result, anyhow, bail};
-use chicken_mcp::McpManager;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-// ---------------------------------------------------------------------------------------------
-// Subagents and wait
-
-pub(super) struct Hooks {
+/// Engine-only state attached once to [`ToolBroker`] after construction.
+pub(crate) struct EngineCtx {
     pub(super) shared: Weak<Shared>,
     pub(super) model: Arc<dyn ModelClient>,
-    pub(super) cwd: PathBuf,
-    pub(super) home: PathBuf,
-    pub(super) mcp: Arc<McpManager>,
     pub(super) http: reqwest::Client,
     pub(super) depth: u32,
     pub(super) self_name: String,
-    pub(super) events_tx: mpsc::UnboundedSender<AgentEvent>,
-    pub(super) job_tx: mpsc::UnboundedSender<JobNotification>,
-    pub(super) job_table: Arc<JobTable>,
     pub(super) parent_channel: Option<ParentChannel>,
-    pub(super) fence: Arc<std::sync::Mutex<FenceMode>>,
     pub(super) trust_workspace: bool,
 }
 
-impl Hooks {
+impl EngineCtx {
     fn shared(&self) -> Result<Arc<Shared>> {
         self.shared.upgrade().ok_or_else(|| anyhow!("engine is gone"))
     }
 }
 
-#[async_trait::async_trait]
-impl EngineHooks for Hooks {
-    async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport> {
-        let SubagentRequest {
-            prompt,
-            fork,
-            effort,
-            background,
-            activity_id,
-            cancelled,
-            ..
-        } = req;
-        if self.depth >= profile::MAX_SUBAGENT_DEPTH {
+impl ToolBroker {
+    pub async fn run_subagent(
+        &self,
+        prompt: String,
+        fork: Option<bool>,
+        effort: Option<String>,
+        background: bool,
+        from_code_mode: bool,
+    ) -> Result<SubagentReport> {
+        let short = truncate_one_line(&prompt, 60);
+        let activity = self.emit_start(
+            ActivityCategory::Agent,
+            "Subagent",
+            Some(short.clone()),
+            from_code_mode,
+        );
+        self.stats.subagents.fetch_add(1, Ordering::SeqCst);
+        let res = self
+            .run_subagent_inner(prompt, fork, effort, background, activity.id.clone())
+            .await;
+        match &res {
+            Ok(out) => activity.finish(
+                format!("Subagent done: {short}"),
+                truncate_preview(&out.text, 600),
+                true,
+            ),
+            Err(e) => activity.finish(format!("Subagent failed: {short}"), e.to_string(), false),
+        }
+        res
+    }
+
+    fn run_subagent_inner<'a>(
+        &'a self,
+        prompt: String,
+        fork: Option<bool>,
+        effort: Option<String>,
+        background: bool,
+        activity_id: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SubagentReport>> + Send + 'a>> {
+        Box::pin(async move {
+        let ctx = self.engine_ctx("subagent")?;
+        if ctx.depth >= profile::MAX_SUBAGENT_DEPTH {
             bail!(
                 "subagents can only be nested {} levels deep",
                 profile::MAX_SUBAGENT_DEPTH
             );
         }
-        let shared = self
+        let shared = ctx
             .shared
             .upgrade()
             .ok_or_else(|| anyhow!("parent engine is gone"))?;
         let settings = *shared.settings.lock().unwrap();
         let fork = fork.unwrap_or(true);
 
-        let mut opts = EngineOptions::new(self.cwd.clone(), self.model.fork());
-        opts.home = self.home.clone();
+        let mut opts = EngineOptions::new(self.cwd.clone(), ctx.model.fork());
+        opts.home = self.chicken_home.clone();
         opts.effort = effort
             .as_deref()
             .and_then(ReasoningEffort::from_str_loose)
@@ -82,20 +97,16 @@ impl EngineHooks for Hooks {
         opts.summary_mode = ReasoningSummaryMode::Off;
         opts.fast = settings.fast;
         opts.model_info = shared.model.lock().unwrap().clone();
-        opts.tool_mode = settings.tool_mode;
         opts.mcp = Some(self.mcp.clone());
-        opts.http = self.http.clone();
-        opts.depth = self.depth + 1;
+        opts.http = ctx.http.clone();
+        opts.depth = ctx.depth + 1;
         opts.job_table = Some(self.job_table.clone());
         opts.fence = *self.fence.lock().unwrap();
         opts.shared_fence = Some(self.fence.clone());
-        opts.trust_workspace = self.trust_workspace;
+        opts.trust_workspace = ctx.trust_workspace;
         let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
-        // The prompt goes in verbatim; `<agent>` identity facts are appended in `Engine::new`
-        // right after any inherited prefix so forked subagents keep KV prefix caching.
         if fork {
             opts.initial_history = Some(shared.history_snapshot.lock().unwrap().clone());
-            // Same cache key as the parent so the shared prefix hits the warm KV cache.
             opts.prompt_cache_key = Some(shared.session_id.lock().unwrap().clone());
         }
 
@@ -103,7 +114,7 @@ impl EngineHooks for Hooks {
         let parent_channel = ParentChannel {
             inbox: shared.inbox_tx.clone(),
             from: name.clone(),
-            parent_name: self.self_name.clone(),
+            parent_name: ctx.self_name.clone(),
             inbox_seq: shared.inbox_seq.clone(),
             agent_inbox_seq: agent_inbox_seq.clone(),
             wake_notify: shared.wake_notify.clone(),
@@ -121,7 +132,6 @@ impl EngineHooks for Hooks {
             prompt: prompt.clone(),
             name: name.clone(),
         });
-        // The child's timeline appears under the parent's activity row.
         let parent_events = self.events_tx.clone();
         let fwd_id = activity_id.clone();
         tokio::spawn(async move {
@@ -141,7 +151,7 @@ impl EngineHooks for Hooks {
         let pending_mail = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         shared.agents.lock().unwrap().insert(
-            activity_id.clone(),
+            activity_id,
             AgentEntry {
                 name: name.clone(),
                 handle: child_handle.clone(),
@@ -163,7 +173,7 @@ impl EngineHooks for Hooks {
             pending_mail,
             stopped,
             parent_channel,
-            parent_jobs: self.job_tx.clone(),
+            parent_jobs: self.job_done_tx.clone(),
             task: prompt,
         }));
         drop(shared);
@@ -175,56 +185,96 @@ impl EngineHooks for Hooks {
                 transcript,
             });
         }
+        let gen0 = self.cancel_gen();
         tokio::pin!(first_rx);
         let first = tokio::select! {
             r = &mut first_rx => r,
-            _ = cancelled => {
+            _ = self.cancelled_since(gen0) => {
                 // Let the child stop its own stream, processes and JS, and close its history.
                 child_handle.cancel();
                 first_rx.await
             }
         };
         first.map_err(|_| anyhow!("the subagent ended unexpectedly"))?
+        })
     }
 
-    async fn send_message(&self, to: &str, text: String) -> Result<String> {
-        if to == "parent" {
-            let Some(parent) = &self.parent_channel else {
-                bail!("there is no parent: this is the top-level agent");
-            };
-            parent
-                .send(InboxItem::Message {
-                    from: parent.from.clone(),
-                    text: text.clone(),
-                })
-                .map_err(|_| anyhow!("the parent is gone"))?;
-        } else {
-            let shared = self.shared()?;
-            let agents = shared.agents.lock().unwrap();
-            let Some(agent) = agents.values().find(|a| a.name == to) else {
-                let mut names: Vec<_> = agents.values().map(|a| a.name.as_str()).collect();
-                names.sort();
-                bail!(
-                    "no subagent named {to:?}; yours: {}",
-                    if names.is_empty() { "none".into() } else { names.join(", ") }
-                );
-            };
-            if !agent.deliver(format!("[message from parent]: {text}"), true) {
-                bail!("the subagent is gone");
+    pub async fn send_message(
+        &self,
+        to: &str,
+        text: String,
+        from_code_mode: bool,
+    ) -> Result<String> {
+        let activity = self.emit_start(
+            ActivityCategory::Agent,
+            "Message",
+            Some(to.to_string()),
+            from_code_mode,
+        );
+        let res = async {
+            let ctx = self.engine_ctx("message")?;
+            if to == "parent" {
+                let Some(parent) = &ctx.parent_channel else {
+                    bail!("there is no parent: this is the top-level agent");
+                };
+                parent
+                    .send(InboxItem::Message {
+                        from: parent.from.clone(),
+                        text: text.clone(),
+                    })
+                    .map_err(|_| anyhow!("the parent is gone"))?;
+            } else {
+                let shared = ctx.shared()?;
+                let agents = shared.agents.lock().unwrap();
+                let Some(agent) = agents.values().find(|a| a.name == to) else {
+                    let mut names: Vec<_> = agents.values().map(|a| a.name.as_str()).collect();
+                    names.sort();
+                    bail!(
+                        "no subagent named {to:?}; yours: {}",
+                        if names.is_empty() { "none".into() } else { names.join(", ") }
+                    );
+                };
+                if !agent.deliver(format!("{PARENT_MESSAGE_PREFIX}{text}"), true) {
+                    bail!("the subagent is gone");
+                }
             }
+            let _ = self.events_tx.send(AgentEvent::MessageSent { to: to.to_owned(), text });
+            Ok(format!("Sent to {to}."))
         }
-        let _ = self.events_tx.send(AgentEvent::MessageSent { to: to.to_owned(), text });
-        Ok(format!("Sent to {to}."))
+        .await;
+        activity.report(format!("Messaged {to}"), res)
     }
 
-    async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value> {
-        let WaitRequest {
-            job,
-            agent,
-            timeout_ms,
-            mut cancelled,
-        } = req;
-        let shared = self.shared()?;
+    pub async fn wait_for(
+        &self,
+        job: Option<String>,
+        agent: Option<String>,
+        timeout_ms: Option<u64>,
+        from_code_mode: bool,
+    ) -> Result<Value> {
+        let target = job
+            .clone()
+            .or_else(|| agent.clone())
+            .unwrap_or_else(|| "background work".into());
+        let activity = self.emit_start(
+            ActivityCategory::Jobs,
+            "Waiting",
+            Some(target.clone()),
+            from_code_mode,
+        );
+        let gen0 = self.cancel_gen();
+        let res = self.wait_for_inner(job, agent, timeout_ms, gen0).await;
+        activity.report(format!("Waited for {target}"), res)
+    }
+
+    async fn wait_for_inner(
+        &self,
+        job: Option<String>,
+        agent: Option<String>,
+        timeout_ms: Option<u64>,
+        gen0: u64,
+    ) -> Result<Value> {
+        let shared = self.engine_ctx("wait")?.shared()?;
         let start_inbox = shared.inbox_seq.load(Ordering::SeqCst);
         let start_question = shared.question_done_seq.load(Ordering::SeqCst);
         let start_target_inbox = agent.as_ref().and_then(|name| {
@@ -236,15 +286,17 @@ impl EngineHooks for Hooks {
                 .find(|a| a.name == *name)
                 .map(|a| a.inbox_seq.load(Ordering::SeqCst))
         });
-        // A specific target may have finished already. Only an untargeted wait
-        // snapshots all active jobs/agents and listens for question answers.
         let untargeted = job.is_none() && agent.is_none();
         let (watched_jobs, watched_agents) = match (job, agent) {
             (Some(id), _) => (vec![id], Vec::new()),
             (_, Some(name)) => (Vec::new(), vec![name]),
             _ => (
                 self.job_table.running_job_ids().await,
-                shared.agents.lock().unwrap().values()
+                shared
+                    .agents
+                    .lock()
+                    .unwrap()
+                    .values()
                     .filter(|a| a.active.load(Ordering::SeqCst))
                     .map(|a| a.name.clone())
                     .collect(),
@@ -252,9 +304,10 @@ impl EngineHooks for Hooks {
         };
         let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
         let job_notify = self.job_table.notify();
+        let cancelled = self.cancelled_since(gen0);
+        tokio::pin!(cancelled);
 
         loop {
-            // Register waiters before checking conditions so no concurrent completion can be missed.
             let wake_fut = shared.wake_notify.notified();
             let job_fut = job_notify.notified();
             tokio::pin!(wake_fut, job_fut);
@@ -327,10 +380,10 @@ impl EngineHooks for Hooks {
         }
     }
 
-    async fn ask_user(&self, req: AskRequest) -> Result<String> {
-        let AskRequest { questions } = req;
-        let shared = self.shared()?;
-        if self.depth > 0 {
+    pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<String> {
+        let ctx = self.engine_ctx("question")?;
+        let shared = ctx.shared()?;
+        if ctx.depth > 0 {
             bail!("subagents cannot ask the user directly; report your question to the parent instead");
         }
         if !shared.has_question_ui.load(Ordering::SeqCst) {
@@ -360,7 +413,6 @@ impl EngineHooks for Hooks {
             let (mut response, wake) = tokio::select! {
                 res = rx => match res {
                     Ok(resp) => (resp, true),
-                    // Dropped by `handle.cancel()` or engine shutdown: close UI without waking.
                     Err(_) => (unanswered(false), false),
                 },
                 _ = tokio::time::sleep(timeout) => {
@@ -372,12 +424,15 @@ impl EngineHooks for Hooks {
                 }
             };
             if response.answers.is_empty() {
-                response.answers = questions.into_iter().map(|q| QuestionAnswer {
-                    question: q.question,
-                    header: q.header,
-                    selected: Vec::new(),
-                    other: None,
-                }).collect();
+                response.answers = questions
+                    .into_iter()
+                    .map(|q| QuestionAnswer {
+                        question: q.question,
+                        header: q.header,
+                        selected: Vec::new(),
+                        other: None,
+                    })
+                    .collect();
             }
             if !wake {
                 let _ = events_tx.send(AgentEvent::QuestionAnswered { id: watch_id, response });
@@ -401,9 +456,10 @@ impl EngineHooks for Hooks {
         Ok(id)
     }
 
-    async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
-        let shared = self.shared()?;
-        if self.depth > 0 {
+    pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
+        let ctx = self.engine_ctx("loop")?;
+        let shared = ctx.shared()?;
+        if ctx.depth > 0 {
             bail!("loops belong to the main thread; ask the parent to schedule recurring wakeups");
         }
         let action = req.action.trim().to_ascii_lowercase();

@@ -44,6 +44,18 @@ pub struct ProtectedEntry {
     pub is_file: bool,
 }
 
+impl ProtectedEntry {
+    /// Raw path plus its canonical target (deduplicated when identical).
+    fn paths(&self) -> Vec<PathBuf> {
+        let canon = resolve_canonical(&self.path);
+        if canon == self.path {
+            vec![self.path.clone()]
+        } else {
+            vec![self.path.clone(), canon]
+        }
+    }
+}
+
 /// Sensitive user paths blocked for both read and write in `FenceMode::Standard`.
 /// Shells can read `.ssh` for Git and OpenSSH; native tools still block the whole directory.
 /// Deliberately leaves `$TMPDIR`, workspaces, toolchains, `~/.zshrc`, `.git/hooks`, and
@@ -186,10 +198,10 @@ impl ProtectedMatcher {
         };
         let mut protected = Vec::new();
         for entry in protected_entries(&home, chicken_home) {
-            let canon = resolve_canonical(&entry.path);
-            protected.push(entry.path);
-            if !protected.contains(&canon) {
-                protected.push(canon);
+            for p in entry.paths() {
+                if !protected.contains(&p) {
+                    protected.push(p);
+                }
             }
         }
         let root_canon = resolve_canonical(root);
@@ -239,18 +251,10 @@ pub fn is_protected_path(path: &Path, chicken_home: &Path, mode: FenceMode) -> b
 
 pub fn is_protected_path_with_home(path: &Path, home: &Path, chicken_home: &Path) -> bool {
     let target = resolve_canonical(path);
-    for entry in protected_entries(home, chicken_home) {
-        let protected_raw = &entry.path;
-        let protected_canon = resolve_canonical(protected_raw);
-        if target == *protected_raw
-            || target.starts_with(protected_raw)
-            || target == protected_canon
-            || target.starts_with(&protected_canon)
-        {
-            return true;
-        }
-    }
-    false
+    protected_entries(home, chicken_home)
+        .iter()
+        .flat_map(ProtectedEntry::paths)
+        .any(|p| target == p || target.starts_with(&p))
 }
 
 /// Enforce the protected-path boundary for native `broker.rs` file operations.
@@ -347,13 +351,8 @@ pub fn seatbelt_profile(home: &Path, chicken_home: &Path) -> String {
     let mut rules = Vec::new();
     let ssh = home.join(".ssh");
     for entry in protected_entries(home, chicken_home) {
-        let mut variants = vec![entry.path.clone()];
-        let canon = resolve_canonical(&entry.path);
-        if canon != entry.path {
-            variants.push(canon);
-        }
         let op = if entry.is_file { "literal" } else { "subpath" };
-        for p in variants {
+        for p in entry.paths() {
             if let Some(s) = p.to_str() {
                 let filter = format!("({op} \"{}\")", sbpl_escape(s));
                 if entry.path == ssh {
@@ -410,12 +409,7 @@ pub fn bwrap_args(home: &Path, chicken_home: &Path) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let ssh = home.join(".ssh");
     for entry in protected_entries(home, chicken_home) {
-        let mut variants = vec![entry.path.clone()];
-        let canon = resolve_canonical(&entry.path);
-        if canon != entry.path {
-            variants.push(canon);
-        }
-        for p in variants {
+        for p in entry.paths() {
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -470,43 +464,21 @@ impl WorkspaceTrustManifest {
 /// Inspect repo-scoped `.mcp.json`, `.codex/config.toml` (MCP section), `AGENTS.md`, and
 /// `CLAUDE.md` from `cwd` up to git root (or home), producing a deterministic SHA-256 fingerprint.
 pub fn inspect_workspace_trust(cwd: &Path) -> WorkspaceTrustManifest {
-    let home = dirs::home_dir();
-    let mut dirs_chain = Vec::new();
-    let mut cur = Some(cwd.to_path_buf());
-    while let Some(d) = cur {
-        let is_git = d.join(".git").exists();
-        dirs_chain.push(d.clone());
-        if is_git || home.as_deref() == Some(d.as_path()) {
-            break;
-        }
-        cur = d.parent().map(|p| p.to_path_buf());
-    }
-    let root = dirs_chain
-        .last()
-        .cloned()
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let root = resolve_canonical(&root);
-    dirs_chain.reverse();
+    let dirs_chain = chicken_mcp::project_ancestors(cwd);
+    let workspace = crate::workspace::discover_workspace_filtered(cwd, true);
+    let root = resolve_canonical(&workspace.root);
 
     let mut hasher = Sha256::new();
     let mut instruction_files = Vec::new();
-
+    for (p, txt) in workspace.instruction_files {
+        hasher.update(b"instr:");
+        hasher.update(p.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(txt.as_bytes());
+        hasher.update(b"\0");
+        instruction_files.push(p);
+    }
     for d in &dirs_chain {
-        for fname in ["AGENTS.md", "CLAUDE.md"] {
-            let p = d.join(fname);
-            if let Ok(txt) = std::fs::read_to_string(&p) {
-                let trimmed = txt.trim();
-                if trimmed.is_empty() || trimmed == "@AGENTS.md" {
-                    continue;
-                }
-                hasher.update(b"instr:");
-                hasher.update(p.to_string_lossy().as_bytes());
-                hasher.update(b"\0");
-                hasher.update(txt.as_bytes());
-                hasher.update(b"\0");
-                instruction_files.push(p);
-            }
-        }
         for rel in [".mcp.json", ".codex/config.toml"] {
             let p = d.join(rel);
             if let Ok(raw) = std::fs::read(&p) {

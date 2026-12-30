@@ -1,5 +1,5 @@
 //! Background job table, lifecycle tracking, handover, and `jobs` control tool.
-use super::{ToolBroker, truncate_one_line};
+use super::ToolBroker;
 use super::bash::{clip_shell_output, pipe_text};
 use crate::types::ActivityCategory;
 use anyhow::{Result, anyhow, bail};
@@ -34,7 +34,7 @@ pub(super) struct LiveJob {
     pub(super) stdin: Mutex<Option<ChildStdin>>,
     pub(super) stdout_buf: PipeBuffer,
     pub(super) stderr_buf: PipeBuffer,
-    pub(super) done: Mutex<JobExit>,
+    pub(super) done: std::sync::Mutex<JobExit>,
     pub(super) kill_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Who hears about completion: the engine that started the job, or whoever adopted it.
     /// Held while sending so a handover can't lose a notification.
@@ -42,8 +42,12 @@ pub(super) struct LiveJob {
 }
 
 impl LiveJob {
-    async fn status(&self) -> (bool, Option<i32>, u64) {
-        match *self.done.lock().await {
+    fn is_running(&self) -> bool {
+        self.done.lock().unwrap().is_none()
+    }
+
+    fn status(&self) -> (bool, Option<i32>, u64) {
+        match *self.done.lock().unwrap() {
             Some((exit, dur)) => (false, exit, dur),
             None => (true, None, self.started.elapsed().as_millis() as u64),
         }
@@ -74,19 +78,26 @@ impl JobTable {
     /// Snapshot of a single job's status: `None` if unknown, else `Some((running, exit_code, duration_ms))`.
     pub async fn job_status(&self, id: &str) -> Option<(bool, Option<i32>, u64)> {
         let job = self.jobs.lock().await.get(id).cloned()?;
-        Some(job.status().await)
+        Some(job.status())
+    }
+
+    async fn running_jobs_snapshot(&self) -> Vec<Arc<LiveJob>> {
+        self.jobs
+            .lock()
+            .await
+            .values()
+            .filter(|j| j.is_running())
+            .cloned()
+            .collect()
     }
 
     /// IDs of jobs currently still running.
     pub async fn running_job_ids(&self) -> Vec<String> {
-        let jobs: Vec<Arc<LiveJob>> = self.jobs.lock().await.values().cloned().collect();
-        let mut out = Vec::new();
-        for j in jobs {
-            if j.done.lock().await.is_none() {
-                out.push(j.id.clone());
-            }
-        }
-        out
+        self.running_jobs_snapshot()
+            .await
+            .into_iter()
+            .map(|j| j.id.clone())
+            .collect()
     }
 }
 
@@ -118,22 +129,21 @@ impl ToolBroker {
 
     /// Jobs still running anywhere in this engine's tree.
     pub async fn running_jobs(&self) -> usize {
-        let mut n = 0;
-        for j in self.job_table.jobs.lock().await.values() {
-            n += usize::from(j.done.lock().await.is_none());
-        }
-        n
+        self.job_table.running_jobs_snapshot().await.len()
     }
 
     /// `job 3 \`cargo build\` · 2m 10s` for each job still running.
     pub async fn running_job_lines(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for j in self.job_table.jobs.lock().await.values() {
-            if j.done.lock().await.is_none() {
+        let mut out: Vec<String> = self
+            .job_table
+            .running_jobs_snapshot()
+            .await
+            .into_iter()
+            .map(|j| {
                 let secs = j.started.elapsed().as_secs();
-                out.push(format!("job {} `{}` · running {}m {}s", j.id, j.command, secs / 60, secs % 60));
-            }
-        }
+                format!("job {} `{}` · running {}m {}s", j.id, j.command, secs / 60, secs % 60)
+            })
+            .collect();
         out.sort();
         out
     }
@@ -148,23 +158,6 @@ impl ToolBroker {
             }
         }
         killed
-    }
-
-    pub async fn active_jobs_summary(&self) -> String {
-        let jobs = self.job_table.jobs.lock().await;
-        let mut lines = Vec::new();
-        for j in jobs.values() {
-            let done = *j.done.lock().await;
-            if done.is_none() {
-                lines.push(format!(
-                    "- {} (running {}s): {}",
-                    j.id,
-                    j.started.elapsed().as_secs(),
-                    truncate_one_line(&j.command, 80)
-                ));
-            }
-        }
-        lines.join("\n")
     }
 
     pub async fn jobs_control(
@@ -186,7 +179,7 @@ impl ToolBroker {
                 "list" => {
                     let mut arr = Vec::new();
                     for j in jobs.values() {
-                        let (running, exit, elapsed) = j.status().await;
+                        let (running, exit, elapsed) = j.status();
                         arr.push(json!({
                             "job_id": j.id,
                             "command": j.command,
@@ -201,7 +194,7 @@ impl ToolBroker {
                 "status" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
                     let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
-                    let (running, exit, elapsed) = j.status().await;
+                    let (running, exit, elapsed) = j.status();
                     let o = pipe_text(&j.stdout_buf).await;
                     let e = pipe_text(&j.stderr_buf).await;
                     Ok(json!({
@@ -248,7 +241,7 @@ impl ToolBroker {
                 "kill" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
                     let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
-                    let done = *j.done.lock().await;
+                    let done = *j.done.lock().unwrap();
                     if let Some((exit, _)) = done {
                         return Ok(json!({
                             "ok": false,

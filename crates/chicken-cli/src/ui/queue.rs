@@ -48,7 +48,7 @@ impl Component for QueueLines {
             let mut spans = vec![
                 Span::styled(format!("{QUEUE_GLYPH} "), accent()),
                 Span::styled(tag, dim()),
-                Span::styled(summary(&q.text, room), muted()),
+                Span::styled(one_line_ellipsis(&q.text, room), muted()),
             ];
             if !hint.is_empty() {
                 spans.push(Span::styled(hint, dim()));
@@ -63,7 +63,7 @@ impl Component for QueueLines {
 }
 
 /// First line, truncated; an ellipsis when lines were left out.
-fn summary(text: &str, room: usize) -> String {
+pub(super) fn one_line_ellipsis(text: &str, room: usize) -> String {
     if text.lines().filter(|l| !l.trim().is_empty()).nth(1).is_none() {
         return one_line(text, room);
     }
@@ -85,50 +85,23 @@ mod tests {
         for i in 1..=6 {
             session.queue.push_steer(format!("steer {i}"), format!("steer {i}"), vec![]);
         }
-        let model = chicken_core::models::ModelInfo::default_model();
-        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
-        let cx = Cx {
-            now: std::time::Instant::now(),
-            session: &session,
-            settings: chicken_core::engine::Settings {
-                effort: model.default_effort,
-                summary_mode: chicken_core::types::ReasoningSummaryMode::Off,
-                fast: false,
-                tool_mode: chicken_core::profile::ToolMode::Hybrid,
-            },
-            model: &model,
-            gallery: &gallery,
-            graphics: crate::images::Graphics::Halfblocks,
-            details: false,
-            yolo: false,
-            dock_focused: false,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: &[],
-            reduced_motion: true,
-            screen_height: 24,
-            scrolled: false,
-            mouse: true,
-            root: &session,
-            diffstat: None,
-            agent: None,
-        };
-        let mut q = QueueLines;
-        let h = q.height(80, &cx);
-        assert_eq!(h, QUEUE_ROWS as u16 + 2);
-        let area = Rect::new(0, 0, 80, h);
-        let mut buf = Buffer::empty(area);
-        q.render(area, &mut Canvas::new(&mut buf), &cx);
-        let rows: Vec<String> = buf
-            .content
-            .chunks(80)
-            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
-            .collect();
-        assert!(rows[1].contains("steer 6") && rows[1].contains("↑ edit"), "got: {:?}", rows);
-        assert!(rows[2].contains("steer 5") && !rows[2].contains("↑ edit"));
-        assert!(rows[3].contains("steer 4"));
-        assert!(rows[4].contains("steer 3"));
-        assert!(rows[5].contains("+2 more"));
+        crate::ui::with_test_cx(&session, |cx| {
+            let mut q = QueueLines;
+            let h = q.height(80, cx);
+            assert_eq!(h, QUEUE_ROWS as u16 + 2);
+            let area = Rect::new(0, 0, 80, h);
+            let mut buf = Buffer::empty(area);
+            q.render(area, &mut Canvas::new(&mut buf), cx);
+            let rows: Vec<String> = buf
+                .content
+                .chunks(80)
+                .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+                .collect();
+            assert!(rows[1].contains("steer 6") && rows[1].contains("↑ edit"), "got: {:?}", rows);
+            assert!(rows[2].contains("steer 5") && !rows[2].contains("↑ edit"));
+            assert!(rows[3].contains("steer 4"));
+            assert!(rows[4].contains("steer 3"));
+            assert!(rows[5].contains("+2 more"));
+        });
     }
 }

@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chicken_core::broker::image_mime_for_path;
 use chicken_view::draft::{Chip, Composer};
 use image::{RgbaImage, imageops::FilterType};
 use ratatui::style::{Color, Style};
@@ -14,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const BORDER: Color = Color::Rgb(118, 113, 106);
 /// Longest side kept for halfblock fallback rendering (5x any thumbnail, fast to downscale).
 const HALFBLOCK_MAX_PX: u32 = 360;
 /// Longest side kept for Retina protocol images (Kitty/iTerm2).
@@ -23,8 +23,8 @@ const PROTOCOL_MAX_PX: u32 = 2048;
 /// re-encoding on the CPU.
 const RAW_PNG_PASSTHROUGH_BYTES: usize = 1_500_000;
 
-pub fn mime_for(path: &Path) -> Option<&'static str> {
-    chicken_core::broker::image_mime_for_path(path)
+fn border() -> Color {
+    crate::ui::theme::dim()
 }
 
 /// A decoded image prepared off the UI thread: a small RGBA buffer for halfblocks plus
@@ -57,12 +57,13 @@ pub fn load(path: &Path, data_base64: Option<&str>) -> Result<Thumb> {
             let len = bytes.len();
             (BASE64.encode(&bytes), len)
         } else {
-            let proto = if width.max(height) > PROTOCOL_MAX_PX {
-                decoded.resize(PROTOCOL_MAX_PX, PROTOCOL_MAX_PX, FilterType::Triangle)
+            let rgba = if width.max(height) > PROTOCOL_MAX_PX {
+                decoded
+                    .resize(PROTOCOL_MAX_PX, PROTOCOL_MAX_PX, FilterType::Triangle)
+                    .to_rgba8()
             } else {
-                decoded.clone()
+                decoded.to_rgba8()
             };
-            let rgba = proto.to_rgba8();
             let mut png = Vec::new();
             let encoder = image::codecs::png::PngEncoder::new_with_quality(
                 &mut png,
@@ -139,19 +140,20 @@ pub fn halfblocks(img: &RgbaImage, cols: u16, rows: u16) -> Vec<Line<'static>> {
 pub fn boxed(inner: Vec<Line<'static>>, cols: u16, indent: usize) -> Vec<Line<'static>> {
     let pad = " ".repeat(indent);
     let edge = "─".repeat(cols as usize);
+    let b = border();
     let mut out = vec![Line::from(vec![
         Span::raw(pad.clone()),
-        Span::styled(format!("╭{edge}╮"), BORDER),
+        Span::styled(format!("╭{edge}╮"), b),
     ])];
     for line in inner {
-        let mut spans = vec![Span::raw(pad.clone()), Span::styled("│", BORDER)];
+        let mut spans = vec![Span::raw(pad.clone()), Span::styled("│", b)];
         spans.extend(line.spans);
-        spans.push(Span::styled("│", BORDER));
+        spans.push(Span::styled("│", b));
         out.push(Line::from(spans));
     }
     out.push(Line::from(vec![
         Span::raw(pad),
-        Span::styled(format!("╰{edge}╯"), BORDER),
+        Span::styled(format!("╰{edge}╯"), b),
     ]));
     out
 }
@@ -159,16 +161,6 @@ pub fn boxed(inner: Vec<Line<'static>>, cols: u16, indent: usize) -> Vec<Line<'s
 /// A framed thumbnail, or a framed note while loading or after a failure.
 /// When `blank_interior` is true (Kitty/iTerm2 will paint a real protocol image over the box),
 /// skips halfblock downscaling entirely so drawing costs virtually zero CPU.
-pub fn framed(
-    thumb: Option<&Thumb>,
-    note: &str,
-    max_cols: u16,
-    max_rows: u16,
-    indent: usize,
-) -> Vec<Line<'static>> {
-    framed_with(thumb, note, max_cols, max_rows, indent, false)
-}
-
 pub fn framed_with(
     thumb: Option<&Thumb>,
     note: &str,
@@ -193,22 +185,14 @@ pub fn framed_with(
                 return Vec::new();
             }
             let max_text = max_cols.saturating_sub(2) as usize;
-            let mut text = String::new();
-            let mut text_w = 0usize;
-            for ch in note.chars() {
-                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if text_w + w > max_text {
-                    break;
-                }
-                text.push(ch);
-                text_w += w;
-            }
+            let text = chicken_view::format::one_line(note, max_text);
+            let text_w = unicode_width::UnicodeWidthStr::width(text.as_str()).min(max_text);
             let cols = ((text_w as u16) + 2).min(max_cols).max(2);
             let fill = (cols as usize).saturating_sub(1 + text_w);
             boxed(
                 vec![Line::from(Span::styled(
                     format!(" {text}{}", " ".repeat(fill)),
-                    BORDER,
+                    border(),
                 ))],
                 cols,
                 indent,
@@ -327,7 +311,7 @@ impl Gallery {
         };
         self.slots.borrow_mut().remove(&chip.src);
         let path = result.inspect_err(|_| composer.draft.remove_chip(i))?;
-        chip.mime = mime_for(&path).unwrap_or("image/png");
+        chip.mime = image_mime_for_path(&path).unwrap_or("image/png");
         chip.saved = path.clone();
         chip.src = path;
         self.request(&chip.src, None);
@@ -343,7 +327,7 @@ fn clipboard_image(dest: &Path) -> Result<PathBuf> {
     } else {
         read_local_clipboard_image(dest)?
     };
-    if mime_for(&path).is_none() {
+    if image_mime_for_path(&path).is_none() {
         bail!("unsupported clipboard image type");
     }
     // Finder returns the original path. Snapshot it like the SSH bridge, keeping
@@ -375,7 +359,7 @@ fn read_pasteboard(board: &objc2_app_kit::NSPasteboard, dest: &Path) -> Result<P
         && let Some(s) = url.path()
     {
         let path = PathBuf::from(s.to_string());
-        if mime_for(&path).is_some() && path.is_file() {
+        if image_mime_for_path(&path).is_some() && path.is_file() {
             return Ok(path);
         }
     }
@@ -441,7 +425,7 @@ fn existing_image(word: &str, cwd: &Path) -> Option<PathBuf> {
         Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?,
         None => cwd.join(&word),
     };
-    (mime_for(&path).is_some() && path.is_file()).then_some(path)
+    (image_mime_for_path(&path).is_some() && path.is_file()).then_some(path)
 }
 
 fn percent_decode(s: &str) -> Option<String> {

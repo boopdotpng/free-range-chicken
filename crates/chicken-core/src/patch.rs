@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 
 /// Lark grammar for OpenAI's freeform `apply_patch` tool (identical structure to Codex's native prior).
@@ -155,35 +155,15 @@ type PathLock = Arc<tokio::sync::Mutex<()>>;
 static PATH_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Identity of a path for locking: symlinks resolved where the file (or its parent) exists.
-fn lock_key(path: &Path) -> PathBuf {
-    if let Ok(p) = fs::canonicalize(path) {
-        return p;
-    }
-    let mut lexical = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            other => lexical.push(other),
-        }
-    }
-    match (lexical.parent(), lexical.file_name()) {
-        (Some(parent), Some(name)) => fs::canonicalize(parent)
-            .map(|p| p.join(name))
-            .unwrap_or(lexical),
-        _ => lexical,
-    }
-}
-
 /// Lock every path (in a stable order, so overlapping lock sets cannot deadlock). Writes to the
 /// same file from concurrent tool calls then run one after another instead of interleaving.
 pub async fn lock_paths(
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-    let mut keys: Vec<PathBuf> = paths.into_iter().map(|p| lock_key(&p)).collect();
+    let mut keys: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| crate::security::resolve_canonical(&p))
+        .collect();
     keys.sort();
     keys.dedup();
     let locks: Vec<PathLock> = {

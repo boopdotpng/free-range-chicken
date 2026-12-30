@@ -102,6 +102,32 @@ pub struct Breed {
     rooster_crest: bool,
 }
 
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb(r, g, b)
+}
+
+const fn breed(
+    body: Color,
+    wing: Color,
+    cheek: Color,
+    comb: Color,
+    beak: Color,
+    eye: Color,
+    rooster_crest: bool,
+) -> Breed {
+    Breed { body, wing, cheek, comb, beak, eye, rooster_crest }
+}
+
+/// Classic cream, golden buff, oat/chestnut, Rhode Island red, Australorp, cream-gold rooster.
+const BREEDS: [Breed; 6] = [
+    breed(rgb(255, 244, 207), rgb(233, 187, 123), rgb(255, 160, 139), rgb(226, 86, 68), rgb(245, 166, 56), rgb(47, 32, 37), false),
+    breed(rgb(242, 206, 138), rgb(204, 148, 78), rgb(238, 134, 108), rgb(222, 82, 64), rgb(242, 164, 52), rgb(42, 28, 30), false),
+    breed(rgb(236, 224, 202), rgb(166, 118, 86), rgb(232, 142, 120), rgb(218, 84, 68), rgb(238, 162, 58), rgb(40, 28, 32), false),
+    breed(rgb(208, 124, 82), rgb(152, 78, 52), rgb(236, 146, 116), rgb(228, 78, 62), rgb(244, 174, 68), rgb(34, 22, 24), false),
+    breed(rgb(92, 90, 98), rgb(138, 136, 148), rgb(176, 112, 106), rgb(222, 84, 68), rgb(238, 168, 64), rgb(242, 232, 210), false),
+    breed(rgb(252, 238, 194), rgb(216, 162, 94), rgb(248, 152, 128), rgb(232, 76, 58), rgb(246, 168, 52), rgb(44, 30, 34), true),
+];
+
 impl Breed {
     pub fn for_workspace(seed: &str) -> Self {
         // FNV-1a 64-bit hash — stable across Rust versions and platforms.
@@ -110,68 +136,7 @@ impl Breed {
             h ^= *b as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
-        match h % 6 {
-            // Classic warm cream hen
-            0 => Self {
-                body: Color::Rgb(255, 244, 207),
-                wing: Color::Rgb(233, 187, 123),
-                cheek: Color::Rgb(255, 160, 139),
-                comb: Color::Rgb(226, 86, 68),
-                beak: Color::Rgb(245, 166, 56),
-                eye: Color::Rgb(47, 32, 37),
-                rooster_crest: false,
-            },
-            // Golden buff hen
-            1 => Self {
-                body: Color::Rgb(242, 206, 138),
-                wing: Color::Rgb(204, 148, 78),
-                cheek: Color::Rgb(238, 134, 108),
-                comb: Color::Rgb(222, 82, 64),
-                beak: Color::Rgb(242, 164, 52),
-                eye: Color::Rgb(42, 28, 30),
-                rooster_crest: false,
-            },
-            // Speckled oat & chestnut hen
-            2 => Self {
-                body: Color::Rgb(236, 224, 202),
-                wing: Color::Rgb(166, 118, 86),
-                cheek: Color::Rgb(232, 142, 120),
-                comb: Color::Rgb(218, 84, 68),
-                beak: Color::Rgb(238, 162, 58),
-                eye: Color::Rgb(40, 28, 32),
-                rooster_crest: false,
-            },
-            // Russet Rhode Island hen
-            3 => Self {
-                body: Color::Rgb(208, 124, 82),
-                wing: Color::Rgb(152, 78, 52),
-                cheek: Color::Rgb(236, 146, 116),
-                comb: Color::Rgb(228, 78, 62),
-                beak: Color::Rgb(244, 174, 68),
-                eye: Color::Rgb(34, 22, 24),
-                rooster_crest: false,
-            },
-            // Midnight Australorp hen (charcoal-plum with warm sheen)
-            4 => Self {
-                body: Color::Rgb(92, 90, 98),
-                wing: Color::Rgb(138, 136, 148),
-                cheek: Color::Rgb(176, 112, 106),
-                comb: Color::Rgb(222, 84, 68),
-                beak: Color::Rgb(238, 168, 64),
-                eye: Color::Rgb(242, 232, 210),
-                rooster_crest: false,
-            },
-            // Cream-gold rooster with extra crest pixel
-            _ => Self {
-                body: Color::Rgb(252, 238, 194),
-                wing: Color::Rgb(216, 162, 94),
-                cheek: Color::Rgb(248, 152, 128),
-                comb: Color::Rgb(232, 76, 58),
-                beak: Color::Rgb(246, 168, 52),
-                eye: Color::Rgb(44, 30, 34),
-                rooster_crest: true,
-            },
-        }
+        BREEDS[(h as usize) % BREEDS.len()]
     }
 }
 

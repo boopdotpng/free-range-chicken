@@ -614,41 +614,11 @@ mod tests {
     use super::*;
 
     fn with_context(session: &chicken_view::Session, area: Rect, run: impl FnOnce(&mut Cx)) {
-        use chicken_core::engine::Settings;
-        use chicken_core::models::ModelInfo;
-        use chicken_core::profile::ToolMode;
-        use chicken_core::types::ReasoningSummaryMode;
-
-        let model = ModelInfo::default_model();
-        let gallery = crate::images::Gallery::new(tokio::sync::mpsc::unbounded_channel().0);
-        let mut cx = Cx {
-            now: Instant::now(),
-            session,
-            settings: Settings {
-                effort: model.default_effort,
-                summary_mode: ReasoningSummaryMode::Off,
-                fast: false,
-                tool_mode: ToolMode::Hybrid,
-            },
-            model: &model,
-            gallery: &gallery,
-            graphics: Graphics::Halfblocks,
-            details: false,
-            yolo: false,
-            dock_focused: false,
-            quit_armed: None,
-            quit_confirm: None,
-            toast: None,
-            stash: &[],
-            reduced_motion: true,
-            screen_height: area.height,
-            scrolled: false,
-            mouse: true,
-            root: session,
-            diffstat: session.session_diffstat(),
-            agent: None,
-        };
-        run(&mut cx);
+        crate::ui::with_test_cx(session, |cx| {
+            cx.screen_height = area.height;
+            cx.diffstat = session.session_diffstat();
+            run(cx);
+        });
     }
 
     #[test]
@@ -660,7 +630,7 @@ mod tests {
         session.push_user("Fix the bug", vec![]);
         session.begin_turn(now);
         for (phase, text) in [("commentary", "Checking files."), ("final_answer", "All fixed.")] {
-            let mut st = Stretch::new(now);
+            let mut st = Stretch::new();
             for name in ["read", if phase == "commentary" { "edit" } else { "bash" }] {
                 let mut step = Step::new(None, name, now);
                 if name == "bash" {

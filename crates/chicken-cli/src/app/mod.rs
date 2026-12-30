@@ -32,6 +32,7 @@ use crate::ui::composer::ComposerView;
 use crate::ui::footer::Footer;
 use crate::ui::preview::ImagePreview;
 use crate::ui::question::QuestionPrompt;
+use crate::ui::stash::StashLine;
 use crate::ui::status::StatusLine;
 use crate::ui::transcript::TranscriptView;
 use crate::ui::usage::UsageFetch;
@@ -69,6 +70,7 @@ pub struct Pane {
     pub transcript: TranscriptView,
     pub composer: ComposerView,
     menu: CommandMenu,
+    stash_line: StashLine,
     status: StatusLine,
     footer: Footer,
     preview: ImagePreview,
@@ -80,6 +82,7 @@ impl Pane {
             transcript: TranscriptView::new(banner),
             composer: ComposerView::default(),
             menu: CommandMenu::default(),
+            stash_line: StashLine::default(),
             status: StatusLine::default(),
             footer: Footer::default(),
             preview: ImagePreview::default(),
@@ -159,8 +162,6 @@ pub struct App {
     /// Confirmation prompt active when user tried to quit with background jobs/chicks running.
     quit_confirm: bool,
     reduced_motion: bool,
-    /// Explicit Alt+Enter follow-ups, run after the current turn.
-    followups: VecDeque<String>,
     intro: Instant,
     dirty: bool,
     last_draw: Instant,
@@ -177,8 +178,6 @@ pub struct App {
     mouse: bool,
     /// The 1-row bottom bar directly underneath the composer rule (for click hit-testing).
     bottom_row: Option<u16>,
-    /// Right-aligned footer badge columns `(start_x, end_x)` on `bottom_row` (clicks cycle effort).
-    footer_cols: Option<(u16, u16)>,
     /// Last known terminal height, updated on draw & resize (avoids a syscall per keystroke).
     screen_height: u16,
     /// Whether the terminal window currently has OS focus (via `?1004` focus events).
@@ -196,8 +195,6 @@ pub struct App {
     /// Tracks an untouched prompt just popped by `Ctrl+S` (`(raw_draft_text, remaining_to_cycle)`)
     /// so repeated `Ctrl+S` cycles through all stashed prompts instead of bouncing on the top one.
     stash_browse: Option<(String, usize)>,
-    /// Screen row of the `› Stashed:` line drawn last frame, for click-to-restore.
-    stash_row: Option<u16>,
     /// HTTP client for lightweight background calls (e.g. `gpt-6-luna` thread title generation).
     http: reqwest::Client,
     /// Current generated (or loaded) thread title, shown in the terminal window title & `/resume`.
@@ -228,6 +225,7 @@ pub(super) struct Focused<'a> {
     transcript: &'a mut TranscriptView,
     composer: &'a mut ComposerView,
     menu: &'a mut CommandMenu,
+    stash_line: &'a mut StashLine,
     status: &'a mut StatusLine,
     footer: &'a mut Footer,
     preview: &'a mut ImagePreview,
@@ -396,6 +394,7 @@ impl App {
             transcript: &mut pane.transcript,
             composer: &mut pane.composer,
             menu: &mut pane.menu,
+            stash_line: &mut pane.stash_line,
             status: &mut pane.status,
             footer: &mut pane.footer,
             preview: &mut pane.preview,
@@ -592,7 +591,7 @@ impl App {
 
     /// A pasted or dropped image file becomes a chip; the copy and the decode run elsewhere.
     fn attach_file(&mut self, src: PathBuf) {
-        let Some(mime) = images::mime_for(&src) else {
+        let Some(mime) = chicken_core::broker::image_mime_for_path(&src) else {
             return;
         };
         let ext = src
@@ -659,16 +658,17 @@ impl App {
         self.restore_steers(false);
         self.root().queue.clear_steers();
         let clean_end = result.as_ref().is_ok_and(|r| !r.cancelled && !r.context_full);
-        if !clean_end && !self.followups.is_empty() {
-            let followups = self.followups.drain(..).collect::<Vec<_>>().join("\n\n");
-            self.root().queue.clear_next_turn();
-            let draft = &mut self.main_pane.composer.model.draft;
-            draft.cursor = draft.text.len();
-            if !draft.text.is_empty() {
-                draft.insert("\n\n");
+        if !clean_end {
+            let followups = self.root().queue.drain_next_turn();
+            if !followups.is_empty() {
+                let draft = &mut self.main_pane.composer.model.draft;
+                draft.cursor = draft.text.len();
+                if !draft.text.is_empty() {
+                    draft.insert("\n\n");
+                }
+                draft.insert(&followups.join("\n\n"));
+                self.note("↳ Follow-ups returned to draft", Tone::Accent);
             }
-            draft.insert(&followups);
-            self.note("↳ Follow-ups returned to draft", Tone::Accent);
         }
         if let Ok(report) = result
             && !self.focused

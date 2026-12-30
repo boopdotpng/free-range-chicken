@@ -1,6 +1,5 @@
 //! Slash commands, effort/theme/mode toggles, prompt stash, and copy helpers.
 use super::{App, Next};
-use crate::images;
 use crate::term;
 use crate::ui::Action;
 use crate::ui::btw::{BtwPanel, BtwState};
@@ -11,7 +10,6 @@ use crate::ui::stats::StatsPanel;
 use crate::ui::usage::{UsageFetch, UsagePanel};
 use chicken_core::session::{StashedMedia, StashedPrompt};
 use chicken_core::types::ReasoningEffort;
-use chicken_view::controls::QueueKind;
 use chicken_view::draft::Chip;
 use chicken_view::models as view_models;
 use chicken_view::Tone;
@@ -253,7 +251,7 @@ impl App {
             "/theme" => self.theme_command(args),
             "/copy" => self.copy_command(args),
             "/voice" => self.toggle_recording(),
-            "/agents" => return self.agent_action(Action::OpenAgents),
+            "/agents" => return self.agent_action(Action::FocusDock),
             "/quit" | "/exit" => return self.request_quit(),
             "/kill" if running => self.stop_jobs(),
             _ => return Next::Send(raw.to_owned()),
@@ -305,11 +303,7 @@ impl App {
                 return;
             }
             // No pending steers: pull back the newest explicit Alt+Enter follow-up instead.
-            let Some(raw) = self.followups.pop_back() else { return };
-            let items = &mut self.root().queue.items;
-            if let Some(i) = items.iter().rposition(|q| q.kind == QueueKind::NextTurn) {
-                items.remove(i);
-            }
+            let Some(raw) = self.root().queue.pop_next_turn_back() else { return };
             pending.push(raw);
             "↳ Follow-up returned to draft"
         } else {
@@ -332,8 +326,7 @@ impl App {
     pub(super) fn submit_running(&mut self, raw: String, later: bool) {
         let text = self.pane().composer.model.expand(&raw);
         if later {
-            self.root().queue.push(QueueKind::NextTurn, text);
-            self.followups.push_back(raw);
+            self.root().queue.push_next_turn(text, raw);
             return;
         }
         let Some(media) = self.prepare_attachments(&raw) else { return };
@@ -551,14 +544,14 @@ impl App {
             }
             let idx = match m.kind.as_str() {
                 "image" => {
-                    let mime = images::mime_for(&path).unwrap_or("image/png");
+                    let mime = chicken_core::broker::image_mime_for_path(&path).unwrap_or("image/png");
                     self.gallery.request(&path, None);
                     composer.add_image(path.clone(), path, mime)
                 }
                 "audio" => composer.add_audio(path, m.duration_ms, m.bytes),
                 _ => continue,
             };
-            let marker = char::from_u32(0xF0000 + idx as u32)
+            let marker = chicken_view::draft::chip_marker(idx)
                 .map(|c| c.to_string())
                 .unwrap_or_default();
             if let Some(i) = text.find(&m.label) {

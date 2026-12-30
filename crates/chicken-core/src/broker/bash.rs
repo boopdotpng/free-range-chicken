@@ -58,53 +58,7 @@ impl ToolBroker {
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
         let shell = crate::profile::resolve_shell();
         let mode = self.fence_mode();
-        let already_fenced = std::env::var_os("CHICKEN_SANDBOX_ACTIVE").is_some();
-        let mut applied_fence = false;
-        let mut cmd = {
-            #[cfg(target_os = "macos")]
-            {
-                if mode == FenceMode::Standard && !already_fenced {
-                    let user_home = dirs::home_dir()
-                        .ok_or_else(|| anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
-                    let profile = security::seatbelt_profile(&user_home, &self.chicken_home);
-                    let mut c = Command::new("/usr/bin/sandbox-exec");
-                    c.args(["-p", &profile, &shell, "-c", command]);
-                    applied_fence = true;
-                    c
-                } else {
-                    let mut c = Command::new(&shell);
-                    c.arg("-c").arg(command);
-                    c
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                if mode == FenceMode::Standard
-                    && !already_fenced
-                    && let Some(bwrap) = security::find_bwrap()
-                    && let Some(user_home) = dirs::home_dir()
-                {
-                    let mut c = Command::new(bwrap);
-                    c.args(security::bwrap_args(&user_home, &self.chicken_home));
-                    c.args(["--", &shell, "-c", command]);
-                    applied_fence = true;
-                    c
-                } else {
-                    let mut c = Command::new(&shell);
-                    c.arg("-c").arg(command);
-                    c
-                }
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                let mut c = Command::new(&shell);
-                c.arg("-c").arg(command);
-                c
-            }
-        };
-        if applied_fence {
-            cmd.env("CHICKEN_SANDBOX_ACTIVE", "1");
-        }
+        let mut cmd = build_shell_command(&shell, command, mode, &self.chicken_home)?;
         cmd.current_dir(&dir)
             // Own process group so interrupt/kill takes down the whole tree, not just the shell.
             .process_group(0)
@@ -152,10 +106,7 @@ impl ToolBroker {
             _ = self.cancelled_since(gen0) => {
                 kill_process_group(pgid);
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                let _ = tokio::time::timeout(Duration::from_millis(300), out_task).await;
-                let _ = tokio::time::timeout(Duration::from_millis(300), err_task).await;
-                let out_str = pipe_text(&stdout_buf).await;
-                let err_str = pipe_text(&stderr_buf).await;
+                let (out_str, err_str) = drain_pipes(out_task, err_task, &stdout_buf, &stderr_buf, 300).await;
                 activity.finish(format!("Interrupted `{short_cmd}`"), clip_shell_output(&out_str, &err_str, 600), false);
                 bail!(
                     "interrupted by user after {}ms\n{}",
@@ -167,11 +118,8 @@ impl ToolBroker {
 
         match wait_res {
             Ok(Ok(status)) => {
-                let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
-                let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
+                let (out_str, mut err_str) = drain_pipes(out_task, err_task, &stdout_buf, &stderr_buf, 500).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
-                let out_str = pipe_text(&stdout_buf).await;
-                let mut err_str = pipe_text(&stderr_buf).await;
                 let exit = status.code();
                 #[cfg(unix)]
                 let signal = std::os::unix::process::ExitStatusExt::signal(&status);
@@ -188,10 +136,7 @@ impl ToolBroker {
                     err_str.push_str(hint);
                     err_str.push('\n');
                 }
-                let combined = format!(
-                    "$ {command}\n[exit={:?} signal={:?} | {duration_ms}ms]\n--- stdout ---\n{out_str}\n--- stderr ---\n{err_str}\n",
-                    exit, signal
-                );
+                let combined = format_bash_log(command, exit, signal, duration_ms, &out_str, &err_str);
                 let log_path = self.session.lock().await.save_log("bash", &combined);
                 let settled = if ok {
                     format!("Ran `{short_cmd}`")
@@ -250,7 +195,7 @@ impl ToolBroker {
                     stdin: Mutex::new(stdin),
                     stdout_buf: stdout_buf.clone(),
                     stderr_buf: stderr_buf.clone(),
-                    done: Mutex::new(None),
+                    done: std::sync::Mutex::new(None),
                     kill_tx: Mutex::new(Some(kill_tx)),
                     owner: std::sync::Mutex::new(self.job_done_tx.clone()),
                 });
@@ -273,20 +218,13 @@ impl ToolBroker {
                         }
                         st = child.wait() => st.ok().and_then(|s| s.code()),
                     };
-                    let _ = tokio::time::timeout(Duration::from_millis(500), out_task).await;
-                    let _ = tokio::time::timeout(Duration::from_millis(500), err_task).await;
+                    let (o, e) = drain_pipes(out_task, err_task, &job.stdout_buf, &job.stderr_buf, 500).await;
                     // Close the live streaming handle before writing the final structured log.
                     *live_log.lock().unwrap() = None;
                     let dur = started.elapsed().as_millis() as u64;
-                    let o = pipe_text(&job.stdout_buf).await;
-                    let e = pipe_text(&job.stderr_buf).await;
-                    let full = format!(
-                        "$ {command}\n[exit={:?} | {dur}ms]\n--- stdout ---\n{o}\n--- stderr ---\n{e}\n",
-                        exit_code,
-                        command = job.command
-                    );
+                    let full = format_bash_log(&job.command, exit_code, None, dur, &o, &e);
                     let _ = fs::write(&job.log_path, &full);
-                    *job.done.lock().await = Some((exit_code, dur));
+                    *job.done.lock().unwrap() = Some((exit_code, dur));
                     job_notify.notify_waiters();
                     let tail = clip_shell_output(&o, &e, 3000);
                     let _ = ev_tx.send(AgentEvent::BackgroundJobCompleted {
@@ -329,6 +267,68 @@ impl ToolBroker {
 
 pub(super) async fn pipe_text(buf: &PipeBuffer) -> String {
     String::from_utf8_lossy(&buf.lock().await).into_owned()
+}
+
+fn build_shell_command(
+    shell: &str,
+    command: &str,
+    mode: FenceMode,
+    chicken_home: &std::path::Path,
+) -> Result<Command> {
+    let already_fenced = std::env::var_os("CHICKEN_SANDBOX_ACTIVE").is_some();
+    if mode == FenceMode::Standard && !already_fenced {
+        #[cfg(target_os = "macos")]
+        {
+            let user_home = dirs::home_dir()
+                .ok_or_else(|| anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
+            let profile = security::seatbelt_profile(&user_home, chicken_home);
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.args(["-p", &profile, shell, "-c", command]);
+            c.env("CHICKEN_SANDBOX_ACTIVE", "1");
+            return Ok(c);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(bwrap) = security::find_bwrap()
+                && let Some(user_home) = dirs::home_dir()
+            {
+                let mut c = Command::new(bwrap);
+                c.args(security::bwrap_args(&user_home, chicken_home));
+                c.args(["--", shell, "-c", command]);
+                c.env("CHICKEN_SANDBOX_ACTIVE", "1");
+                return Ok(c);
+            }
+        }
+    }
+    let mut c = Command::new(shell);
+    c.arg("-c").arg(command);
+    Ok(c)
+}
+
+async fn drain_pipes(
+    out_task: tokio::task::JoinHandle<()>,
+    err_task: tokio::task::JoinHandle<()>,
+    stdout_buf: &PipeBuffer,
+    stderr_buf: &PipeBuffer,
+    timeout_ms: u64,
+) -> (String, String) {
+    let limit = Duration::from_millis(timeout_ms);
+    let _ = tokio::time::timeout(limit, out_task).await;
+    let _ = tokio::time::timeout(limit, err_task).await;
+    (pipe_text(stdout_buf).await, pipe_text(stderr_buf).await)
+}
+
+fn format_bash_log(
+    command: &str,
+    exit: Option<i32>,
+    signal: Option<i32>,
+    duration_ms: u64,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    format!(
+        "$ {command}\n[exit={exit:?} signal={signal:?} | {duration_ms}ms]\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n"
+    )
 }
 
 /// Drain a child pipe into its own buffer and optional live log file.

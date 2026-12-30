@@ -1,5 +1,6 @@
 //! `/stats`: compact bottom-anchored panel matching `/model` and `The flock` — context meter,
 //! cache hit rate, session activity counts, and current model/effort. Works at any time.
+use super::panel::BAR_CELLS;
 use super::theme::{accent, dim, failed, green, ink, muted, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
@@ -12,8 +13,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 pub struct StatsPanel;
-
-const BAR_CELLS: usize = 20;
 
 /// Shared with the bottom bar: don't round a small conversation down to zero.
 pub(super) fn context_percent(ratio: f64) -> String {
@@ -52,8 +51,6 @@ impl Component for StatsPanel {
             Some(u) => {
                 let used = u.input_tokens.saturating_add(u.output_tokens);
                 let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
-                let filled = ((ratio * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
-                let empty = BAR_CELLS - filled;
                 let fill_color = if ratio >= 0.9 {
                     failed()
                 } else if ratio >= 0.75 {
@@ -61,10 +58,11 @@ impl Component for StatsPanel {
                 } else {
                     straw()
                 };
+                let [bar_fill, bar_empty] = super::panel::meter(ratio, fill_color);
                 vec![
                     Span::styled("Context   ", dim()),
-                    Span::styled("▰".repeat(filled), fill_color),
-                    Span::styled("▱".repeat(empty), rule()),
+                    bar_fill,
+                    bar_empty,
                     Span::styled(
                         format!(
                             "  {} / {} ({})",
@@ -87,8 +85,7 @@ impl Component for StatsPanel {
         // Row 3: Cache & tokens from the last request.
         let cache_line = match &cx.session.usage {
             Some(u) => {
-                let pct = 100.0 * u.cached_input_tokens as f64 / u.input_tokens.max(1) as f64;
-                let uncached = u.input_tokens.saturating_sub(u.cached_input_tokens);
+                let pct = 100.0 * u.cache_hit_ratio();
                 let pct_color = if pct >= 70.0 { green() } else { muted() };
                 let mut spans = vec![
                     Span::styled("Cache     ", dim()),
@@ -97,7 +94,7 @@ impl Component for StatsPanel {
                         format!(
                             " · {} hit · {} fresh · {} out",
                             tokens(u.cached_input_tokens),
-                            tokens(uncached),
+                            tokens(u.uncached_input_tokens()),
                             tokens(u.output_tokens),
                         ),
                         muted(),

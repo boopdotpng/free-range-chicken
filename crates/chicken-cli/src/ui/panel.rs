@@ -3,12 +3,15 @@ use super::Canvas;
 use super::theme::{accent, dim, ink, muted, paper, rule};
 use super::wrap::truncate;
 use ratatui::layout::Rect;
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
+use unicode_width::UnicodeWidthStr as _;
+
+pub(super) const BAR_CELLS: usize = 20;
 
 impl Canvas<'_> {
-    fn clear_panel(&mut self, area: Rect, height: u16) -> Rect {
+    pub(super) fn clear_panel(&mut self, area: Rect, height: u16) -> Rect {
         let height = height.min(area.height);
         let panel = Rect::new(area.x, area.bottom() - height, area.width, height);
         self.overlay_rect = Some(panel);
@@ -43,6 +46,17 @@ impl Canvas<'_> {
         p
     }
 
+    /// Right-aligned badge on a panel's top rule, when enough width remains.
+    pub(super) fn panel_badge(&mut self, p: Rect, text: &str, color: Color, min_margin: u16) {
+        let w = text.width() as u16;
+        if p.width > w + min_margin {
+            Span::styled(text.to_owned(), color).render(
+                Rect::new(p.right().saturating_sub(w + 2), p.y, w, 1),
+                self.buf,
+            );
+        }
+    }
+
     /// Model and thread pickers highlight the entire row, including the margins.
     pub(super) fn choice(&mut self, p: Rect, y: u16, active: bool, spans: Vec<Span<'static>>) {
         let width = p.width - 4;
@@ -62,6 +76,14 @@ pub(super) fn choice_style(active: bool) -> Style {
     } else {
         muted().into()
     }
+}
+
+pub(super) fn meter(ratio: f64, color: Color) -> [Span<'static>; 2] {
+    let filled = ((ratio.clamp(0.0, 1.0) * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
+    [
+        Span::styled("▰".repeat(filled), color),
+        Span::styled("▱".repeat(BAR_CELLS - filled), rule()),
+    ]
 }
 
 pub(super) fn rows(p: Rect) -> impl Fn(u16) -> Rect {

@@ -4,7 +4,8 @@ use super::theme::{accent, chip, dim, paper, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use chicken_core::types::ReasoningEffort;
-use chicken_view::models::{Picker, context_label, efforts, step_effort};
+use chicken_view::format::tokens;
+use chicken_view::models::{Picker, efforts, step_effort};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -100,7 +101,7 @@ impl Component for ModelList {
                     format!("{:<name_w$}  ", m.display_name),
                     super::panel::choice_style(active),
                 ),
-                Span::styled(format!("{:>4}", context_label(m.context_window)), dim()),
+                Span::styled(format!("{:>4}", tokens(m.context_window)), dim()),
             ];
             if m.accepts("audio") {
                 spans.push(Span::styled("  audio", chip()));

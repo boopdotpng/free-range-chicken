@@ -20,6 +20,15 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// All reasoning levels accepted by the Responses API, lowest to highest.
+    pub const API_LEVELS: [Self; 5] = [
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
     pub fn as_wire(&self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -108,6 +117,54 @@ pub struct ImageAttachment {
     pub label: Option<String>,
 }
 
+impl ImageAttachment {
+    pub fn to_content_part(&self) -> Value {
+        serde_json::json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", self.mime_type, self.data_base64),
+            "detail": "auto"
+        })
+    }
+}
+
+/// `0:12`-style duration for audio chips and transcripts.
+pub fn format_clock(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Compact whole-unit duration: `8s`, `1m 04s`, `30m`, `1h`, `1h 30m`.
+pub fn format_duration_secs(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => {
+            let (m, rem) = (secs / 60, secs % 60);
+            if rem == 0 { format!("{m}m") } else { format!("{m}m {rem:02}s") }
+        }
+        _ => {
+            let (h, rem) = (secs / 3600, secs % 3600 / 60);
+            if rem == 0 { format!("{h}h") } else { format!("{h}h {rem:02}m") }
+        }
+    }
+}
+
+/// The first non-blank line of `text`, trimmed and cut to `max` characters.
+pub fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if line.chars().count() <= max {
+        line.to_owned()
+    } else {
+        format!(
+            "{}…",
+            line.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
 /// A recorded voice note sent to the model as native audio input.
 ///
 /// Persistence: in memory (and on the wire) `data_base64` always holds the audio bytes.
@@ -130,8 +187,7 @@ pub struct AudioAttachment {
 impl AudioAttachment {
     /// `0:12`-style duration for chips and transcripts.
     pub fn duration_label(&self) -> String {
-        let secs = self.duration_ms / 1000;
-        format!("{}:{:02}", secs / 60, secs % 60)
+        format_clock(self.duration_ms)
     }
 
     /// The Responses `input` content part for this clip.
@@ -189,6 +245,22 @@ impl TokenUsage {
             self.cached_input_tokens as f64 / self.input_tokens as f64
         }
     }
+
+    pub fn uncached_input_tokens(&self) -> u64 {
+        self.input_tokens.saturating_sub(self.cached_input_tokens)
+    }
+
+    /// Accumulate token counters from another usage snapshot (timing fields stay per-request).
+    pub fn add_usage(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reasoning_output_tokens = self
+            .reasoning_output_tokens
+            .saturating_add(other.reasoning_output_tokens);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,9 +298,6 @@ impl UserSource {
 pub enum HistoryItem {
     Developer {
         text: String,
-    },
-    AdditionalTools {
-        tools: Vec<Value>,
     },
     User {
         #[serde(default, skip_serializing_if = "UserSource::is_legacy")]
@@ -320,11 +389,6 @@ impl HistoryItem {
                 "role": "developer",
                 "content": [{ "type": "input_text", "text": text }]
             }),
-            HistoryItem::AdditionalTools { tools } => serde_json::json!({
-                "type": "additional_tools",
-                "role": "developer",
-                "tools": tools
-            }),
             HistoryItem::User {
                 text,
                 images,
@@ -333,63 +397,45 @@ impl HistoryItem {
             } => {
                 let mut content = Vec::new();
                 if !text.is_empty() {
-                    content.push(serde_json::json!({
-                        "type": "input_text",
-                        "text": text
-                    }));
+                    content.push(serde_json::json!({ "type": "input_text", "text": text }));
                 }
-                for img in images {
-                    content.push(serde_json::json!({
-                        "type": "input_image",
-                        "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-                        "detail": "auto"
-                    }));
-                }
+                content.extend(images.iter().map(ImageAttachment::to_content_part));
                 content.extend(audio.iter().map(AudioAttachment::to_content_part));
-                serde_json::json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": content
-                })
+                serde_json::json!({ "type": "message", "role": "user", "content": content })
             }
             HistoryItem::Reasoning {
                 id,
                 summary,
                 encrypted_content,
             } => {
-                let mut map = serde_json::Map::new();
-                map.insert("type".into(), Value::String("reasoning".into()));
-                map.insert("id".into(), Value::String(id.clone()));
                 let summary_vals: Vec<Value> = summary
                     .iter()
                     .map(|s| serde_json::json!({ "type": "summary_text", "text": s }))
                     .collect();
-                map.insert("summary".into(), Value::Array(summary_vals));
+                let mut obj = serde_json::json!({
+                    "type": "reasoning",
+                    "id": id,
+                    "summary": summary_vals,
+                });
                 if let Some(enc) = encrypted_content {
-                    map.insert("encrypted_content".into(), Value::String(enc.clone()));
+                    obj["encrypted_content"] = enc.clone().into();
                 }
-                Value::Object(map)
+                obj
             }
             HistoryItem::AssistantMessage { id, phase, text } => {
-                let mut map = serde_json::Map::new();
-                map.insert("type".into(), Value::String("message".into()));
+                let mut obj = serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+                });
                 if let Some(id) = id {
-                    map.insert("id".into(), Value::String(id.clone()));
+                    obj["id"] = id.clone().into();
                 }
-                map.insert("role".into(), Value::String("assistant".into()));
-                map.insert("status".into(), Value::String("completed".into()));
                 if let Some(phase) = phase {
-                    map.insert("phase".into(), Value::String(phase.clone()));
+                    obj["phase"] = phase.clone().into();
                 }
-                map.insert(
-                    "content".into(),
-                    serde_json::json!([{
-                        "type": "output_text",
-                        "text": text,
-                        "annotations": []
-                    }]),
-                );
-                Value::Object(map)
+                obj
             }
             HistoryItem::ToolCall {
                 id,
@@ -398,27 +444,19 @@ impl HistoryItem {
                 is_custom,
                 arguments,
             } => {
-                let normalized_id = normalize_tool_item_id(id, *is_custom);
-                let normalized_call_id = clamp_id(call_id);
-                if *is_custom {
-                    serde_json::json!({
-                        "type": "custom_tool_call",
-                        "id": normalized_id,
-                        "call_id": normalized_call_id,
-                        "name": name,
-                        "input": arguments,
-                        "status": "completed"
-                    })
+                let (ty, arg_key) = if *is_custom {
+                    ("custom_tool_call", "input")
                 } else {
-                    serde_json::json!({
-                        "type": "function_call",
-                        "id": normalized_id,
-                        "call_id": normalized_call_id,
-                        "name": name,
-                        "arguments": arguments,
-                        "status": "completed"
-                    })
-                }
+                    ("function_call", "arguments")
+                };
+                serde_json::json!({
+                    "type": ty,
+                    "id": normalize_tool_item_id(id, *is_custom),
+                    "call_id": clamp_id(call_id),
+                    "name": name,
+                    arg_key: arguments,
+                    "status": "completed",
+                })
             }
             HistoryItem::ToolOutput {
                 call_id,
@@ -426,36 +464,23 @@ impl HistoryItem {
                 output,
                 images,
             } => {
-                let normalized_call_id = clamp_id(call_id);
                 let out_val = if images.is_empty() {
                     Value::String(output.clone())
                 } else {
-                    let mut parts = vec![serde_json::json!({
-                        "type": "input_text",
-                        "text": output
-                    })];
-                    for img in images {
-                        parts.push(serde_json::json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-                            "detail": "auto"
-                        }));
-                    }
+                    let mut parts = vec![serde_json::json!({ "type": "input_text", "text": output })];
+                    parts.extend(images.iter().map(ImageAttachment::to_content_part));
                     Value::Array(parts)
                 };
-                if *is_custom {
-                    serde_json::json!({
-                        "type": "custom_tool_call_output",
-                        "call_id": normalized_call_id,
-                        "output": out_val
-                    })
+                let ty = if *is_custom {
+                    "custom_tool_call_output"
                 } else {
-                    serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": normalized_call_id,
-                        "output": out_val
-                    })
-                }
+                    "function_call_output"
+                };
+                serde_json::json!({
+                    "type": ty,
+                    "call_id": clamp_id(call_id),
+                    "output": out_val,
+                })
             }
         }
     }
@@ -742,81 +767,76 @@ impl QuestionResponse {
 /// Parse flexible JSON (`[{question, header?, multi_select?, options: [string | {label, description?}]}]`)
 /// into validated `QuestionSpec`s.
 pub fn parse_questions_value(val: &serde_json::Value) -> anyhow::Result<Vec<QuestionSpec>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawOpt {
+        Plain(String),
+        Obj {
+            #[serde(default, alias = "title")]
+            label: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+        },
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    struct RawQ {
+        #[serde(default)]
+        question: Option<String>,
+        #[serde(default)]
+        header: Option<String>,
+        #[serde(default, alias = "is_multi_select")]
+        multi_select: bool,
+        #[serde(default)]
+        options: Option<Vec<RawOpt>>,
+    }
     let arr = if let Some(a) = val.as_array() {
-        a
+        a.as_slice()
     } else if let Some(a) = val.get("questions").and_then(|v| v.as_array()) {
-        a
+        a.as_slice()
     } else if val.is_object() && val.get("question").is_some() {
-        return parse_questions_value(&serde_json::Value::Array(vec![val.clone()]));
+        std::slice::from_ref(val)
     } else {
         anyhow::bail!("ask needs a non-empty `questions` array");
     };
     if arr.is_empty() {
         anyhow::bail!("ask needs at least one question");
     }
+    let trim_opt = |s: Option<String>| {
+        s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    };
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        let question = item
-            .get("question")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("question #{} is missing a `question` string", idx + 1))?
-            .to_owned();
-        let header = item
-            .get("header")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let multi_select = item
-            .get("multi_select")
-            .or_else(|| item.get("is_multi_select"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_opts = item
-            .get("options")
-            .and_then(|v| v.as_array())
+        let raw: RawQ = serde_json::from_value(item.clone())
+            .map_err(|_| anyhow::anyhow!("question #{} has an invalid format", idx + 1))?;
+        let question = trim_opt(raw.question)
+            .ok_or_else(|| anyhow::anyhow!("question #{} is missing a `question` string", idx + 1))?;
+        let raw_opts = raw
+            .options
             .ok_or_else(|| anyhow::anyhow!("question #{} is missing an `options` array", idx + 1))?;
-        let mut options = Vec::with_capacity(raw_opts.len());
-        for opt in raw_opts {
-            if let Some(s) = opt.as_str() {
-                let label = s.trim();
-                if !label.is_empty() {
-                    options.push(QuestionOption {
-                        label: label.to_owned(),
-                        description: None,
-                    });
+        let options: Vec<QuestionOption> = raw_opts
+            .into_iter()
+            .filter_map(|opt| match opt {
+                RawOpt::Plain(s) => trim_opt(Some(s)).map(|label| QuestionOption {
+                    label,
+                    description: None,
+                }),
+                RawOpt::Obj { label, description } => {
+                    trim_opt(label).map(|label| QuestionOption {
+                        label,
+                        description: trim_opt(description),
+                    })
                 }
-            } else if let Some(obj) = opt.as_object() {
-                let Some(label) = obj
-                    .get("label")
-                    .or_else(|| obj.get("title"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let description = obj
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                options.push(QuestionOption {
-                    label: label.to_owned(),
-                    description,
-                });
-            }
-        }
+                RawOpt::Other(_) => None,
+            })
+            .collect();
         if options.is_empty() {
             anyhow::bail!("question #{} needs at least one option", idx + 1);
         }
         out.push(QuestionSpec {
             question,
-            header,
-            multi_select,
+            header: trim_opt(raw.header),
+            multi_select: raw.multi_select,
             options,
         });
     }

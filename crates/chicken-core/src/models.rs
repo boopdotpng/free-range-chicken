@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::auth::{load_credentials, ORIGINATOR};
+use crate::auth::load_credentials;
 use crate::types::ReasoningEffort;
 
 const CATALOG_URL: &str = "https://chatgpt.com/backend-api/codex/models";
@@ -51,13 +51,7 @@ impl ModelInfo {
             display_name: "GPT-6.3-Astra".into(),
             description: String::new(),
             context_window: crate::types::DEFAULT_CONTEXT_WINDOW,
-            efforts: vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-                ReasoningEffort::Xhigh,
-                ReasoningEffort::Max,
-            ],
+            efforts: ReasoningEffort::API_LEVELS.to_vec(),
             default_effort: ReasoningEffort::High,
             input_modalities: vec!["text".into(), "image".into(), "audio".into()],
             fast: true,
@@ -137,12 +131,11 @@ pub fn cached_catalog(home: &Path) -> Vec<ModelInfo> {
 /// Fetches the catalog for this account and caches it.
 pub async fn fetch_catalog(http: &reqwest::Client, home: &Path) -> Result<Vec<ModelInfo>> {
     let creds = load_credentials(http).await?;
-    let resp = http
-        .get(CATALOG_URL)
-        .query(&[("client_version", CLIENT_VERSION)])
-        .header("Authorization", format!("Bearer {}", creds.access_token))
-        .header("chatgpt-account-id", &creds.account_id)
-        .header("originator", ORIGINATOR)
+    let resp = creds
+        .apply_headers(
+            http.get(CATALOG_URL)
+                .query(&[("client_version", CLIENT_VERSION)]),
+        )
         .send()
         .await?
         .error_for_status()

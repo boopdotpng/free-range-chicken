@@ -39,8 +39,8 @@ const MAX_SAMPLES: u64 = SAMPLE_RATE as u64 * MAX_DURATION.as_secs();
 const PERMISSION_HINT: &str = "allow microphone access for your terminal app in System Settings > \
      Privacy & Security > Microphone, then restart the terminal";
 
-#[derive(Default)]
 struct Shared {
+    started: Instant,
     /// f32 bits of the RMS of the most recent buffer, 0..1.
     level: AtomicU32,
     /// Output samples accepted so far (capped at `MAX_SAMPLES`).
@@ -50,12 +50,35 @@ struct Shared {
     error: Mutex<Option<String>>,
 }
 
+impl Shared {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            level: AtomicU32::new(0),
+            samples: AtomicU64::new(0),
+            capped: AtomicBool::new(false),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed().min(MAX_DURATION)
+    }
+
+    fn capped(&self) -> bool {
+        self.capped.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
 pub struct Recording {
     stream: cpal::Stream,
     shared: Arc<Shared>,
     rx: Receiver<Vec<i16>>,
-    started: Instant,
 }
 
 #[cfg(any(target_os = "macos", feature = "local-mic"))]
@@ -90,28 +113,13 @@ impl Recording {
             stream,
             shared,
             rx,
-            started: Instant::now(),
         })
-    }
-
-    /// Recent RMS level, 0..1, for a live meter.
-    pub fn level(&self) -> f32 {
-        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.started.elapsed().min(MAX_DURATION)
-    }
-
-    /// True once the recording hit `MAX_DURATION`; later audio is dropped.
-    pub fn capped(&self) -> bool {
-        self.shared.capped.load(Ordering::Relaxed)
     }
 
     /// Stop capturing, write `audio-<timestamp>.wav` into `save_dir`, and return its metadata.
     pub fn stop(self, save_dir: &Path) -> Result<SavedAudio> {
         let Recording {
-            stream, shared, rx, ..
+            stream, shared, rx,
         } = self;
         let _ = stream.pause();
         drop(stream); // Drops the callback, and with it the sender: the drain below terminates.
@@ -126,7 +134,6 @@ pub struct RemoteRecording {
     shared: Arc<Shared>,
     stop_flag: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<Vec<i16>>>,
-    started: Instant,
 }
 
 impl Drop for RemoteRecording {
@@ -156,7 +163,7 @@ impl RemoteRecording {
         }
         let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
         let mut rx_stream = stream.try_clone()?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_t = shared.clone();
         let stop_t = stop_flag.clone();
@@ -220,20 +227,7 @@ impl RemoteRecording {
             shared,
             stop_flag,
             reader: Some(reader),
-            started: Instant::now(),
         })
-    }
-
-    pub fn level(&self) -> f32 {
-        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.started.elapsed().min(MAX_DURATION)
-    }
-
-    pub fn capped(&self) -> bool {
-        self.shared.capped.load(Ordering::Relaxed)
     }
 
     pub fn stop(mut self, save_dir: &Path) -> Result<SavedAudio> {
@@ -395,32 +389,31 @@ impl Mic {
         }
     }
 
-    pub fn level(&self) -> f32 {
+    fn shared(&self) -> Option<&Shared> {
         match self {
             #[cfg(any(target_os = "macos", feature = "local-mic"))]
-            Mic::Real(r) => r.level(),
-            Mic::Remote(r) => r.level(),
+            Mic::Real(r) => Some(&r.shared),
+            Mic::Remote(r) => Some(&r.shared),
+            Mic::Fake(_) => None,
+        }
+    }
+
+    pub fn level(&self) -> f32 {
+        match self {
             Mic::Fake(f) => f.level_at(Instant::now()),
+            _ => self.shared().map_or(0.0, Shared::level),
         }
     }
 
     pub fn elapsed(&self) -> Duration {
         match self {
-            #[cfg(any(target_os = "macos", feature = "local-mic"))]
-            Mic::Real(r) => r.elapsed(),
-            Mic::Remote(r) => r.elapsed(),
             Mic::Fake(f) => f.started.elapsed().min(MAX_DURATION),
+            _ => self.shared().map_or(Duration::ZERO, Shared::elapsed),
         }
     }
 
     pub fn capped(&self) -> bool {
-        self.elapsed() >= MAX_DURATION
-            || match self {
-                #[cfg(any(target_os = "macos", feature = "local-mic"))]
-                Mic::Real(r) => r.capped(),
-                Mic::Remote(r) => r.capped(),
-                Mic::Fake(_) => false,
-            }
+        self.elapsed() >= MAX_DURATION || self.shared().is_some_and(Shared::capped)
     }
 
     pub fn stop(self, save_dir: &Path) -> Result<SavedAudio> {
@@ -542,7 +535,7 @@ impl Sink {
     fn new(channels: usize, rate: u32) -> (Self, Receiver<Vec<i16>>) {
         let (tx, rx) = mpsc::channel();
         let sink = Self {
-            shared: Arc::new(Shared::default()),
+            shared: Arc::new(Shared::new()),
             tx,
             channels,
             resampler: Resampler::new(rate, SAMPLE_RATE),
@@ -860,7 +853,7 @@ mod tests {
 
         let rec = RemoteRecording::start(&addr).unwrap();
         std::thread::sleep(Duration::from_millis(80));
-        assert!(rec.level() > 0.05, "expected non-zero live RMS level");
+        assert!(rec.shared.level() > 0.05, "expected non-zero live RMS level");
         let dir = tempfile::tempdir().unwrap();
         let att = rec.stop(dir.path()).unwrap();
         let _ = server.join();

@@ -1,7 +1,6 @@
 //! End-to-end engine tests against the scripted model: real tools, real QuickJS, real shell.
 
 use chicken_core::engine::{Engine, EngineHandle, EngineOptions};
-use chicken_core::profile::ToolMode;
 use chicken_core::testing::{ScriptedModel, Step, call, code, edit, text};
 use chicken_core::types::{AgentEvent, HistoryItem, QuestionAnswer, QuestionResponse};
 use serde_json::json;
@@ -32,15 +31,12 @@ fn options(dir: &Path, model: &ScriptedModel) -> EngineOptions {
 async fn engine(
     dir: &Path,
     model: &ScriptedModel,
-    mode: ToolMode,
 ) -> (Engine, EngineHandle, mpsc::UnboundedReceiver<AgentEvent>) {
-    let mut opts = options(dir, model);
-    opts.tool_mode = mode;
-    Engine::new(opts).await.unwrap()
+    Engine::new(options(dir, model)).await.unwrap()
 }
 
-async fn outputs(dir: &Path, model: &ScriptedModel, mode: ToolMode, prompt: &str) -> Vec<String> {
-    let (mut eng, _h, _ev) = engine(dir, model, mode).await;
+async fn outputs(dir: &Path, model: &ScriptedModel, prompt: &str) -> Vec<String> {
+    let (mut eng, _h, _ev) = engine(dir, model).await;
     eng.run_turn(prompt, vec![]).await.unwrap();
     tool_outputs(eng.history())
 }
@@ -108,7 +104,7 @@ async fn direct_tools_read_edit_bash() {
         ],
         vec![text("Done.")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     let report = eng.run_turn("change two", vec![]).await.unwrap();
 
     assert_eq!(report.final_text, "Done.");
@@ -149,7 +145,7 @@ async fn failed_patch_changes_nothing() {
         )],
         vec![text("ok")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
     assert!(
         outs[0].starts_with("Error:") && outs[0].contains("No files changed"),
@@ -175,7 +171,7 @@ async fn code_mode_state_persists_and_redeclares() {
         vec![code("throw new Error('boom')")],
         vec![text("done")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(outs[0], "41");
     assert!(
         outs[1].contains("logged") && outs[1].ends_with("102"),
@@ -204,7 +200,7 @@ async fn code_bash_throws_on_failure_unless_nothrow() {
         )],
         vec![text("done")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(outs[0], "4");
     assert!(
         outs[1].starts_with("2:bash exited 2") && outs[1].contains("bad"),
@@ -226,7 +222,7 @@ async fn cancel_kills_running_bash_and_keeps_history_consistent() {
         ],
         vec![text("after")],
     ]);
-    let (mut eng, h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, _ev) = engine(&dir, &model).await;
     let h2 = h.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -265,7 +261,7 @@ async fn cancel_kills_running_bash_and_keeps_history_consistent() {
 async fn cancel_interrupts_code_loop_and_stuck_promise() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![]);
-    let (mut eng, h, mut events) = engine(&dir, &model, ToolMode::Code).await;
+    let (mut eng, h, mut events) = engine(&dir, &model).await;
 
     for (script, check, expected, interruption) in [
         (
@@ -337,7 +333,7 @@ async fn steers_bundle_after_commentary_and_all_tools_without_interrupting() {
         vec![text("I will check that too."), code("6 * 7")],
         vec![text("done")],
     ]);
-    let (mut eng, h, mut events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut events) = engine(&dir, &model).await;
     let steer = async {
         while let Some(event) = events.recv().await {
             match event {
@@ -389,7 +385,7 @@ async fn media_steers_reach_the_next_request_with_their_text() {
         vec![call("bash", json!({"command":"echo ready"})), Step::Wait(gate.clone())],
         vec![text("received")],
     ]);
-    let (mut eng, h, mut events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut events) = engine(&dir, &model).await;
     let image = ImageAttachment {
         path: "shot.png".into(),
         mime_type: "image/png".into(),
@@ -436,7 +432,7 @@ async fn late_steer_continues_final_answer_once_and_can_be_revised() {
         vec![text("first answer"), Step::Wait(finish.clone())],
         vec![text("handled late steer")],
     ]);
-    let (mut eng, h, mut events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut events) = engine(&dir, &model).await;
     let steer = async {
         while let Some(ev) = events.recv().await {
             if matches!(ev, AgentEvent::TextDelta { phase: Some(p), .. } if p == "final_answer") {
@@ -471,7 +467,7 @@ async fn read_only_calls_run_in_parallel() {
         .collect();
     calls.push(call("bash", json!({"command": "echo after-reads"})));
     let model = ScriptedModel::new(vec![calls, vec![text("ok")]]);
-    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(outs.len(), 7);
     for i in 0..6 {
         assert!(
@@ -494,7 +490,7 @@ async fn reads_observe_mutations_in_model_order() {
         ],
         vec![text("done")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Hybrid, "change").await;
+    let outs = outputs(&dir, &model, "change").await;
     assert!(outs[0].contains("before"), "{outs:?}");
     assert!(outs[2].contains("after"), "{outs:?}");
 }
@@ -510,7 +506,7 @@ async fn background_job_result_reaches_model() {
         vec![call("bash", json!({"command": "sleep 1"}))],
         vec![text("saw it")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert!(outs[0].contains("background as job_"), "{}", outs[0]);
     let reqs = model.requests();
     assert!(reqs[2].iter().any(|item| matches!(item, HistoryItem::User {
@@ -537,7 +533,7 @@ async fn subagents_run_in_parallel_and_report_back() {
         vec![text("report two")],
         vec![text("done")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(outs[0], "report one | report two");
     // The forked subagent saw the parent's conversation; the fresh one did not.
     let reqs = model.requests();
@@ -555,7 +551,7 @@ async fn user_compact_keeps_js_state_and_rolling_user_words_across_compactions()
         vec![code("globalThis.persisted")],
         vec![text("still alive")],
     ]);
-    let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Code).await;
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
     let first_session = eng.session_id().await;
 
     // Message 1 is casual; Message 2 is the real task. Both must survive verbatim
@@ -594,7 +590,7 @@ async fn subagents_receive_identity_facts_fresh_and_forked() {
         vec![text("forked ok")],
         vec![text("all done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Code).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     eng.run_turn("parent context", vec![]).await.unwrap();
     let reqs = model.requests();
     let fresh_msgs = subagent_messages(&reqs, "fresh task");
@@ -631,7 +627,7 @@ async fn bash_stdin_opt_in_enables_jobs_input() {
         "#)],
         vec![text("done")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "test stdin").await;
+    let outs = outputs(&dir, &model, "test stdin").await;
     let out: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
     assert!(
         out["err"].as_str().unwrap_or("").contains("stdin: true"),
@@ -658,7 +654,7 @@ async fn wait_suspends_for_job_agent_and_returns_idle_when_empty() {
         vec![text("hi from child")],
         vec![text("all waited")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "test wait").await;
+    let outs = outputs(&dir, &model, "test wait").await;
     let out: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
     assert_eq!(out["idle"]["event"], "idle", "{out}");
     assert_eq!(out["woke"]["event"], "agent_finished", "{out}");
@@ -733,7 +729,7 @@ async fn conversation_log_keeps_messages_and_counts_tool_calls() {
         vec![call("read", json!({"path": "missing.txt"}))],
         vec![text("all checked")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     eng.run_turn("check things", vec![]).await.unwrap();
     let log = std::fs::read_to_string(eng.session_dir().await.join("conversation.md")).unwrap();
     assert!(log.contains("check things"));
@@ -869,7 +865,7 @@ async fn bad_tool_input_is_reported_not_fatal() {
         ],
         vec![text("recovered")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     let r = eng.run_turn("go", vec![]).await.unwrap();
     assert_eq!(r.final_text, "recovered");
     let outs = tool_outputs(eng.history());
@@ -891,7 +887,7 @@ async fn resume_picker_excludes_empty_threads_subagents_and_other_directories() 
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![vec![text("reply")], vec![text("child")]]);
     let home = options(&dir, &model).home;
-    let (mut engine, _, _) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut engine, _, _) = engine(&dir, &model).await;
     engine.run_turn("hello\n  world", vec![]).await.unwrap();
     let mut child = options(&dir, &model);
     child.depth = 1;
@@ -917,7 +913,7 @@ async fn resume_picker_excludes_empty_threads_subagents_and_other_directories() 
 async fn resume_restores_history() {
     let (_d, dir) = tmp();
     let model = ScriptedModel::new(vec![vec![text("first")], vec![text("second")]]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     eng.run_turn("hello", vec![]).await.unwrap();
     let id = eng.session_id().await;
     let n = eng.history().len();
@@ -947,7 +943,7 @@ async fn subagent_activity_is_forwarded_under_parent_activity() {
         vec![text("child report")],
         vec![text("done")],
     ]);
-    let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Code).await;
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
     eng.run_turn("go", vec![]).await.unwrap();
     let events = drain(&mut ev);
     let agent_activity = events
@@ -987,7 +983,7 @@ async fn interrupt_stops_subagent_foreground_work() {
         vec![text("child report")],
         vec![text("after")],
     ]);
-    let (mut eng, h, _ev) = engine(&dir, &model, ToolMode::Code).await;
+    let (mut eng, h, _ev) = engine(&dir, &model).await;
     let h2 = h.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1018,7 +1014,7 @@ async fn subagent_wakes_for_its_own_job_and_reports_again() {
         ("start a build", vec![text("build passed")]),
         ("go", vec![text("saw it")]),
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     eng.run_turn("go", vec![]).await.unwrap();
     let reqs = model.requests();
     let woke = reqs
@@ -1045,7 +1041,7 @@ async fn background_subagent_and_parent_message_each_other() {
         ("helper", vec![text("helper done")]),
         ("go", vec![text("got it")]),
     ]);
-    let (mut eng, h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, _ev) = engine(&dir, &model).await;
     let report = eng.run_turn("go", vec![]).await.unwrap();
     assert_eq!(report.final_text, "waiting on helper");
     assert!(tool_outputs(eng.history())[0].starts_with("Started agent-1 in the background"));
@@ -1081,7 +1077,7 @@ async fn message_to_unknown_or_missing_parent_is_an_error() {
         ],
         vec![text("ok")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Hybrid, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert!(outs[0].contains("no parent"), "{}", outs[0]);
     assert!(outs[1].contains("no subagent named"), "{}", outs[1]);
 }
@@ -1102,7 +1098,7 @@ async fn direct_agent_calls_run_in_parallel_without_framing() {
         vec![text("report")],
         vec![text("done")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     let t = Instant::now();
     eng.run_turn("go", vec![]).await.unwrap();
     assert!(t.elapsed() < Duration::from_millis(1900), "{:?}", t.elapsed());
@@ -1127,7 +1123,7 @@ async fn finished_background_job_wakes_an_idle_engine() {
         vec![text("it's building")],
         vec![text("build finished")],
     ]);
-    let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
     let report = eng.run_turn("build it", vec![]).await.unwrap();
     assert_eq!(report.final_text, "it's building");
     assert_eq!(eng.running_jobs().await, 1);
@@ -1169,7 +1165,7 @@ async fn user_can_stop_one_subagent_and_the_parent_carries_on() {
         )],
         vec![text("parent carried on")],
     ]);
-    let (mut eng, h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut ev) = engine(&dir, &model).await;
     let stopper = async {
         let (id, _) = spawned(&mut ev).await;
         assert_eq!(h.agents(), vec![id.clone()]);
@@ -1200,7 +1196,7 @@ async fn user_can_steer_a_running_subagent_and_reopen_its_thread() {
         vec![text("child done")],
         vec![text("ok")],
     ]);
-    let (mut eng, h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut ev) = engine(&dir, &model).await;
     let steerer = async {
         let (id, session) = spawned(&mut ev).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1250,7 +1246,7 @@ async fn activity_events_name_their_tool_call() {
         ],
         vec![text("ok")],
     ]);
-    let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
     eng.run_turn("go", vec![]).await.unwrap();
     let calls: Vec<String> = eng
         .history()
@@ -1279,7 +1275,7 @@ async fn effort_change_is_pending_until_the_next_request() {
         vec![call("bash", json!({"command": "sleep 0.4"}))],
         vec![text("ok")],
     ]);
-    let (mut eng, h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, h, mut ev) = engine(&dir, &model).await;
     let h2 = h.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1309,7 +1305,7 @@ async fn js_read_returns_exact_file_contents() {
         )],
         vec![text("ok")],
     ]);
-    let outs = outputs(&dir, &model, ToolMode::Code, "go").await;
+    let outs = outputs(&dir, &model, "go").await;
     assert_eq!(
         outs[0],
         r#""a" "a\n" "a\n\n" "a\r\nb\r\n" "b\r\n""#
@@ -1329,7 +1325,7 @@ async fn bash_uses_null_stdin_so_stdin_sniffing_commands_never_hang() {
         vec![call("bash", json!({"command": "cat && echo done", "timeout_ms": 1500}))],
         vec![text("ok")],
     ]);
-    let (mut eng, _h, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
     eng.run_turn("go", vec![]).await.unwrap();
     let out = &tool_outputs(eng.history())[0];
     assert!(out.contains("exit 0") && out.contains("done"), "{out}");
@@ -1349,7 +1345,7 @@ async fn the_main_thread_knows_someone_is_there_and_fresh_subagents_do_not() {
         ("look around", vec![text("Looked.")]),
         ("go", vec![text("Done.")]),
     ]);
-    let (mut engine, _handle, _events) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut engine, _handle, _events) = engine(&dir, &model).await;
     engine.run_turn("go", vec![]).await.unwrap();
     for request in model.requests() {
         let HistoryItem::Developer { text } = &request[0] else { panic!("no developer message") };
@@ -1622,7 +1618,7 @@ async fn python_syntax_check_is_isolated_from_repo_modules() {
         )],
         vec![text("edited")],
     ]);
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     eng.run_turn("edit app.py", vec![]).await.unwrap();
     assert!(
         !pwned.exists(),
@@ -1668,7 +1664,7 @@ async fn ask_direct_tool_is_nonblocking_and_delivers_answer_via_wakeup() {
         // Turn 2 (wakeup when user answers): model sees the answer.
         vec![text("Using SQLite.")],
     ]);
-    let (mut eng, handle, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, handle, mut ev) = engine(&dir, &model).await;
     handle.enable_question_ui();
 
     // First turn completes WITHOUT the user answering yet!
@@ -1777,7 +1773,7 @@ log(JSON.stringify({ res, ev }));"#,
         )],
         vec![text("Got it.")],
     ]);
-    let (mut eng, handle, mut ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, handle, mut ev) = engine(&dir, &model).await;
     handle.enable_question_ui();
 
     let h = handle.clone();
@@ -1820,7 +1816,7 @@ async fn ask_fails_fast_when_headless() {
         )],
         vec![text("Proceeding with default.")],
     ]);
-    let (mut eng, _handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _handle, _ev) = engine(&dir, &model).await;
     let report = eng.run_turn("headless", vec![]).await.unwrap();
     assert_eq!(report.final_text, "Proceeding with default.");
     let outs = tool_outputs(eng.history());
@@ -1879,7 +1875,7 @@ log(JSON.stringify({
         vec![text("All checks passed.")],
     ]);
 
-    let (mut eng, _h, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
     let report = eng.run_turn("check instruments", vec![]).await.unwrap();
     assert_eq!(report.final_text, "All checks passed.");
     let out = &tool_outputs(eng.history())[0];
@@ -1917,7 +1913,7 @@ async fn loop_tool_schedules_and_wakes_idle_engine() {
         // Turn 2: woken automatically when the loop fires.
         vec![text("Loss is 0.42 and dropping.")],
     ]);
-    let (mut eng, handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, handle, _ev) = engine(&dir, &model).await;
     let r1 = eng.run_turn("watch training for me", vec![]).await.unwrap();
     assert_eq!(r1.final_text, "Scheduled a 1s check.");
     assert_eq!(handle.list_loops().len(), 1);
@@ -1945,7 +1941,7 @@ async fn btw_uses_cached_history_without_polluting_thread() {
         vec![text("Initial reply about emerald widgets.")],
         vec![text("They are emerald because of the theme.")],
     ]);
-    let (mut eng, handle, _ev) = engine(&dir, &model, ToolMode::Hybrid).await;
+    let (mut eng, handle, _ev) = engine(&dir, &model).await;
     eng.run_turn("Explain emerald widgets", vec![]).await.unwrap();
     let history_before = eng.history().len();
 
@@ -2034,7 +2030,6 @@ async fn retry_after_stalled_request_delivers_queued_user_steer() {
     let mut opts = EngineOptions::new(dir.clone(), model.clone());
     opts.home = dir.with_file_name("state");
     opts.connect_mcp = false;
-    opts.tool_mode = ToolMode::Hybrid;
     let (mut eng, handle, _ev) = Engine::new(opts).await.unwrap();
     *model.handle.lock().unwrap() = Some(handle);
 

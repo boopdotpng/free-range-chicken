@@ -12,7 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::sync::{Arc, Mutex};
 
-const BAR_CELLS: usize = 20;
 const LABEL_COL: usize = 12;
 
 #[derive(Clone, Debug)]
@@ -33,15 +32,8 @@ impl UsagePanel {
     }
 }
 
-fn fmt_toks(n: u64) -> String {
-    tokens(n)
-}
-
 fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
     let rem = w.remaining_percent();
-    let filled = ((rem / 100.0) * BAR_CELLS as f64).round() as usize;
-    let filled = filled.min(BAR_CELLS);
-    let empty = BAR_CELLS - filled;
     let (bar_color, pct_color) = if rem <= 10.0 {
         (failed(), failed())
     } else if rem <= 25.0 {
@@ -49,10 +41,11 @@ fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
     } else {
         (green(), ink())
     };
+    let [bar_fill, bar_empty] = super::panel::meter(rem / 100.0, bar_color);
     let spans = vec![
         Span::styled(format!("{label:<LABEL_COL$}"), dim()),
-        Span::styled("▰".repeat(filled), bar_color),
-        Span::styled("▱".repeat(empty), rule()),
+        bar_fill,
+        bar_empty,
         Span::styled(format!("  {:>3.0}% left", rem), pct_color),
         Span::styled(format!(" · {}", w.reset_label()), muted()),
     ];
@@ -126,13 +119,7 @@ impl Component for UsagePanel {
         let panel = canvas.panel(area, (limit_lines.len() + 8) as u16, "Usage ", "");
         let row = super::panel::rows(panel);
         if let Some(plan) = plan_badge {
-            let badge = format!(" {plan} ");
-            let bw = badge.width() as u16;
-            if panel.width > bw + 14 {
-                let bx = panel.right().saturating_sub(bw + 2);
-                Span::styled(badge, muted())
-                    .render(Rect::new(bx, panel.y, bw, 1), canvas.buf);
-            }
+            canvas.panel_badge(panel, &format!(" {plan} "), muted(), 14);
         }
 
         // Open chat cumulative tokens (main + any subagents).
@@ -150,13 +137,13 @@ impl Component for UsagePanel {
         } else {
             let mut spans = vec![
                 Span::styled(format!("{:<LABEL_COL$}", "Chat"), dim()),
-                Span::styled(format!("{} in", fmt_toks(tot.input_tokens)), ink()),
+                Span::styled(format!("{} in", tokens(tot.input_tokens)), ink()),
                 Span::styled(" · ", rule()),
-                Span::styled(format!("{} out", fmt_toks(tot.output_tokens)), ink()),
+                Span::styled(format!("{} out", tokens(tot.output_tokens)), ink()),
             ];
             if tot.reasoning_output_tokens > 0 {
                 spans.push(Span::styled(
-                    format!(" ({} reasoning)", fmt_toks(tot.reasoning_output_tokens)),
+                    format!(" ({} reasoning)", tokens(tot.reasoning_output_tokens)),
                     muted(),
                 ));
             }
@@ -172,8 +159,7 @@ impl Component for UsagePanel {
 
         // Row 3: Cache breakdown.
         let cache_line = if tot.input_tokens > 0 {
-            let pct = 100.0 * tot.cached_input_tokens as f64 / tot.input_tokens.max(1) as f64;
-            let uncached = tot.input_tokens.saturating_sub(tot.cached_input_tokens);
+            let pct = 100.0 * tot.cache_hit_ratio();
             let pct_color = if pct >= 70.0 {
                 green()
             } else if pct >= 35.0 {
@@ -187,8 +173,8 @@ impl Component for UsagePanel {
                 Span::styled(
                     format!(
                         " · {} cached · {} uncached",
-                        fmt_toks(tot.cached_input_tokens),
-                        fmt_toks(uncached),
+                        tokens(tot.cached_input_tokens),
+                        tokens(tot.uncached_input_tokens()),
                     ),
                     muted(),
                 ),

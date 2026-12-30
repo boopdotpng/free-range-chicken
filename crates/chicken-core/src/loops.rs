@@ -73,21 +73,9 @@ pub fn format_interval(mut secs: u64) -> String {
 /// Format a live countdown to the next firing (`4m 12s`, `1h 19m`, `18s`, `now`).
 pub fn format_countdown(secs: u64) -> String {
     if secs == 0 {
-        return "now".to_owned();
-    }
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    let (total, major, minor) = if secs < 3_600 {
-        (secs, 'm', 's')
+        "now".to_owned()
     } else {
-        (secs / 60, 'h', 'm')
-    };
-    let (n, remainder) = (total / 60, total % 60);
-    if remainder == 0 {
-        format!("{n}{major}")
-    } else {
-        format!("{n}{major} {remainder:02}{minor}")
+        crate::types::format_duration_secs(secs)
     }
 }
 

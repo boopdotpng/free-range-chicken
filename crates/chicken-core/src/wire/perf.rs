@@ -11,7 +11,7 @@ async fn perf_websocket() {
     let mut connects = vec![];
     let mut pings = vec![];
     let mut deltas = vec![];
-    let client = CodexWireClient::new(reqwest::Client::new());
+    let client = CodexModel::new(reqwest::Client::new());
     let cfg = RequestConfig {
         model: "offline".into(),
         effort: ReasoningEffort::High,
@@ -71,13 +71,13 @@ async fn perf_websocket() {
             connected_at: Instant::now(),
             last_response_id: Some("prev".into()),
             last_input_len: history.len() - 1,
-            last_static_fingerprint: CodexWireClient::static_fingerprint(&cfg),
+            last_static_fingerprint: CodexModel::static_fingerprint(&cfg),
         });
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_cancel, rx) = watch::channel(false);
         let t = Instant::now();
         let turn = client
-            .stream_turn(&creds, &cfg, &history, tx, rx)
+            .stream_turn_with_creds(&creds, &cfg, &history, tx, rx)
             .await
             .unwrap();
         deltas.push(t.elapsed().as_nanos());

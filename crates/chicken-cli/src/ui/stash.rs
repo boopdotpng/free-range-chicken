@@ -1,10 +1,10 @@
 //! Quiet 1-line indicator directly above the composer's top rule when the thread has one or
 //! more prompts stashed via `Ctrl+S`. Clicking it or pressing `Ctrl+S` on an empty composer
 //! pops the top stash back into the input box.
+use super::queue::one_line_ellipsis;
 use super::theme::{dim, muted};
 use super::wrap::truncate;
 use super::{Canvas, Component, Cx};
-use chicken_view::format::one_line;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
@@ -46,17 +46,7 @@ impl Component for StashLine {
         let hint = "  · ctrl+s restore";
         let prefix_w = 2 + heading.len();
         let preview_room = width.saturating_sub(prefix_w + hint.len()).max(8);
-        let raw_preview = one_line(&top.text, preview_room);
-        let preview = if top.text.trim().lines().count() > 1 && !raw_preview.ends_with('…') {
-            let clipped = one_line(&top.text, preview_room.saturating_sub(1).max(1));
-            if clipped.ends_with('…') {
-                clipped
-            } else {
-                format!("{clipped}…")
-            }
-        } else {
-            raw_preview
-        };
+        let preview = one_line_ellipsis(&top.text, preview_room);
         let spans = vec![
             Span::styled("› ", dim()),
             Span::styled(heading, muted()),

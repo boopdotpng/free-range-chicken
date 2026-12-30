@@ -5,7 +5,7 @@ use super::{
 };
 use crate::activity::{self, StepKind};
 use crate::format::{clean, one_line};
-use crate::stretch::{Outcome, Step};
+use crate::stretch::Outcome;
 use chicken_core::engine::{YOLO_DISABLED_NOTICE, YOLO_ENABLED_NOTICE, is_legacy_job_notification};
 use chicken_core::handoff::{COMPACTION_HEADER, previous_transcript};
 use chicken_core::types::{HistoryItem, UserSource};
@@ -98,24 +98,7 @@ impl Session {
                         ask_calls.insert(call_id.as_str());
                         continue;
                     }
-                    let (kind, targets) = activity::from_call(name, arguments);
-                    let mut step = Step::new(None, name, now);
-                    step.base = kind;
-                    step.targets = targets;
-                    step.paths = activity::paths_from_call(name, arguments);
-                    step.command = activity::command_from_call(name, arguments);
-                    if name == "code" {
-                        let code_src = serde_json::from_str::<serde_json::Value>(arguments)
-                            .ok()
-                            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
-                            .unwrap_or_else(|| arguments.clone());
-                        let hint = activity::code_preview(&code_src);
-                        if !hint.is_empty() {
-                            step.code_hint = Some(hint);
-                        }
-                    }
-                    step.ended = Some(now);
-                    step.outcome = if step.command.is_some() { Outcome::Unknown } else { Outcome::Ok };
+                    let step = activity::step_from_call(name, arguments, now);
                     pending_calls.insert(call_id, self.add_step(step));
                 }
                 HistoryItem::ToolOutput { call_id, output, .. } => {

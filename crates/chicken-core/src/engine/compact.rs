@@ -207,8 +207,6 @@ impl Engine {
         let facts = handoff_message(&HandoffFacts {
             header: COMPACTION_HEADER,
             origin: origin.as_ref(),
-            note: None,
-            note_by_model: false,
             recent: &recent,
             live: &live,
             git_status: git.as_deref(),

@@ -1,9 +1,10 @@
 //! `/btw <question>`: ephemeral scrollable side-question card that streams a concise reply
 //! against the thread's cached context without touching conversation history or interrupting
 //! a running turn.
+use super::blocks::{hanging, prefixed};
 use super::markdown;
 use super::theme::{accent, dim, failed, muted, paper};
-use super::wrap::{truncate, wrap};
+use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -73,21 +74,26 @@ impl Component for BtwPanel {
         let inner_w = (area.width - 4) as usize;
 
         // Build body rows: question header, blank gap, then live Markdown answer.
-        let mut body: Vec<Line<'static>> = Vec::new();
-        let q_spans = [Span::styled(st.question.trim().to_owned(), muted())];
-        for (i, row) in wrap(&q_spans, inner_w - 2).into_iter().enumerate() {
-            let mut spans = vec![Span::styled(if i == 0 { "❯ " } else { "  " }, dim())];
-            spans.extend(row);
-            body.push(Line::from(spans).style(Style::new().bg(paper())));
-        }
+        let mut body: Vec<Line<'static>> = prefixed(
+            "❯ ",
+            "  ",
+            Style::new().fg(dim()),
+            &[Span::styled(st.question.trim().to_owned(), muted())],
+            inner_w,
+        )
+        .into_iter()
+        .map(|l| l.style(Style::new().bg(paper())))
+        .collect();
         body.push(Line::default());
 
         if let Some(err) = &st.error {
-            for row in wrap(&[Span::styled(err.clone(), failed())], inner_w - 2) {
-                let mut spans = vec![Span::styled("! ", failed())];
-                spans.extend(row);
-                body.push(Line::from(spans));
-            }
+            body.extend(prefixed(
+                "! ",
+                "! ",
+                Style::new().fg(failed()),
+                &[Span::styled(err.clone(), failed())],
+                inner_w,
+            ));
         } else if st.answer.is_empty() {
             let glyph = if cx.reduced_motion {
                 "✦".to_owned()
@@ -101,14 +107,7 @@ impl Component for BtwPanel {
             ]));
         } else {
             let md = markdown::render(&st.answer, inner_w - 2);
-            for (i, line) in md.into_iter().enumerate() {
-                let mut spans = vec![Span::styled(
-                    if i == 0 { "● " } else { "  " },
-                    Style::new().fg(accent()),
-                )];
-                spans.extend(line.spans);
-                body.push(Line::from(spans).style(line.style));
-            }
+            body.extend(hanging("● ", Style::new().fg(accent()), md));
         }
 
         // Cap height at ~55% of the transcript area so it stays a crisp, airy card.
@@ -138,13 +137,7 @@ impl Component for BtwPanel {
                 (self.scroll + visible_rows).min(body.len()),
                 body.len()
             );
-            let tw = tag.len() as u16;
-            if panel.width > tw + 16 {
-                Span::styled(tag, dim()).render(
-                    Rect::new(panel.right().saturating_sub(tw + 2), panel.y, tw, 1),
-                    canvas.buf,
-                );
-            }
+            canvas.panel_badge(panel, &tag, dim(), 16);
         }
 
         // Render visible body slice.

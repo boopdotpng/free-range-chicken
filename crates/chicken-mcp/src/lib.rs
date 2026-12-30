@@ -45,17 +45,14 @@ pub struct McpToolInfo {
 }
 
 impl McpToolInfo {
-    fn identity(&self) -> Value {
-        let mut obj = json!({"name": self.name});
+    fn brief(&self) -> Value {
+        let mut obj = json!({
+            "name": self.name,
+            "summary": self.summary(),
+        });
         if let Some(title) = &self.title {
             obj["title"] = title.clone().into();
         }
-        obj
-    }
-
-    fn brief(&self) -> Value {
-        let mut obj = self.identity();
-        obj["summary"] = self.summary().into();
         if let Some(ann) = &self.annotations {
             obj["annotations"] = ann.clone();
         }
@@ -93,8 +90,6 @@ pub struct McpCallOutput {
     pub content: Vec<Value>,
     /// Original MCP `structuredContent` field, if returned by the server.
     pub structured_content: Option<Value>,
-    /// Raw JSON-RPC `result` object from `tools/call`.
-    pub raw: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +159,39 @@ pub struct ServerSummary {
     pub schema_bytes: usize,
 }
 
+impl ServerSummary {
+    fn to_json(&self, detailed: bool) -> Value {
+        let mut obj = json!({
+            "name": self.name,
+            "jsName": self.js_name,
+            "transport": self.transport,
+            "toolCount": self.tools.len(),
+            "protocolVersion": self.protocol_version,
+        });
+        if detailed {
+            obj["serverInfo"] = self.server_info.clone().unwrap_or(Value::Null);
+            obj["capabilities"] = self.capabilities.clone().unwrap_or(Value::Null);
+            obj["schemaBytes"] = self.schema_bytes.into();
+            obj["hasInstructions"] = self.instructions.is_some().into();
+        }
+        obj
+    }
+}
+
+/// Ancestor directories from the project root (git root or home boundary) down to `cwd`.
+pub fn project_ancestors(cwd: &Path) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    let mut dirs = Vec::new();
+    for dir in cwd.ancestors() {
+        dirs.push(dir.to_path_buf());
+        if dir.join(".git").exists() || home.as_deref() == Some(dir) {
+            break;
+        }
+    }
+    dirs.reverse();
+    dirs
+}
+
 pub fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -180,19 +208,10 @@ pub fn sanitize_ident(s: &str) -> String {
 /// Reads `.mcp.json` (Claude Code format) and merges optional timeout hints from `.codex/config.toml`.
 /// Never leaks servers from unrelated directories.
 pub fn discover_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
-    let home = dirs::home_dir();
-    let mut dirs_to_check = Vec::new();
-    for dir in cwd.ancestors() {
-        dirs_to_check.push(dir);
-        if dir.join(".git").exists() || home.as_deref() == Some(dir) {
-            break;
-        }
-    }
-
     // Load from root down to cwd so closer directories override.
     let mut map = HashMap::new();
     let mut codex_timeouts = HashMap::new();
-    for dir in dirs_to_check.into_iter().rev() {
+    for dir in project_ancestors(cwd) {
         if let Ok(raw) = std::fs::read_to_string(dir.join(".codex/config.toml"))
             && let Ok(val) = toml::from_str::<toml::Value>(&raw)
             && let Some(tbl) = val.get("mcp_servers").and_then(toml::Value::as_table)
@@ -248,6 +267,18 @@ impl Transport {
             Self::Http(c) => c.rpc(method, params, timeout).await,
         }
     }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        match self {
+            Self::Stdio(c) => c.notify(method, params).await,
+            Self::Http(c) => c.notify(method, params).await,
+        }
+    }
+}
+
+fn is_rpc_reply(msg: &Value) -> bool {
+    msg.get("method").is_none()
+        && (msg.get("result").is_some() || msg.get("error").is_some_and(|v| !v.is_null()))
 }
 
 fn rpc_result(mut msg: Value, prefix: &str) -> Result<Value> {
@@ -329,9 +360,7 @@ impl StdioClient {
                             continue;
                         }
                         if let Ok(msg) = serde_json::from_slice::<Value>(trimmed)
-                            && msg.get("method").is_none()
-                            && (msg.get("result").is_some()
-                                || msg.get("error").is_some_and(|v| !v.is_null()))
+                            && is_rpc_reply(&msg)
                             && let Some(id) = msg["id"].as_u64()
                             && let Some(tx) = pending_reader
                                 .lock()
@@ -539,11 +568,7 @@ impl HttpClient {
                 }
                 let msg: Value = serde_json::from_str(data)
                     .map_err(|e| McpError::new(Protocol, format!("invalid MCP event: {e}")))?;
-                if msg["id"].as_u64() == Some(id)
-                    && msg.get("method").is_none()
-                    && (msg.get("result").is_some()
-                        || msg.get("error").is_some_and(|v| !v.is_null()))
-                {
+                if msg["id"].as_u64() == Some(id) && is_rpc_reply(&msg) {
                     break msg;
                 }
             }
@@ -686,32 +711,10 @@ impl McpManager {
         out
     }
 
-    pub async fn total_schema_bytes(&self) -> usize {
-        self.registry
-            .lock()
-            .await
-            .servers
-            .values()
-            .map(|s| s.summary.schema_bytes)
-            .sum()
-    }
-
     /// Canonical server entries with JS aliases and connection metadata.
     pub async fn servers_json(&self) -> Value {
         let list = self.list_summaries().await;
-        Value::Array(
-            list.into_iter()
-                .map(|s| {
-                    json!({
-                        "name": s.name,
-                        "jsName": s.js_name,
-                        "transport": s.transport,
-                        "toolCount": s.tools.len(),
-                        "protocolVersion": s.protocol_version,
-                    })
-                })
-                .collect(),
-        )
+        Value::Array(list.iter().map(|s| s.to_json(false)).collect())
     }
 
     /// Connection diagnostics: connected server protocol/info/capabilities plus init failures.
@@ -719,17 +722,7 @@ impl McpManager {
         let list = self.list_summaries().await;
         let errs = self.init_errors.lock().await.clone();
         json!({
-            "servers": list.into_iter().map(|s| json!({
-                "name": s.name,
-                "jsName": s.js_name,
-                "transport": s.transport,
-                "protocolVersion": s.protocol_version,
-                "serverInfo": s.server_info,
-                "capabilities": s.capabilities,
-                "toolCount": s.tools.len(),
-                "schemaBytes": s.schema_bytes,
-                "hasInstructions": s.instructions.is_some(),
-            })).collect::<Vec<_>>(),
+            "servers": list.iter().map(|s| s.to_json(true)).collect::<Vec<_>>(),
             "errors": errs,
         })
     }
@@ -891,16 +884,17 @@ fn tool_to_json(
     include_annotations: bool,
     include_output_schema: bool,
 ) -> Value {
-    let mut obj = t.identity();
-    obj["description"] = t.description.clone().into();
-    if include_schema {
-        obj["inputSchema"] = t.input_schema.clone();
-    }
-    if include_output_schema && let Some(os) = &t.output_schema {
-        obj["outputSchema"] = os.clone();
-    }
-    if include_annotations && let Some(ann) = &t.annotations {
-        obj["annotations"] = ann.clone();
+    let mut obj = serde_json::to_value(t).unwrap_or_default();
+    if let Some(map) = obj.as_object_mut() {
+        if !include_schema {
+            map.remove("inputSchema");
+        }
+        if !include_output_schema {
+            map.remove("outputSchema");
+        }
+        if !include_annotations {
+            map.remove("annotations");
+        }
     }
     obj
 }
@@ -924,11 +918,7 @@ async fn connect_one(
     });
     let init_timeout = Duration::from_secs(30);
     let init_res = transport.rpc("initialize", init_params, init_timeout).await?;
-    let method = "notifications/initialized";
-    let _ = match &transport {
-        Transport::Stdio(c) => c.notify(method, json!({})).await,
-        Transport::Http(c) => c.notify(method, json!({})).await,
-    };
+    let _ = transport.notify("notifications/initialized", json!({})).await;
     let list_res = transport.rpc("tools/list", json!({}), init_timeout).await?;
     let mut tools = Vec::new();
     let mut schema_bytes = 0usize;
@@ -997,7 +987,6 @@ fn parse_call_output(res: Value) -> McpCallOutput {
         is_error,
         content,
         structured_content,
-        raw: res,
     }
 }
 

@@ -315,13 +315,8 @@ impl ModelClient for ScriptedModel {
             total_tokens: input_tokens + 50,
             ..Default::default()
         };
-        let _ = event_tx.send(WireEvent::Completed {
-            response_id: Some(self.next_id("resp")),
-            items: items.clone(),
-            usage: usage.clone(),
-            cache_drop_warning: None,
-        });
         Ok(TurnOutput {
+            response_id: Some(self.next_id("resp")),
             items,
             usage,
             ..Default::default()

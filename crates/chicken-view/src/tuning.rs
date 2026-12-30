@@ -73,8 +73,6 @@ pub fn doing(kind: StepKind) -> &'static str {
 
 /// Leads each queued message above the composer.
 pub const QUEUE_GLYPH: char = '↳';
-/// Marks a queued message that waits for its own turn rather than joining this one.
-pub const QUEUE_NEXT_TURN: &str = "After this reply · ";
 /// Queued messages listed before `+N more`.
 pub const QUEUE_ROWS: usize = 4;
 /// Between the effort the last request used and the one the next will use.
@@ -91,5 +89,3 @@ pub const TRANSCRIPT_MARGIN: u16 = 0;
 pub const WHEEL_ROWS: i32 = 1;
 /// Rows of the `/` command menu before it scrolls.
 pub const COMMAND_ROWS: usize = 6;
-/// Beside the turn clock while context compaction runs.
-pub const COMPACTING: &str = "compacting…";

@@ -29,6 +29,20 @@ async fn sleep_until(at: Option<Instant>) {
     }
 }
 
+#[cfg(unix)]
+async fn recv_signal(sig: &mut Option<tokio::signal::unix::Signal>) {
+    if let Some(s) = sig.as_mut() {
+        s.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn recv_signal(_sig: &mut Option<()>) {
+    std::future::pending::<()>().await;
+}
+
 /// The interactive chat. Returns why it exited: quit, `/new`, or `/resume` / subagent thread.
 pub async fn chat(
     engine: &mut Engine,
@@ -136,7 +150,6 @@ pub async fn chat(
         quit_until: None,
         quit_confirm: false,
         reduced_motion,
-        followups: VecDeque::new(),
         intro: Instant::now(),
         dirty: true,
         last_draw: Instant::now(),
@@ -147,7 +160,6 @@ pub async fn chat(
         persist: !opts.demo,
         mouse,
         bottom_row: None,
-        footer_cols: None,
         screen_height: crossterm::terminal::size().map_or(24, |s| s.1),
         focused: true,
         overlay_rect: None,
@@ -156,7 +168,6 @@ pub async fn chat(
         toast: None,
         stash: saved_stash,
         stash_browse: None,
-        stash_row: None,
         http: opts.http,
         thread_title: saved_title,
         title_requested: false,
@@ -170,30 +181,19 @@ pub async fn chat(
     crate::ui::highlight::preload();
     let mut keys = EventStream::new();
     #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    #[cfg(unix)]
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let (mut sigterm, mut sighup) = (
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok(),
+    );
+    #[cfg(not(unix))]
+    let (mut sigterm, mut sighup): (Option<()>, Option<()>) = (None, None);
     // Both loops prioritize terminal input over background updates. While a turn is
     // running, drain up to 64 engine events per frame to keep up with streaming text.
     let mut background = async |app: &mut App, events: &mut UnboundedReceiver<AgentEvent>, batch: usize| -> Next {
         tokio::select! {
             biased;
-            _ = async {
-                #[cfg(unix)]
-                if let Some(s) = sigterm.as_mut() {
-                    s.recv().await;
-                    return;
-                }
-                std::future::pending::<()>().await
-            } => return Next::Quit,
-            _ = async {
-                #[cfg(unix)]
-                if let Some(s) = sighup.as_mut() {
-                    s.recv().await;
-                    return;
-                }
-                std::future::pending::<()>().await
-            } => return Next::Quit,
+            _ = recv_signal(&mut sigterm) => return Next::Quit,
+            _ = recv_signal(&mut sighup) => return Next::Quit,
             Some(msg) = loaded.recv() => return app.loaded(msg),
             Some(stat) = diff_rx.recv() => {
                 app.diff.stat = Some(stat);
@@ -217,8 +217,7 @@ pub async fn chat(
         Next::Stay
     };
     loop {
-        let idle = if let Some(raw) = app.followups.pop_front() {
-            app.root().queue.next_turn_sent();
+        let idle = if let Some(raw) = app.root().queue.pop_next_turn_front() {
             Next::Send(raw)
         } else {
             app.draw()?;
@@ -255,10 +254,6 @@ pub async fn chat(
             Next::OpenThread(id) => {
                 app.shutdown_background().await;
                 return Ok(Exit::OpenThread(id));
-            }
-            Next::Send(raw) if matches!(raw.trim(), "/quit" | "/exit") => {
-                app.shutdown_background().await;
-                return Ok(Exit::Quit);
             }
             Next::Send(raw) => match app.command(&raw).await {
                 Some(start) => start,

@@ -5,21 +5,24 @@ mod jobs;
 mod search;
 
 pub use bash::{BashResult, clip_shell_output, head_tail_clip};
+pub use crate::types::one_line as truncate_one_line;
 pub use fs::{ReadResult, image_mime_for_path, rel_display};
 pub use jobs::{JobNotification, JobTable};
 
+use crate::engine::EngineCtx;
 use crate::security::FenceMode;
 use crate::session::SessionStore;
-use crate::types::{ActivityCategory, AgentEvent, ImageAttachment, QuestionSpec};
+use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chicken_mcp::McpManager;
 use fs::ReadCacheKey;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -43,53 +46,14 @@ pub struct SubagentReport {
     pub transcript: PathBuf,
 }
 
-pub struct SubagentRequest<'a> {
-    pub prompt: String,
-    pub fork: Option<bool>,
-    pub effort: Option<String>,
-    /// Return as soon as it starts; its report arrives later like a finished job.
-    pub background: bool,
-    /// The parent's `Agent` activity; child events are forwarded under it.
-    pub activity_id: String,
-    /// Resolves when the parent is interrupted.
-    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
-}
-
-pub struct WaitRequest<'a> {
-    pub job: Option<String>,
-    pub agent: Option<String>,
-    pub timeout_ms: Option<u64>,
-    /// Resolves when the caller is interrupted.
-    pub cancelled: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
-}
-
-pub struct AskRequest {
-    pub questions: Vec<QuestionSpec>,
-}
-
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct LoopRequest {
     pub action: String,
     pub interval: Option<String>,
     pub prompt: Option<String>,
     pub max_runs: Option<u64>,
     pub id: Option<String>,
-}
-
-/// Callback interface for `agent()`, `message()`, `wait()`, `ask()`, and `loop()` so the
-/// ToolBroker stays cleanly decoupled from the outer AgentEngine recursion.
-#[async_trait::async_trait]
-pub trait EngineHooks: Send + Sync {
-    async fn run_subagent(&self, req: SubagentRequest<'_>) -> Result<SubagentReport>;
-    /// Deliver `text` to a subagent by name, or to `"parent"` from a subagent. Never blocks.
-    async fn send_message(&self, to: &str, text: String) -> Result<String>;
-    /// Suspend until a background job finishes, a subagent finishes/messages, a user steer arrives,
-    /// `timeout_ms` elapses, or the turn is cancelled.
-    async fn wait_for(&self, req: WaitRequest<'_>) -> Result<Value>;
-    /// Present structured multiple-choice questions to the interactive user without blocking.
-    /// Returns the question ID immediately; the answer (or timeout notice) arrives asynchronously.
-    async fn ask_user(&self, req: AskRequest) -> Result<String>;
-    /// Add, list, or cancel recurring wakeup loops on the main thread.
-    async fn loop_control(&self, req: LoopRequest) -> Result<Value>;
 }
 
 pub struct ToolBroker {
@@ -100,20 +64,20 @@ pub struct ToolBroker {
     pub job_done_tx: mpsc::UnboundedSender<JobNotification>,
     /// Shared by a parent and its subagents, so job IDs are unique across the tree and a job
     /// outlives the subagent that started it.
-    job_table: Arc<JobTable>,
+    pub(crate) job_table: Arc<JobTable>,
     read_cache: Mutex<HashMap<ReadCacheKey, SystemTime>>,
-    current_turn: AtomicU64,
     pub duplicate_reads_this_turn: AtomicU64,
     pub tool_calls_this_turn: AtomicU64,
     pub tool_errors_this_turn: AtomicU64,
-    hooks: Mutex<Option<Arc<dyn EngineHooks>>>,
+    /// Engine-side state for subagents, `message`, `wait`, `ask`, and `loop`.
+    pub(crate) engine: OnceLock<EngineCtx>,
     /// Bumped on every user interrupt; foreground work started under an older value aborts.
     cancel_tx: watch::Sender<u64>,
     pub stats: TurnStats,
     /// Chicken home directory (to protect `auth.json` / `trusted.json` while allowing session logs).
-    chicken_home: PathBuf,
+    pub(crate) chicken_home: PathBuf,
     /// Live fence mode shared across parent and subagents so `/yolo` takes effect mid-session.
-    fence: Arc<std::sync::Mutex<FenceMode>>,
+    pub(crate) fence: Arc<std::sync::Mutex<FenceMode>>,
 }
 
 /// Per-user-turn counters for the end-of-turn receipt.
@@ -178,16 +142,16 @@ impl TurnStats {
     }
 }
 
-struct Activity<'a> {
+pub(crate) struct Activity<'a> {
     broker: &'a ToolBroker,
-    id: String,
-    started: Instant,
+    pub(crate) id: String,
+    pub(crate) started: Instant,
     category: ActivityCategory,
     from_code_mode: bool,
 }
 
 impl Activity<'_> {
-    fn finish(self, label: impl Into<String>, detail: String, ok: bool) {
+    pub(crate) fn finish(self, label: impl Into<String>, detail: String, ok: bool) {
         if !ok {
             self.broker
                 .tool_errors_this_turn
@@ -208,7 +172,7 @@ impl Activity<'_> {
             });
     }
 
-    fn report<T: ToString>(self, label: String, result: Result<T>) -> Result<T> {
+    pub(crate) fn report<T: ToString>(self, label: String, result: Result<T>) -> Result<T> {
         let detail = result
             .as_ref()
             .map_or_else(ToString::to_string, ToString::to_string);
@@ -233,11 +197,10 @@ impl ToolBroker {
             job_done_tx,
             job_table: Arc::new(JobTable::default()),
             read_cache: Mutex::new(HashMap::new()),
-            current_turn: AtomicU64::new(1),
             duplicate_reads_this_turn: AtomicU64::new(0),
             tool_calls_this_turn: AtomicU64::new(0),
             tool_errors_this_turn: AtomicU64::new(0),
-            hooks: Mutex::new(None),
+            engine: OnceLock::new(),
             cancel_tx: watch::channel(0).0,
             stats: TurnStats::default(),
             chicken_home: crate::auth::chicken_home(),
@@ -281,35 +244,46 @@ impl ToolBroker {
         }
     }
 
-    pub async fn set_hooks(&self, hooks: Arc<dyn EngineHooks>) {
-        *self.hooks.lock().await = Some(hooks);
+    pub(crate) fn set_engine_ctx(&self, ctx: EngineCtx) {
+        let _ = self.engine.set(ctx);
     }
 
-    pub fn begin_turn(&self, turn: u64) {
-        self.current_turn.store(turn, Ordering::SeqCst);
+    pub(crate) fn engine_ctx(&self, tool: &str) -> Result<&EngineCtx> {
+        self.engine
+            .get()
+            .ok_or_else(|| anyhow!("{tool} hooks not initialized"))
+    }
+
+    pub fn begin_turn(&self, _turn: u64) {
         self.duplicate_reads_this_turn.store(0, Ordering::SeqCst);
         self.tool_calls_this_turn.store(0, Ordering::SeqCst);
         self.tool_errors_this_turn.store(0, Ordering::SeqCst);
     }
 
-    pub async fn clear_read_cache(&self) {
-        self.read_cache.lock().await.clear();
+    /// Clip `text` to `max_bytes` if needed, saving the full content to a session log file.
+    pub(crate) async fn clip_and_log(
+        &self,
+        prefix: &str,
+        text: String,
+        max_bytes: usize,
+    ) -> String {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let path = self.session.lock().await.save_log(prefix, &text);
+        format!(
+            "{}\n[output clipped from {} bytes; full output: {}]",
+            head_tail_clip(&text, max_bytes),
+            text.len(),
+            path.display()
+        )
     }
-
 
     fn resolve_path(&self, path: &str) -> PathBuf {
         self.cwd.join(path)
     }
 
-    async fn hooks(&self, tool: &str) -> Result<Arc<dyn EngineHooks>> {
-        self.hooks
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow!("{tool} hooks not initialized"))
-    }
-
-    fn emit_start(
+    pub(crate) fn emit_start(
         &self,
         category: ActivityCategory,
         label: impl Into<String>,
@@ -400,111 +374,6 @@ impl ToolBroker {
                 Err(e)
             }
         }
-    }
-
-
-    pub async fn run_subagent(
-        &self,
-        prompt: String,
-        fork: Option<bool>,
-        effort: Option<String>,
-        background: bool,
-        from_code_mode: bool,
-    ) -> Result<SubagentReport> {
-        let short = truncate_one_line(&prompt, 60);
-        let activity = self.emit_start(
-            ActivityCategory::Agent,
-            "Subagent",
-            Some(short.clone()),
-            from_code_mode,
-        );
-        let hooks = self.hooks("subagent").await?;
-        self.stats.subagents.fetch_add(1, Ordering::SeqCst);
-        let gen0 = self.cancel_gen();
-        // The hook stops the child itself on interrupt, so its foreground work is killed and
-        // its history closed instead of the future being dropped mid-tool.
-        let res = hooks
-            .run_subagent(SubagentRequest {
-                prompt,
-                fork,
-                effort,
-                background,
-                activity_id: activity.id.clone(),
-                cancelled: Box::pin(self.cancelled_since(gen0)),
-            })
-            .await;
-        match &res {
-            Ok(out) => activity.finish(
-                format!("Subagent done: {short}"),
-                truncate_preview(&out.text, 600),
-                true,
-            ),
-            Err(e) => activity.finish(format!("Subagent failed: {short}"), e.to_string(), false),
-        }
-        res
-    }
-
-    pub async fn send_message(&self, to: &str, text: String, from_code_mode: bool) -> Result<String> {
-        let activity = self.emit_start(
-            ActivityCategory::Agent,
-            "Message",
-            Some(to.to_string()),
-            from_code_mode,
-        );
-        let hooks = self.hooks("message").await?;
-        let res = hooks.send_message(to, text).await;
-        activity.report(format!("Messaged {to}"), res)
-    }
-
-    pub async fn wait_for(
-        &self,
-        job: Option<String>,
-        agent: Option<String>,
-        timeout_ms: Option<u64>,
-        from_code_mode: bool,
-    ) -> Result<Value> {
-        let target = job
-            .clone()
-            .or_else(|| agent.clone())
-            .unwrap_or_else(|| "background work".into());
-        let activity = self.emit_start(
-            ActivityCategory::Jobs,
-            "Waiting",
-            Some(target.clone()),
-            from_code_mode,
-        );
-        let hooks = self.hooks("wait").await?;
-        let gen0 = self.cancel_gen();
-        let res = hooks
-            .wait_for(WaitRequest {
-                job,
-                agent,
-                timeout_ms,
-                cancelled: Box::pin(self.cancelled_since(gen0)),
-            })
-            .await;
-        activity.report(format!("Waited for {target}"), res)
-    }
-
-    pub async fn ask_user(&self, questions: Vec<QuestionSpec>) -> Result<String> {
-        let hooks = self.hooks("question").await?;
-        hooks.ask_user(AskRequest { questions }).await
-    }
-
-    pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
-        let hooks = self.hooks("loop").await?;
-        hooks.loop_control(req).await
-    }
-}
-
-
-pub fn truncate_one_line(s: &str, max_chars: usize) -> String {
-    let first = s.lines().next().unwrap_or("").trim();
-    if first.chars().count() <= max_chars {
-        first.to_string()
-    } else {
-        let prefix: String = first.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
     }
 }
 

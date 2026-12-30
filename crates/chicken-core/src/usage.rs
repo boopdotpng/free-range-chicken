@@ -1,6 +1,6 @@
 //! Subscription usage limits (from the Codex backend `/wham/usage`) and estimated API cost.
 
-use crate::auth::{ORIGINATOR, load_credentials};
+use crate::auth::load_credentials;
 use crate::types::TokenUsage;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, Utc};
@@ -10,12 +10,24 @@ use std::time::Duration;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct RateWindow {
     pub used_percent: f64,
     pub limit_window_seconds: i64,
     pub reset_after_seconds: i64,
     pub reset_at: i64,
+}
+
+impl Default for RateWindow {
+    fn default() -> Self {
+        Self {
+            used_percent: 0.0,
+            limit_window_seconds: 0,
+            reset_after_seconds: 0,
+            reset_at: 0,
+        }
+    }
 }
 
 impl RateWindow {
@@ -90,7 +102,8 @@ pub struct AdditionalLimit {
     pub secondary: Option<RateWindow>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct CreditsStatus {
     pub has_credits: bool,
     pub unlimited: bool,
@@ -137,7 +150,7 @@ struct RawUsagePayload {
     #[serde(default)]
     rate_limit: Option<RawRateLimitDetails>,
     #[serde(default)]
-    credits: Option<RawCredits>,
+    credits: Option<CreditsStatus>,
     #[serde(default)]
     additional_rate_limits: Option<Vec<RawAdditionalLimit>>,
 }
@@ -149,46 +162,13 @@ struct RawRateLimitDetails {
     #[serde(default)]
     limit_reached: bool,
     #[serde(default)]
-    primary_window: Option<RawWindow>,
+    primary_window: Option<RateWindow>,
     #[serde(default)]
-    secondary_window: Option<RawWindow>,
+    secondary_window: Option<RateWindow>,
 }
 
 fn yes() -> bool {
     true
-}
-
-#[derive(Deserialize)]
-struct RawWindow {
-    #[serde(default)]
-    used_percent: f64,
-    #[serde(default)]
-    limit_window_seconds: i64,
-    #[serde(default)]
-    reset_after_seconds: i64,
-    #[serde(default)]
-    reset_at: i64,
-}
-
-impl From<RawWindow> for RateWindow {
-    fn from(w: RawWindow) -> Self {
-        Self {
-            used_percent: w.used_percent,
-            limit_window_seconds: w.limit_window_seconds,
-            reset_after_seconds: w.reset_after_seconds,
-            reset_at: w.reset_at,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct RawCredits {
-    #[serde(default)]
-    has_credits: bool,
-    #[serde(default)]
-    unlimited: bool,
-    #[serde(default)]
-    balance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,12 +184,7 @@ pub fn parse_account_usage(body: &str) -> Result<AccountUsage> {
     let raw: RawUsagePayload =
         serde_json::from_str(body).context("failed to parse usage response")?;
     let (allowed, limit_reached, primary, secondary) = match raw.rate_limit {
-        Some(rl) => (
-            rl.allowed,
-            rl.limit_reached,
-            rl.primary_window.map(RateWindow::from),
-            rl.secondary_window.map(RateWindow::from),
-        ),
+        Some(rl) => (rl.allowed, rl.limit_reached, rl.primary_window, rl.secondary_window),
         None => (true, false, None, None),
     };
     let additional = raw
@@ -223,15 +198,14 @@ pub fn parse_account_usage(body: &str) -> Result<AccountUsage> {
             }
             Some(AdditionalLimit {
                 name: a.limit_name,
-                primary: rl.primary_window.map(RateWindow::from),
-                secondary: rl.secondary_window.map(RateWindow::from),
+                primary: rl.primary_window,
+                secondary: rl.secondary_window,
             })
         })
         .collect();
-    let credits = raw.credits.map(|c| CreditsStatus {
-        has_credits: c.has_credits,
-        unlimited: c.unlimited,
-        balance: c.balance.filter(|b| !b.trim().is_empty()),
+    let credits = raw.credits.map(|mut c| {
+        c.balance = c.balance.filter(|b| !b.trim().is_empty());
+        c
     });
     Ok(AccountUsage {
         plan_type: raw.plan_type,
@@ -247,12 +221,8 @@ pub fn parse_account_usage(body: &str) -> Result<AccountUsage> {
 /// Fetch live ChatGPT / Codex subscription rate-limit usage for the signed-in account.
 pub async fn fetch_account_usage(http: &reqwest::Client) -> Result<AccountUsage> {
     let creds = load_credentials(http).await?;
-    let resp = http
-        .get(USAGE_URL)
-        .timeout(FETCH_TIMEOUT)
-        .header("Authorization", format!("Bearer {}", creds.access_token))
-        .header("ChatGPT-Account-Id", &creds.account_id)
-        .header("originator", ORIGINATOR)
+    let resp = creds
+        .apply_headers(http.get(USAGE_URL).timeout(FETCH_TIMEOUT))
         .header("Accept", "application/json")
         .send()
         .await

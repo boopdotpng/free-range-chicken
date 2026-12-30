@@ -30,7 +30,7 @@ pub fn previous_transcript(text: &str) -> Option<&str> {
 }
 
 /// Something the user said, with the local time it was sent.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UserWords {
     pub time: String,
     pub text: String,
@@ -40,10 +40,6 @@ pub struct HandoffFacts<'a> {
     /// First line of the message.
     pub header: &'a str,
     pub origin: Option<&'a UserWords>,
-    /// None for a compaction, whose summary is the item before this message.
-    pub note: Option<&'a str>,
-    /// True when the model wrote the note, false when the user did.
-    pub note_by_model: bool,
     /// The user's messages and steers in the context being left, oldest first. May start
     /// with the origin itself, which is then not repeated.
     pub recent: &'a [UserWords],
@@ -78,11 +74,6 @@ pub fn handoff_message(f: &HandoffFacts) -> String {
             o.time,
             clip(&o.text, ORIGIN_CAP, "original-request.md")
         );
-    }
-
-    if let Some(note) = f.note {
-        let who = if f.note_by_model { "your note" } else { "note from the user" };
-        let _ = write!(out, "\nHandoff ({who}):\n{}\n", note.trim());
     }
 
     let recent: Vec<&UserWords> = f
@@ -160,8 +151,6 @@ mod tests {
         HandoffFacts {
             header: HANDOFF_HEADER,
             origin,
-            note: Some("next: fix the stride"),
-            note_by_model: true,
             recent,
             live: &[],
             git_status: Some(" M src/a.rs"),
@@ -179,7 +168,6 @@ mod tests {
         let msg = handoff_message(&facts(Some(&o), &recent, d.path()));
         assert_eq!(msg.matches("keep the API stable").count(), 1, "{msg}");
         assert!(msg.contains("[09:40] also skip the wide case"));
-        assert!(msg.contains("Handoff (your note):\nnext: fix the stride"));
         assert!(msg.contains("git status:\n M src/a.rs"));
     }
 

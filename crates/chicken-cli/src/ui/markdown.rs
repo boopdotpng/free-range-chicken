@@ -1,30 +1,16 @@
 //! Assistant prose as styled, wrapped lines. The chunker streams whole words,
 //! holding unfinished spans and committing tables and fences by complete rows.
+use super::blocks::{ImageBox, inline_frame};
 use super::highlight;
 use super::theme::{code, dim, link, muted, row_rule, rule};
 use super::wrap::{self, wrap};
-use crate::images::{self, Gallery, Slot};
+use crate::images::Gallery;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-/// Inline local image rendered inside assistant Markdown prose.
-#[derive(Clone, Debug)]
-pub struct InlineImage {
-    pub label: String,
-    pub path: PathBuf,
-    pub tag: u8,
-    pub block_start: usize,
-    pub block_rows: usize,
-    pub row_start: usize,
-    pub col_start: u16,
-    pub cols: u16,
-    pub rows: u16,
-    pub ready: bool,
-}
 
 const MD_THUMB_COLS: u16 = 40;
 const MD_THUMB_ROWS: u16 = 9;
@@ -39,7 +25,7 @@ pub fn render_with_images(
     gallery: &Gallery,
     expanded_images: &std::collections::HashSet<PathBuf>,
     screen_height: u16,
-) -> (Vec<Line<'static>>, Vec<InlineImage>) {
+) -> (Vec<Line<'static>>, Vec<ImageBox>) {
     render_inner(text, width, Some(gallery), Some(expanded_images), screen_height)
 }
 
@@ -107,7 +93,7 @@ fn render_inner(
     gallery: Option<&Gallery>,
     expanded_images: Option<&std::collections::HashSet<PathBuf>>,
     screen_height: u16,
-) -> (Vec<Line<'static>>, Vec<InlineImage>) {
+) -> (Vec<Line<'static>>, Vec<ImageBox>) {
     let mut md = Md {
         width: width.max(8),
         gallery,
@@ -130,7 +116,7 @@ struct Md<'a> {
     expanded_images: Option<&'a std::collections::HashSet<PathBuf>>,
     screen_height: u16,
     out: Vec<Line<'static>>,
-    images: Vec<InlineImage>,
+    images: Vec<ImageBox>,
     spans: Vec<Span<'static>>,
     styles: Vec<Style>,
     /// Open lists: the next number for ordered ones.
@@ -389,23 +375,16 @@ impl<'a> Md<'a> {
         let local_image = self.table.is_none()
             && self.gallery.is_some()
             && path.is_file()
-            && images::mime_for(path).is_some();
+            && chicken_core::broker::image_mime_for_path(path).is_some();
         if local_image && let Some(gallery) = self.gallery {
             self.flush();
             self.gap();
-            gallery.request(path, None);
-            let tag = gallery.tag(path);
             let label = if !alt.is_empty() {
                 alt.to_owned()
             } else {
                 path.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw_path.to_owned())
-            };
-            let (thumb, note) = match gallery.get(path) {
-                Some(Slot::Ready(t)) => (Some(t), String::new()),
-                Some(Slot::Failed(e)) => (None, format!("can't show image: {e}")),
-                _ => (None, "loading…".into()),
             };
             let is_expanded = self
                 .expanded_images
@@ -427,37 +406,24 @@ impl<'a> Md<'a> {
             ));
             self.out.push(caption);
             let avail_cols = self.width.saturating_sub(4) as u16;
-            let (cols, rows) = if is_expanded {
-                let c = avail_cols.min(110);
-                let r = ((self.screen_height as usize * 60) / 100).clamp(14, 28) as u16;
-                (c, r)
-            } else {
-                (MD_THUMB_COLS.min(avail_cols), MD_THUMB_ROWS)
-            };
-            if cols >= 4 {
-                let row_start = self.out.len() + 1; // +1 for top border `╭──╮`
-                let (fit_cols, fit_rows, ready) = match &thumb {
-                    Some(t) => {
-                        let (c, r) = images::fit(t.width, t.height, cols, rows);
-                        (c, r, true)
-                    }
-                    None => (cols, 1, false),
-                };
-                self.out
-                    .extend(images::framed(thumb.as_deref(), &note, cols, rows, 0));
-                let block_rows = self.out.len().saturating_sub(block_start);
-                self.images.push(InlineImage {
-                    label,
-                    path: path.to_path_buf(),
-                    tag,
-                    block_start,
-                    block_rows,
-                    row_start,
-                    col_start: 1, // inside left `│`
-                    cols: fit_cols,
-                    rows: fit_rows,
-                    ready,
-                });
+            let row_start = self.out.len() + 1;
+            let (frame, img_box) = inline_frame(
+                path,
+                label,
+                None,
+                gallery,
+                is_expanded,
+                self.screen_height,
+                avail_cols,
+                MD_THUMB_COLS,
+                MD_THUMB_ROWS,
+                0,
+                block_start,
+                row_start,
+            );
+            self.out.extend(frame);
+            if let Some(img) = img_box {
+                self.images.push(img);
             }
             return;
         }

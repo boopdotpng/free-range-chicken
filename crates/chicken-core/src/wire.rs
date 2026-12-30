@@ -112,15 +112,9 @@ pub enum WireEvent {
         item_id: String,
         delta: String,
     },
-    /// Fires as soon as ONE tool call finishes streaming (before `Completed`),
+    /// Fires as soon as ONE tool call finishes streaming,
     /// enabling Claude Code-style overlapping tool execution!
     ToolCallReady(WireToolCall),
-    Completed {
-        response_id: Option<String>,
-        items: Vec<HistoryItem>,
-        usage: TokenUsage,
-        cache_drop_warning: Option<String>,
-    },
 }
 
 /// Result of one model call. On cancel, `items` holds whatever output items had fully
@@ -164,17 +158,25 @@ pub trait ModelClient: Send + Sync {
     fn fork(&self) -> Arc<dyn ModelClient>;
 }
 
-/// Codex ChatGPT-OAuth backend. Credentials are re-read (and refreshed) per call.
+/// Codex ChatGPT-OAuth backend (WebSocket with SSE fallback). Credentials are re-read per call.
 pub struct CodexModel {
     http: reqwest::Client,
-    wire: CodexWireClient,
+    ws: Mutex<Option<WsState>>,
+    session_id: Mutex<Option<String>>,
+    last_input_tokens: Mutex<u64>,
+    turn_state_token: Mutex<Option<String>>,
+    timeouts: StreamTimeouts,
 }
 
 impl CodexModel {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
-            wire: CodexWireClient::new(http.clone()),
             http,
+            ws: Mutex::new(None),
+            session_id: Mutex::new(None),
+            last_input_tokens: Mutex::new(0),
+            turn_state_token: Mutex::new(None),
+            timeouts: StreamTimeouts::default(),
         }
     }
 
@@ -188,7 +190,17 @@ impl CodexModel {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnOutput> {
         let creds = crate::auth::load_credentials(&self.http).await?;
-        self.wire.stream_sse(&creds, cfg, input, event_tx, cancel_rx).await
+        self.stream_sse(&creds, cfg, input, event_tx, cancel_rx).await
+    }
+
+    pub async fn is_connected(&self) -> bool {
+        self.ws.lock().await.is_some()
+    }
+
+    pub async fn reset_connection(&self) {
+        *self.ws.lock().await = None;
+        *self.last_input_tokens.lock().await = 0;
+        *self.turn_state_token.lock().await = None;
     }
 }
 
@@ -205,14 +217,13 @@ impl ModelClient for CodexModel {
             _ = wait_cancelled(cancel_rx.clone()) => return Ok(TurnOutput::cancelled(Vec::new())),
             result = crate::auth::load_credentials(&self.http) => result?,
         };
-        self.wire
-            .stream_turn(&creds, cfg, history, event_tx, cancel_rx)
+        self.stream_turn_with_creds(&creds, cfg, history, event_tx, cancel_rx)
             .await
     }
 
     async fn warm(&self, session_id: &str) {
         if let Ok(creds) = crate::auth::load_credentials(&self.http).await {
-            self.wire.warm(&creds, session_id).await;
+            self.warm_with_creds(&creds, session_id).await;
         }
     }
 
@@ -257,37 +268,7 @@ struct WsState {
     last_static_fingerprint: String,
 }
 
-pub struct CodexWireClient {
-    http: reqwest::Client,
-    ws: Mutex<Option<WsState>>,
-    session_id: Mutex<Option<String>>,
-    last_input_tokens: Mutex<u64>,
-    turn_state_token: Mutex<Option<String>>,
-    timeouts: StreamTimeouts,
-}
-
-impl CodexWireClient {
-    pub fn new(http: reqwest::Client) -> Self {
-        Self {
-            http,
-            ws: Mutex::new(None),
-            session_id: Mutex::new(None),
-            last_input_tokens: Mutex::new(0),
-            turn_state_token: Mutex::new(None),
-            timeouts: StreamTimeouts::default(),
-        }
-    }
-
-    pub async fn is_connected(&self) -> bool {
-        self.ws.lock().await.is_some()
-    }
-
-    pub async fn reset_connection(&self) {
-        *self.ws.lock().await = None;
-        *self.last_input_tokens.lock().await = 0;
-        *self.turn_state_token.lock().await = None;
-    }
-
+impl CodexModel {
     /// Build exact Responses API JSON body with routing keys (`model`, `stream`, `service_tier`) FIRST.
     /// Never uses top-level `instructions` (GPT-6.2+ appends it after `input`, busting KV cache).
     fn build_request_body(
@@ -334,7 +315,7 @@ impl CodexWireClient {
     }
 
     /// Stream one model turn. Tries WebSocket delta first, falls back cleanly to zstd SSE.
-    pub async fn stream_turn(
+    pub(crate) async fn stream_turn_with_creds(
         &self,
         creds: &AuthCredentials,
         cfg: &RequestConfig,
@@ -400,7 +381,7 @@ impl CodexWireClient {
     /// Have a live socket ready before the next request: open one, or check that the idle one
     /// still answers and replace it if not. Skipped while a request is using the socket; a
     /// request that starts meanwhile waits for this instead of connecting twice.
-    pub async fn warm(&self, creds: &AuthCredentials, session_id: &str) {
+    async fn warm_with_creds(&self, creds: &AuthCredentials, session_id: &str) {
         let Ok(mut session) = self.session_id.try_lock() else { return };
         if session.as_deref() != Some(session_id) {
             self.reset_connection().await;
@@ -511,12 +492,8 @@ impl CodexWireClient {
         let body_json = serde_json::to_vec(&body)?;
         let compressed = zstd::bulk::compress(&body_json, 3).ok();
 
-        let mut req = self
-            .http
-            .post(CODEX_SSE_URL)
-            .header("Authorization", format!("Bearer {}", creds.access_token))
-            .header("chatgpt-account-id", &creds.account_id)
-            .header("originator", ORIGINATOR)
+        let mut req = creds
+            .apply_headers(self.http.post(CODEX_SSE_URL))
             .header("OpenAI-Beta", "responses=experimental")
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
@@ -574,15 +551,13 @@ impl CodexWireClient {
         let cancel = wait_cancelled(cancel_rx);
         tokio::pin!(cancel);
         let mut last_event = tokio::time::Instant::now();
-        let mut waiting = false;
         loop {
             let wait_deadline = last_event + self.timeouts.wait_notice;
             let idle_deadline = last_event + self.timeouts.stream_idle;
             let event = tokio::select! {
                 _ = &mut cancel => return Ok(TurnOutput::cancelled(acc.completed_items)),
-                _ = tokio::time::sleep_until(wait_deadline), if !waiting => {
-                    waiting = true;
-                    let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: true });
+                _ = tokio::time::sleep_until(wait_deadline), if !acc.waiting => {
+                    acc.set_waiting(true);
                     continue;
                 }
                 _ = tokio::time::sleep_until(idle_deadline) => {
@@ -591,10 +566,7 @@ impl CodexWireClient {
                 event = stream.next() => event.context("SSE closed before response.completed")??,
             };
             last_event = tokio::time::Instant::now();
-            if waiting {
-                waiting = false;
-                let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: false });
-            }
+            acc.set_waiting(false);
             if event.data.trim() == "[DONE]" {
                 bail!("SSE ended before response.completed");
             }
@@ -611,14 +583,8 @@ impl CodexWireClient {
     }
 
     async fn complete(&self, acc: StreamAccumulator) -> TurnOutput {
-        let (tx, response_id, items, usage) = acc.finish();
+        let (response_id, items, usage) = acc.finish();
         let cache_drop_warning = self.check_cache_anomaly(&usage).await;
-        let _ = tx.send(WireEvent::Completed {
-            response_id: response_id.clone(),
-            items: items.clone(),
-            usage: usage.clone(),
-            cache_drop_warning: cache_drop_warning.clone(),
-        });
         TurnOutput { response_id, items, usage, cache_drop_warning, cancelled: false }
     }
 
@@ -660,7 +626,6 @@ where
 {
     let mut acc = StreamAccumulator::with_start(event_tx, request_started);
     let mut saw_any_event = false;
-    let mut waiting = false;
     let started = tokio::time::Instant::now();
     // A healthy socket sends `response.created` within a second or two. A reused socket
     // that died quietly (idle NAT timeout, half-closed) sends nothing, ever.
@@ -682,9 +647,8 @@ where
             _ = tokio::time::sleep_until(first_event_deadline), if !saw_any_event => {
                 return Err(WsAttemptError::FallbackToSse("ws silent: no event after request".into()));
             }
-            _ = tokio::time::sleep_until(wait_deadline), if saw_any_event && !waiting => {
-                waiting = true;
-                let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: true });
+            _ = tokio::time::sleep_until(wait_deadline), if saw_any_event && !acc.waiting => {
+                acc.set_waiting(true);
             }
             _ = tokio::time::sleep_until(ping_deadline), if saw_any_event && pong_deadline.is_none() => {
                 stream
@@ -732,10 +696,7 @@ where
                         }
                         saw_any_event = true;
                         last_event = now;
-                        if waiting {
-                            waiting = false;
-                            let _ = acc.tx.send(WireEvent::ModelWaiting { waiting: false });
-                        }
+                        acc.set_waiting(false);
                         if acc.handle_event(&val) {
                             break;
                         }
@@ -818,6 +779,7 @@ struct StreamAccumulator {
     /// actually streamed over `[first_output .. done]` vs was buffered before `output_item.added`.
     reasoning_starts: HashMap<String, Instant>,
     reasoning_ms: u64,
+    waiting: bool,
 }
 
 impl StreamAccumulator {
@@ -837,12 +799,19 @@ impl StreamAccumulator {
             first_output: None,
             reasoning_starts: HashMap::new(),
             reasoning_ms: 0,
+            waiting: false,
         }
     }
 
-    // Drop buffered text and tool arguments before cloning the completed items for the UI.
-    fn finish(self) -> (mpsc::UnboundedSender<WireEvent>, Option<String>, Vec<HistoryItem>, TokenUsage) {
-        (self.tx, self.response_id, self.completed_items, self.usage)
+    fn set_waiting(&mut self, waiting: bool) {
+        if self.waiting != waiting {
+            self.waiting = waiting;
+            let _ = self.tx.send(WireEvent::ModelWaiting { waiting });
+        }
+    }
+
+    fn finish(self) -> (Option<String>, Vec<HistoryItem>, TokenUsage) {
+        (self.response_id, self.completed_items, self.usage)
     }
 
     fn handle_event(&mut self, val: &Value) -> bool {
@@ -1055,27 +1024,20 @@ pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Resu
         message("developer", "Write a concise 3-5 word title for this coding session based on the user's opening message. Output ONLY the plain title: no quotes, no markdown, no trailing period."),
         message("user", &snippet),
     ];
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = mpsc::unbounded_channel();
     let (_cancel_tx, cancel_rx) = watch::channel(false);
-    let collector = tokio::spawn(async move {
-        let mut out = String::new();
-        while let Some(ev) = rx.recv().await {
-            if let WireEvent::TextDelta { delta, .. } = ev {
-                out.push_str(&delta);
-            }
-        }
-        out
-    });
-    model.stream_raw(&cfg, input, tx, cancel_rx).await?;
-    let raw = collector.await.unwrap_or_default();
+    let out = model.stream_raw(&cfg, input, tx, cancel_rx).await?;
+    let raw: String = out
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            HistoryItem::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     let first = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let cleaned: String = first
-        .trim()
-        .trim_matches(['"', '\'', '`', '*'])
-        .trim_end_matches('.')
-        .trim()
+    let cleaned: String = crate::session::clean_title(first.trim_matches('*'))
         .chars()
-        .filter(|c| !c.is_control())
         .take(64)
         .collect();
     if cleaned.is_empty() {
@@ -1116,7 +1078,7 @@ mod tests {
     ) -> (Result<TurnOutput>, mpsc::UnboundedReceiver<WireEvent>) {
         let (tx, events) = mpsc::unbounded_channel();
         let (_cancel, rx) = watch::channel(false);
-        let client = CodexWireClient::new(reqwest::Client::new());
+        let client = CodexModel::new(reqwest::Client::new());
         (client.read_sse(chunks, tx, rx, Instant::now()).await, events)
     }
 
@@ -1136,7 +1098,6 @@ mod tests {
             HistoryItem::AssistantMessage { text, .. }] if text == "🐓")
         );
         assert!(matches!(events.try_recv(), Ok(WireEvent::ToolCallReady(_))));
-        assert!(matches!(events.try_recv(), Ok(WireEvent::Completed { .. })));
         assert!(events.try_recv().is_err());
     }
 
@@ -1239,7 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn silent_sse_emits_waiting_and_times_out() {
-        let mut client = CodexWireClient::new(reqwest::Client::new());
+        let mut client = CodexModel::new(reqwest::Client::new());
         client.timeouts = StreamTimeouts {
             wait_notice: Duration::from_millis(20),
             stream_idle: Duration::from_millis(60),
@@ -1279,7 +1240,7 @@ mod tests {
                 }
             }
         }));
-        let (_, _, _, usage) = acc.finish();
+        let (_, _, usage) = acc.finish();
         assert!(
             usage.generation_ms >= 2000,
             "expected generation_ms to include hidden reasoning window, got {}ms",

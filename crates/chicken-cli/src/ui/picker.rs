@@ -44,28 +44,70 @@ struct FilterState {
     selected: usize,
 }
 
+enum FilterKey {
+    Cancel,
+    Select(String),
+    Updated,
+    Ignored,
+}
+
 impl FilterState {
-    fn up(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
-    }
-
-    fn down(&mut self, threads: &[ThreadSummary]) {
-        let max = matching(threads, &self.query).count().saturating_sub(1);
-        self.selected = (self.selected + 1).min(max);
-    }
-
-    fn backspace(&mut self) {
-        self.query.pop();
-        self.selected = 0;
-    }
-
-    fn push_char(&mut self, c: char) {
-        self.query.push(c);
-        self.selected = 0;
-    }
-
     fn selected_thread<'a>(&self, threads: &'a [ThreadSummary]) -> Option<&'a ThreadSummary> {
         matching(threads, &self.query).nth(self.selected)
+    }
+
+    fn visible_window<'a>(
+        &mut self,
+        threads: &'a [ThreadSummary],
+        max_rows: usize,
+        center: bool,
+    ) -> (Vec<&'a ThreadSummary>, usize) {
+        let matches: Vec<_> = matching(threads, &self.query).collect();
+        self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let anchor = if center { max_rows / 2 } else { max_rows.saturating_sub(1) };
+        let start = self
+            .selected
+            .saturating_sub(anchor)
+            .min(matches.len().saturating_sub(max_rows));
+        (matches, start)
+    }
+
+    fn handle_key(&mut self, key: &KeyEvent, threads: &[ThreadSummary], ctrl_cancel: bool) -> FilterKey {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return if ctrl_cancel && matches!(key.code, KeyCode::Char('c' | 'd')) {
+                FilterKey::Cancel
+            } else {
+                FilterKey::Ignored
+            };
+        }
+        match key.code {
+            KeyCode::Esc => return FilterKey::Cancel,
+            KeyCode::Enter => {
+                if let Some(thread) = self.selected_thread(threads) {
+                    return FilterKey::Select(thread.id.clone());
+                }
+            }
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                let max = matching(threads, &self.query).count().saturating_sub(1);
+                self.selected = (self.selected + 1).min(max);
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+            {
+                self.query.push(c);
+                self.selected = 0;
+            }
+            _ => {}
+        }
+        FilterKey::Updated
     }
 }
 
@@ -87,15 +129,9 @@ impl<'a> ThreadPicker<'a> {
         if area.width < 16 || area.height < 5 {
             return None;
         }
-        let matches: Vec<_> = matching(self.threads, &self.state.query).collect();
-        self.state.selected = self.state.selected.min(matches.len().saturating_sub(1));
-        let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 2, 1);
         let height = area.height as usize - 4;
-        let start = self
-            .state
-            .selected
-            .saturating_sub(height / 2)
-            .min(matches.len().saturating_sub(height));
+        let (matches, start) = self.state.visible_window(self.threads, height, true);
+        let row = |y| Rect::new(area.x + 1, area.y + y, area.width - 2, 1);
         Span::styled("Resume a thread", accent())
             .bold()
             .render(row(0), buf);
@@ -127,29 +163,13 @@ impl<'a> ThreadPicker<'a> {
 
     pub fn input(&mut self, event: Event) -> Picked {
         match event {
-            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
-                KeyCode::Esc => return Picked::Cancel,
-                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Picked::Cancel;
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                match self.state.handle_key(&k, self.threads, true) {
+                    FilterKey::Cancel => return Picked::Cancel,
+                    FilterKey::Select(id) => return Picked::Thread(id),
+                    FilterKey::Updated | FilterKey::Ignored => {}
                 }
-                KeyCode::Enter => {
-                    if let Some(thread) = self.state.selected_thread(self.threads) {
-                        return Picked::Thread(thread.id.clone());
-                    }
-                }
-                KeyCode::Up => self.state.up(),
-                KeyCode::Down => self.state.down(self.threads),
-                KeyCode::Backspace => self.state.backspace(),
-                KeyCode::Char(c)
-                    if !c.is_control()
-                        && !k
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
-                {
-                    self.state.push_char(c);
-                }
-                _ => {}
-            },
+            }
             Event::Paste(s) => {
                 self.state
                     .query
@@ -221,10 +241,9 @@ impl Component for ResumeOverlay {
         if !canvas.panel_fits(area, 28, 7, "Resume (widen)") {
             return;
         }
-        let matches: Vec<_> = matching(&self.threads, &self.state.query).collect();
-        self.state.selected = self.state.selected.min(matches.len().saturating_sub(1));
         let max_list = area.height.saturating_sub(6).min(10) as usize;
-        let list_rows = matches.len().max(1).min(max_list);
+        let list_rows = matching(&self.threads, &self.state.query).count().max(1).min(max_list);
+        let (matches, start) = self.state.visible_window(&self.threads, list_rows, false);
         let panel = canvas.panel(area, list_rows as u16 + 6, "Resume ", "");
         let row = super::panel::rows(panel);
 
@@ -240,11 +259,6 @@ impl Component for ResumeOverlay {
         if matches.is_empty() {
             Span::styled("  No matching threads", muted()).render(row(3), canvas.buf);
         } else {
-            let start = self
-                .state
-                .selected
-                .saturating_sub(list_rows.saturating_sub(1))
-                .min(matches.len().saturating_sub(list_rows));
             for (i, thread) in matches.iter().skip(start).take(list_rows).enumerate() {
                 let active = start + i == self.state.selected;
                 let is_cur = thread.id == self.current;
@@ -265,30 +279,12 @@ impl Component for ResumeOverlay {
     }
 
     fn key(&mut self, key: &KeyEvent, _cx: &Cx) -> Outcome {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return Outcome::Ignored;
+        match self.state.handle_key(key, &self.threads, false) {
+            FilterKey::Cancel => Outcome::Act(Action::Back),
+            FilterKey::Select(id) => self.open(&id),
+            FilterKey::Updated => Outcome::Handled,
+            FilterKey::Ignored => Outcome::Ignored,
         }
-        match key.code {
-            KeyCode::Esc => return Outcome::Act(Action::Back),
-            KeyCode::Up => self.state.up(),
-            KeyCode::Down => self.state.down(&self.threads),
-            KeyCode::Backspace => self.state.backspace(),
-            KeyCode::Enter => {
-                if let Some(thread) = self.state.selected_thread(&self.threads) {
-                    return self.open(&thread.id);
-                }
-            }
-            KeyCode::Char(c)
-                if !c.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
-            {
-                self.state.push_char(c);
-            }
-            _ => {}
-        }
-        Outcome::Handled
     }
 }
 

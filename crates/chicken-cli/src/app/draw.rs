@@ -2,7 +2,6 @@
 use super::{App, Focused};
 use crate::term;
 use crate::ui::queue::QueueLines;
-use crate::ui::stash::StashLine;
 use crate::ui::{Canvas, Component};
 use anyhow::Result;
 use chicken_view::draft::Chip;
@@ -34,7 +33,7 @@ impl App {
         let mut selected_text = String::new();
         let recording = self.voice.view();
         let Focused {
-            mut cx, term, dock, overlay, question, transcript, composer, menu, status, footer, preview,
+            mut cx, term, dock, overlay, question, transcript, composer, menu, stash_line, status, footer, preview,
         } = self.components(now, &model);
         cx.quit_armed = quit_armed;
         cx.quit_confirm = quit_confirm;
@@ -48,20 +47,18 @@ impl App {
         composer.recording = recording;
         menu.draft.clone_from(&composer.model.draft.text);
         let mut bottom_row = None;
-        let mut footer_cols = None;
-        let mut stash_row = None;
         let mut overlay_rect = None;
         term.draw(cx.gallery, |area, canvas: &mut Canvas| {
             cx.screen_height = area.height;
             let mut queue = QueueLines;
-            let mut stash_line = StashLine::default();
             // Above composer: queued steers, stashed prompt indicator, and `/` menu (0 rows when inactive).
             // While an `ask` question is active, it cleanly takes the composer's slot.
             // Below composer/question: status/footer bar, then the persistent subagent dock.
             let bottom: &mut [&mut dyn Component] = if let Some(q) = question {
+                stash_line.row = None;
                 &mut [q, status, dock]
             } else {
-                &mut [&mut queue, &mut stash_line, menu, composer, status, dock]
+                &mut [&mut queue, stash_line, menu, composer, status, dock]
             };
             let status_idx = bottom.len() - 2;
             let heights: Vec<u16> = bottom.iter_mut().map(|c| c.height(area.width, &cx)).collect();
@@ -82,23 +79,20 @@ impl App {
                     bottom_row = Some(y);
                     // Reserve the badge before laying out status, even on a narrow terminal.
                     footer.render(Rect::new(area.x, y, area.width, 1), canvas, &cx);
-                    footer_cols = footer.hit_cols;
-                    let width = footer_cols.map_or(area.width, |(x, _)| x - area.x);
+                    let width = footer.hit_cols.map_or(area.width, |(x, _)| x - area.x);
                     c.render(Rect::new(area.x, y, width, h), canvas, &cx);
                 } else {
                     c.render(Rect::new(area.x, y, area.width, h), canvas, &cx);
                 }
                 y += h;
             }
-            stash_row = stash_line.row;
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
             if let Some(o) = overlay {
-                let rect = if o.fullscreen() { area } else { main };
                 // Overlays cover the transcript, so clear inline placements and OSC 8 links underneath them.
                 canvas.placements.clear();
                 canvas.links.clear();
                 canvas.cursor = None;
-                o.render(rect, canvas, &cx);
+                o.render(main, canvas, &cx);
                 overlay_rect = canvas.overlay_rect;
             }
             if let Some(sel) = selection
@@ -114,8 +108,6 @@ impl App {
         self.screen_height = cx.screen_height;
         self.selected_text = selected_text;
         self.bottom_row = bottom_row;
-        self.footer_cols = footer_cols;
-        self.stash_row = stash_row;
         self.overlay_rect = overlay_rect;
         self.sync_terminal_chrome();
         Ok(())

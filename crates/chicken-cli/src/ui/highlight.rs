@@ -211,6 +211,7 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
         let bytes = line.as_bytes();
         let mut i = 0;
 
+        let step = |i: usize| i + line[i..].chars().next().map_or(1, char::len_utf8);
         while i < line.len() {
             // Line comment `-- ...`
             if block_depth == 0 && line[i..].starts_with("--") {
@@ -231,7 +232,7 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
                             break;
                         }
                     } else {
-                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        i = step(i);
                     }
                 }
                 push(&mut runs, comment, &line[start..i]);
@@ -245,13 +246,13 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
                     if bytes[i] == b'\\' {
                         i += 1;
                         if i < line.len() {
-                            i += line[i..].chars().next().map_or(1, char::len_utf8);
+                            i = step(i);
                         }
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;
                     } else {
-                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                        i = step(i);
                     }
                 }
                 push(&mut runs, string, &line[start..i]);
@@ -305,21 +306,15 @@ fn highlight_lean(code: &str, light: bool) -> Highlighted {
                 push(&mut runs, style, word);
                 continue;
             }
-            // Operators
-            if matches!(
+            let is_op = matches!(
                 ch,
                 ':' | '=' | '|' | '<' | '>' | '+' | '-' | '*' | '/' | '!' | '?' | '&' | '@'
                     | '→' | '←' | '↔' | '∀' | '∃' | 'λ' | '≠' | '≤' | '≥' | '∧' | '∨' | '¬'
                     | '×' | '∘' | '⟨' | '⟩'
-            ) {
-                let start = i;
-                i += ch.len_utf8();
-                push(&mut runs, op, &line[start..i]);
-                continue;
-            }
+            );
             let start = i;
             i += ch.len_utf8();
-            push(&mut runs, plain, &line[start..i]);
+            push(&mut runs, if is_op { op } else { plain }, &line[start..i]);
         }
         out.push(runs);
     }
@@ -346,74 +341,16 @@ fn is_lean_builtin_type(w: &str) -> bool {
 fn is_lean_keyword(w: &str) -> bool {
     matches!(
         w,
-        "inductive"
-            | "coinductive"
-            | "structure"
-            | "class"
-            | "instance"
-            | "def"
-            | "theorem"
-            | "lemma"
-            | "example"
-            | "abbrev"
-            | "opaque"
-            | "axiom"
-            | "constant"
-            | "where"
-            | "match"
-            | "with"
-            | "deriving"
-            | "fun"
-            | "let"
-            | "in"
-            | "if"
-            | "then"
-            | "else"
-            | "do"
-            | "return"
-            | "for"
-            | "while"
-            | "unless"
-            | "by"
-            | "have"
-            | "show"
-            | "from"
-            | "calc"
-            | "import"
-            | "open"
-            | "namespace"
-            | "end"
-            | "section"
-            | "variable"
-            | "variables"
-            | "universe"
-            | "universes"
-            | "set_option"
-            | "attribute"
-            | "mutual"
-            | "partial"
-            | "noncomputable"
-            | "private"
-            | "protected"
-            | "scoped"
-            | "local"
-            | "macro"
-            | "syntax"
-            | "elab"
-            | "notation"
-            | "infix"
-            | "infixl"
-            | "infixr"
-            | "prefix"
-            | "postfix"
-            | "extends"
-            | "renaming"
-            | "hiding"
-            | "export"
-            | "true"
-            | "false"
-            | "sorry"
-            | "admit"
+        "inductive" | "coinductive" | "structure" | "class" | "instance" | "def" | "theorem"
+            | "lemma" | "example" | "abbrev" | "opaque" | "axiom" | "constant" | "where"
+            | "match" | "with" | "deriving" | "fun" | "let" | "in" | "if" | "then" | "else"
+            | "do" | "return" | "for" | "while" | "unless" | "by" | "have" | "show" | "from"
+            | "calc" | "import" | "open" | "namespace" | "end" | "section" | "variable"
+            | "variables" | "universe" | "universes" | "set_option" | "attribute" | "mutual"
+            | "partial" | "noncomputable" | "private" | "protected" | "scoped" | "local"
+            | "macro" | "syntax" | "elab" | "notation" | "infix" | "infixl" | "infixr"
+            | "prefix" | "postfix" | "extends" | "renaming" | "hiding" | "export" | "true"
+            | "false" | "sorry" | "admit"
     )
 }
 

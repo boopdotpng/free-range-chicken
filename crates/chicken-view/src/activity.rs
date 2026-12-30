@@ -123,38 +123,25 @@ fn mcp_target(mut server: String, tool: Option<&str>) -> String {
     server
 }
 
-/// Peek at a human-readable `(optional refined StepKind, target)` while a tool call's arguments
-/// are still streaming in. Returns `None` until enough of the argument is complete to avoid
-/// noisy partial strings.
-pub fn peek_input(tool: &str, partial: &str) -> Option<(Option<StepKind>, String)> {
-    let field = |key| json_str_field(partial, key);
-    let target = match StepKind::from_tool(tool) {
-        StepKind::Read => file_name(&field("path")?),
-        StepKind::Edit => {
-            // Require a newline after each freeform patch header so the filename is complete.
-            for line in partial.lines() {
-                if let Some(path) = patch_path(line)
-                    && partial.contains(&format!("{line}\n"))
-                {
-                    let name = file_name(path);
-                    if !name.is_empty() {
-                        return Some((None, name));
-                    }
-                }
-            }
-            file_name(&field("path")?)
-        }
-        StepKind::Message => field("to")?,
-        StepKind::Mcp => return Some((None, mcp_target(field("server")?, field("tool").as_deref()))),
-        // Don't stream half-typed JS lines (`const files = await glob('sr`) as a target.
-        _ => return None,
-    };
-    (!target.is_empty()).then_some((None, target))
+/// Whether `peek_input` inspects streamed JSON arguments for `tool`.
+pub(crate) fn peeks_input(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read" | "view" | "view_image" | "write" | "message" | "mcp"
+    )
 }
 
-/// Peek at just the target string while arguments stream in.
-pub fn peek_input_target(tool: &str, partial: &str) -> Option<String> {
-    peek_input(tool, partial).map(|(_, target)| target)
+/// Peek at a human-readable target while a tool call's JSON arguments are still streaming in.
+/// Freeform patch headers are tracked incrementally by `PatchHeader`.
+pub fn peek_input(tool: &str, partial: &str) -> Option<String> {
+    let field = |key| json_str_field(partial, key);
+    let target = match tool {
+        "read" | "view" | "view_image" | "write" => file_name(&field("path")?),
+        "message" => field("to")?,
+        "mcp" => return Some(mcp_target(field("server")?, field("tool").as_deref())),
+        _ => return None,
+    };
+    (!target.is_empty()).then_some(target)
 }
 
 /// Short readable hint for a QuickJS `code` block when it has no nested file targets.
@@ -226,11 +213,6 @@ pub fn edited_paths(detail: &str) -> Vec<String> {
         .collect()
 }
 
-/// Files named in an edit's detail lines (`update src/a.rs (+3 -1)`).
-pub fn edited_files(detail: &str) -> Vec<String> {
-    edited_paths(detail).into_iter().map(|p| file_name(&p)).collect()
-}
-
 /// Normalize a path for disambiguation (strip leading `./` and trailing `/`).
 pub fn normalize_rel_path(path: &str) -> String {
     let trimmed = path.trim();
@@ -298,15 +280,6 @@ pub(crate) fn is_shell(name: &str) -> bool {
     matches!(name, "bash" | "shell" | "exec")
 }
 
-/// The shell command inside a recorded call, for display.
-pub fn command_from_call(name: &str, arguments: &str) -> Option<String> {
-    if !is_shell(name) {
-        return None;
-    }
-    let args: Value = serde_json::from_str(arguments).ok()?;
-    Some(command_line(args.get("command")?.as_str()?))
-}
-
 /// A command as typed, on one line: a multi-line command (a heredoc, a script) shows its first
 /// line and `…`. Commands are never parsed; the model's label says what one is for.
 pub fn command_line(command: &str) -> String {
@@ -322,38 +295,79 @@ pub fn command_line(command: &str) -> String {
 /// Longest command quoted where a short name is wanted (receipts, job rows).
 pub const COMMAND_NAME_CHARS: usize = 40;
 
-/// Raw paths recovered from a recorded call, for disambiguating colliding basenames on resume.
-pub fn paths_from_call(name: &str, arguments: &str) -> Vec<String> {
-    match StepKind::from_tool(name) {
-        StepKind::Read => serde_json::from_str::<Value>(arguments).ok()
-            .and_then(|v| v.get("path")?.as_str().map(normalize_rel_path))
-            .filter(|s| !s.is_empty()).into_iter().collect(),
-        StepKind::Edit => arguments.lines().filter_map(patch_path).map(normalize_rel_path)
-            .filter(|p| !p.is_empty()).collect(),
-        _ => Vec::new(),
+/// Build a restored [`crate::stretch::Step`] from a persisted tool call in a single parse pass.
+pub(crate) fn step_from_call(
+    name: &str,
+    arguments: &str,
+    now: std::time::Instant,
+) -> crate::stretch::Step {
+    let mut step = crate::stretch::Step::new(None, name, now);
+    if step.base == StepKind::Edit {
+        for raw in arguments.lines().filter_map(patch_path) {
+            let norm = normalize_rel_path(raw);
+            let short = file_name(raw);
+            if !short.is_empty() {
+                step.targets.push(short);
+            }
+            if !norm.is_empty() {
+                step.paths.push(norm);
+            }
+        }
+    } else {
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let field = |k: &str| args.get(k).and_then(Value::as_str);
+        match step.base {
+            StepKind::Run if is_shell(name) => {
+                if let Some(cmd) = field("command") {
+                    let line = command_line(cmd);
+                    let short = one_line(&line, COMMAND_NAME_CHARS);
+                    if !short.is_empty() {
+                        step.targets.push(short);
+                    }
+                    step.command = Some(line);
+                }
+            }
+            StepKind::Run if name == "code" => {
+                let code_src = field("code").unwrap_or(arguments);
+                let hint = code_preview(code_src);
+                if !hint.is_empty() {
+                    step.code_hint = Some(hint);
+                }
+            }
+            StepKind::Read => {
+                if let Some(path) = field("path") {
+                    step.targets.push(file_name(path));
+                    let norm = normalize_rel_path(path);
+                    if !norm.is_empty() {
+                        step.paths.push(norm);
+                    }
+                }
+            }
+            StepKind::Agent => {
+                if let Some(prompt) = field("prompt") {
+                    step.targets.push(one_line(prompt, 72));
+                }
+            }
+            StepKind::Message => {
+                if let Some(to) = field("to") {
+                    step.targets.push(to.to_owned());
+                }
+            }
+            StepKind::Mcp => {
+                if let Some(server) = field("server") {
+                    step.targets.push(mcp_target(server.to_owned(), field("tool")));
+                }
+            }
+            _ => {}
+        }
     }
-}
-
-/// Kind and targets recovered from a recorded call, so resumed stretches read like live ones.
-pub fn from_call(name: &str, arguments: &str) -> (StepKind, Vec<String>) {
-    let kind = StepKind::from_tool(name);
-    if kind == StepKind::Edit {
-        let names = arguments.lines().filter_map(patch_path).map(file_name).collect();
-        return (kind, names);
-    }
-    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-    let field = |k: &str| args.get(k).and_then(Value::as_str);
-    let target = match kind {
-        StepKind::Run if is_shell(name) => field("command")
-            .map(|c| one_line(&command_line(c), COMMAND_NAME_CHARS))
-            .filter(|c| !c.is_empty()),
-        StepKind::Read => field("path").map(file_name),
-        StepKind::Agent => field("prompt").map(|p| one_line(p, 72)),
-        StepKind::Message => field("to").map(str::to_owned),
-        StepKind::Mcp => field("server").map(|s| mcp_target(s.to_owned(), field("tool"))),
-        _ => None,
+    step.ended = Some(now);
+    step.outcome = if step.command.is_some() {
+        crate::stretch::Outcome::Unknown
+    } else {
+        crate::stretch::Outcome::Ok
     };
-    (kind, target.into_iter().collect())
+    step
 }
 
 #[cfg(test)]
@@ -376,23 +390,19 @@ mod tests {
 
     #[test]
     fn peeks_streaming_targets_only_when_complete() {
-        assert_eq!(peek_input_target("read", r#"{"path":"src/pat"#), None);
+        assert_eq!(peek_input("read", r#"{"path":"src/pat"#), None);
         assert_eq!(
-            peek_input_target("read", r#"{"path":"src/patch.rs"}"#),
+            peek_input("read", r#"{"path":"src/patch.rs"}"#),
             Some("patch.rs".into())
         );
         assert_eq!(
-            peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/patch.rs\n@@"),
+            peek_input("write", r#"{"path":"crates/a/patch.rs","content":"x"}"#),
             Some("patch.rs".into())
-        );
-        assert_eq!(
-            peek_input_target("edit", "*** Begin Patch\n*** Update File: crates/a/pat"),
-            None
         );
         assert_eq!(peek_input("bash", r#"{"command":"cargo test -p x"}"#), None);
         // Key name appearing inside a string value must not hijack field extraction.
         assert_eq!(
-            peek_input_target("mcp", r#"{"tool":"server","args":"foo","server":"github"}"#),
+            peek_input("mcp", r#"{"tool":"server","args":"foo","server":"github"}"#),
             Some("github server".into())
         );
     }
@@ -421,14 +431,16 @@ mod tests {
 
     #[test]
     fn resumed_calls_keep_their_targets() {
-        assert_eq!(from_call("read", r#"{"path":"src/main.rs"}"#), (StepKind::Read, vec!["main.rs".into()]));
-        assert_eq!(
-            from_call("edit", "*** Begin Patch\n*** Update File: a/b.rs\n@@\n*** Add File: c.rs\n"),
-            (StepKind::Edit, vec!["b.rs".into(), "c.rs".into()])
-        );
-        assert_eq!(from_call("bash", r#"{"command":"rg x"}"#), (StepKind::Run, vec!["rg x".into()]));
-        assert_eq!(from_call("mcp", r#"{"server":"gh","tool":"search"}"#).1, ["gh search"]);
-        assert_eq!(from_call("read", "not json"), (StepKind::Read, vec![]));
+        let now = std::time::Instant::now();
+        let read = step_from_call("read", r#"{"path":"src/main.rs"}"#, now);
+        assert_eq!((read.base, read.targets), (StepKind::Read, vec!["main.rs".into()]));
+        let edit = step_from_call("edit", "*** Begin Patch\n*** Update File: a/b.rs\n@@\n*** Add File: c.rs\n", now);
+        assert_eq!((edit.base, edit.targets), (StepKind::Edit, vec!["b.rs".into(), "c.rs".into()]));
+        let bash = step_from_call("bash", r#"{"command":"rg x"}"#, now);
+        assert_eq!((bash.base, bash.targets), (StepKind::Run, vec!["rg x".into()]));
+        assert_eq!(step_from_call("mcp", r#"{"server":"gh","tool":"search"}"#, now).targets, ["gh search"]);
+        let bad = step_from_call("read", "not json", now);
+        assert_eq!((bad.base, bad.targets), (StepKind::Read, Vec::<String>::new()));
     }
 
     #[test]
