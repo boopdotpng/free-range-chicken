@@ -165,6 +165,9 @@ impl Term {
         PANIC_HOOK.call_once(|| {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                if crate::mermaid::drawing() {
+                    return;
+                }
                 restore_terminal();
                 prev(info);
             }));

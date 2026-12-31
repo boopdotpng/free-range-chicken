@@ -9,21 +9,54 @@ pub fn is_default(slug: &str) -> bool {
     slug == DEFAULT_MODEL
 }
 
-/// `gpt-6.2-sol` → `sol 6.2`; the default model is just `astra`. Anything not shaped like
-/// `gpt-<version>-<family>` stays as its slug.
-pub fn short_name(slug: &str) -> String {
-    let Some((version, family)) = slug.strip_prefix("gpt-").and_then(|s| s.split_once('-')) else {
-        return slug.to_owned();
-    };
-    if is_default(slug) {
-        family.to_owned()
-    } else {
-        format!("{family} {version}")
-    }
+/// `claude-opus-5-6` → `("opus", "5.6")`, without the release date some slugs end in.
+fn claude_parts(slug: &str) -> Option<(&str, String)> {
+    let (family, version) = slug.strip_prefix("claude-")?.split_once('-')?;
+    let parts: Vec<&str> = version.split('-').filter(|p| p.len() < 8).collect();
+    Some((family, parts.join(".")))
 }
 
-/// `gpt-6.2-sol` → `GPT-6.2-Sol`, for events that carry only a slug.
+/// `gpt-6.2-sol` → `sol 6.2`; `claude-opus-5-6` → `opus 5.6`; `gemini-4-neon` → `neon 4`; the default model is just `astra`.
+/// Anything else stays as its slug.
+pub fn short_name(slug: &str) -> String {
+    if let Some((version, family)) = slug.strip_prefix("gpt-").and_then(|s| s.split_once('-')) {
+        return if is_default(slug) {
+            family.to_owned()
+        } else {
+            format!("{family} {version}")
+        };
+    }
+    if let Some((family, version)) = claude_parts(slug) {
+        return format!("{family} {version}");
+    }
+    if let Some(rest) = slug.strip_prefix("gemini-") {
+        return match rest.split_once('-') {
+            Some((version, family)) if version.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+                format!("{family} {version}")
+            }
+            _ => rest.replace('-', " "),
+        };
+    }
+    slug.to_owned()
+}
+
+/// `gpt-6.2-sol` → `GPT-6.2-Sol`, `gemini-4-neon` → `Gemini 4 Neon`, for events carrying a slug.
 pub fn display_from_slug(slug: &str) -> String {
+    if claude_parts(slug).is_some() {
+        return format!("Claude {}", footer_name(slug));
+    }
+    if slug.starts_with("gemini-") {
+        return slug
+            .split('-')
+            .map(|part| {
+                let mut c = part.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     slug.split('-')
         .map(|part| {
             if part == "gpt" {
@@ -31,7 +64,7 @@ pub fn display_from_slug(slug: &str) -> String {
             } else {
                 let mut c = part.chars();
                 c.next()
-                    .map(|f| f.to_uppercase().chain(c).collect())
+                    .map(|f| f.to_uppercase().chain(c).collect::<String>())
                     .unwrap_or_default()
             }
         })
@@ -46,10 +79,16 @@ pub fn applied_note(slug: &str, context_window: u64) -> String {
 
 /// Compact version-first name for the footer, independent of `/model` aliases.
 fn footer_name(slug: &str) -> String {
-    match slug.strip_prefix("gpt-") {
-        Some(rest) => display_from_slug(rest).replace('-', " "),
-        None => slug.to_owned(),
+    if let Some((family, version)) = claude_parts(slug) {
+        return format!("{} {version}", display_from_slug(family));
     }
+    if let Some(rest) = slug.strip_prefix("gpt-") {
+        return display_from_slug(rest).replace('-', " ");
+    }
+    if let Some(rest) = slug.strip_prefix("gemini-") {
+        return display_from_slug(rest).replace('-', " ");
+    }
+    slug.to_owned()
 }
 
 /// Always show the active model, including the default. Preserve pending switches.
@@ -102,7 +141,12 @@ pub fn resolve<'a>(catalog: &'a [ModelInfo], query: &str) -> Result<&'a ModelInf
                 || m.display_name.eq_ignore_ascii_case(q)
                 || footer_name(&m.slug).eq_ignore_ascii_case(q)
         },
-        |m, q| m.slug.starts_with(q) || m.slug.strip_prefix("gpt-").is_some_and(|s| s.starts_with(q)),
+        |m, q| {
+            m.slug.starts_with(q)
+                || m.slug.strip_prefix("gpt-").is_some_and(|s| s.starts_with(q))
+                || m.slug.strip_prefix("gemini-").is_some_and(|s| s.starts_with(q))
+                || m.slug.strip_prefix("claude-").is_some_and(|s| s.starts_with(q))
+        },
         |m, q| short_name(&m.slug).starts_with(q),
     ];
     for t in tries {
@@ -183,6 +227,8 @@ mod tests {
             input_modalities: vec!["text".into()],
             fast: false,
             listed,
+            provider: chicken_core::models::ProviderKind::Codex,
+            thought_config_id: None,
         }
     }
 
@@ -202,9 +248,16 @@ mod tests {
         assert_eq!(short_name("gpt-6.2-sol"), "sol 6.2");
         assert_eq!(short_name("gpt-6-luna"), "luna 6");
         assert_eq!(short_name("gpt-6.3-astra"), "astra");
+        assert_eq!(short_name("gemini-4-neon"), "neon 4");
         assert_eq!(short_name("codex-auto-review"), "codex-auto-review");
         assert_eq!(display_from_slug("gpt-6.2-sol"), "GPT-6.2-Sol");
+        assert_eq!(display_from_slug("gemini-4-neon"), "Gemini 4 Neon");
         assert_eq!(applied_note("gpt-6.2-sol", 500_000), "now on GPT-6.2-Sol · 500k");
+        assert_eq!(applied_note("gemini-4-neon", 1_000_000), "now on Gemini 4 Neon · 1M");
+        assert_eq!(footer_name("gemini-4-neon"), "4 Neon");
+        assert_eq!(short_name("claude-opus-5-6"), "opus 5.6");
+        assert_eq!(footer_name("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(display_from_slug("claude-fable-5"), "Claude Fable 5");
     }
 
     #[test]

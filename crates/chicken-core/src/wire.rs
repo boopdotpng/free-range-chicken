@@ -1028,6 +1028,7 @@ fn parse_usage(u: &Value) -> TokenUsage {
     TokenUsage {
         input_tokens,
         cached_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        cache_write_tokens: u["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
         output_tokens,
         reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
         total_tokens: u["total_tokens"].as_u64().unwrap_or(input_tokens + output_tokens),

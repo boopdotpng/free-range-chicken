@@ -1,6 +1,6 @@
 //! Top-level interactive terminal event loop (`chat`).
 use super::{
-    App, ChatOptions, Exit, Next, Pane, Start, cwd_label, session_attachments, voice,
+    App, ChatOptions, Exit, FreshCatalog, Next, Pane, Start, cwd_label, session_attachments, voice,
 };
 use crate::images::Gallery;
 use crate::mascot;
@@ -8,7 +8,8 @@ use crate::term::{self, Term};
 use crate::ui::agents::AgentDock;
 use crate::ui::usage::UsageFetch;
 use anyhow::Result;
-use chicken_core::engine::{Engine, EngineHandle, TurnReport};
+use chicken_core::engine::TurnReport;
+use chicken_core::runtime::{AgentRuntime, RuntimeHandle};
 use chicken_core::types::AgentEvent;
 use chicken_view::tuning::WHEEL_ROWS;
 use chicken_view::{Session, Tone};
@@ -205,20 +206,33 @@ fn handle_input_batch(first: Event, app: &mut App) -> Next {
     Next::Stay
 }
 
-/// The interactive chat. Returns why it exited: quit, `/new`, or `/resume` / subagent thread.
+/// The interactive chat. Returns why it exited: quit, `/new`, `/resume`, or provider switch.
 pub async fn chat(
-    engine: &mut Engine,
-    handle: EngineHandle,
+    engine: &mut AgentRuntime,
+    handle: RuntimeHandle,
     mut events: UnboundedReceiver<AgentEvent>,
     opts: ChatOptions,
 ) -> Result<Exit> {
-    let fresh_catalog = Arc::new(Mutex::new(None));
+    let fresh_catalog = Arc::new(Mutex::new(FreshCatalog::default()));
+    let cwd = std::env::current_dir()?;
     if !opts.demo {
-        // Refresh the catalog quietly; `/model` picks it up when it lands.
+        // Refresh every backend's catalog quietly in the background.
         let (slot, http, home) = (fresh_catalog.clone(), opts.http.clone(), opts.home.clone());
         tokio::spawn(async move {
             if let Ok(models) = chicken_core::models::fetch_catalog(&http, &home).await {
-                *slot.lock().unwrap() = Some(models);
+                slot.lock().unwrap().codex = Some(models);
+            }
+        });
+        let (slot, cwd_bg, home) = (fresh_catalog.clone(), cwd.clone(), opts.home.clone());
+        tokio::spawn(async move {
+            if let Ok(models) = chicken_core::models::fetch_antigravity_catalog(&cwd_bg, &home).await {
+                slot.lock().unwrap().antigravity = Some(models);
+            }
+        });
+        let (slot, cwd_bg, home) = (fresh_catalog.clone(), cwd.clone(), opts.home.clone());
+        tokio::spawn(async move {
+            if let Ok(models) = chicken_core::models::fetch_claude_catalog(&cwd_bg, &home).await {
+                slot.lock().unwrap().claude = Some(models);
             }
         });
     }
@@ -261,7 +275,6 @@ pub async fn chat(
     let (loaded_tx, mut loaded) = mpsc::unbounded_channel();
     let (title_tx, mut titles) = mpsc::unbounded_channel();
     let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
-    let cwd = std::env::current_dir()?;
     let sid = engine.session_id().await;
     let saved_title = chicken_core::session::load_thread_title(&opts.home, &sid);
     let saved_stash = if opts.demo {
@@ -422,6 +435,10 @@ pub async fn chat(
             Next::OpenThread(id) => {
                 app.shutdown_background().await;
                 return Ok(Exit::OpenThread(id));
+            }
+            Next::SwitchProvider(model, effort) => {
+                app.shutdown_background().await;
+                return Ok(Exit::SwitchProvider { model, effort });
             }
             Next::Send(raw) => match app.command(&raw).await {
                 Some(start) => start,

@@ -11,17 +11,19 @@ mod images;
 mod links;
 mod math;
 mod mascot;
+mod mermaid;
 mod settings;
 mod term;
 mod ui;
 
 use anyhow::{Result, ensure};
 use chicken_core::auth;
-use chicken_core::models::{self, ModelInfo};
-use chicken_core::engine::{Engine, EngineOptions, TurnReport};
+use chicken_core::engine::TurnReport;
+use chicken_core::models::{self, ModelInfo, ProviderKind};
+use chicken_core::runtime::{AgentRuntime, RuntimeHandle, RuntimeOptions};
 use chicken_core::security::{FenceMode, TrustStore, inspect_workspace_trust};
 use chicken_core::testing::{ScriptedModel, call, text};
-use chicken_core::types::{AgentEvent, ReasoningEffort};
+use chicken_core::types::{AgentEvent, ReasoningEffort, ReasoningSummaryMode};
 use chicken_core::wire::{CodexModel, ModelClient};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Write};
@@ -72,11 +74,18 @@ enum Command {
         #[arg(long, conflicts_with = "id")]
         last: bool,
     },
-    /// Sign in to Chicken with ChatGPT, separately from the Codex CLI.
+    /// Sign in with ChatGPT (default) or Google Antigravity, or set up Claude.
     Login {
         /// Use device sign-in instead of a local browser (e.g. over SSH).
         #[arg(long)]
         device: bool,
+        /// Sign in to Google Antigravity (`agy acp --login`) for Gemini models.
+        #[arg(long, conflicts_with = "device")]
+        antigravity: bool,
+        /// Install the adapter that connects Chicken to your own Claude Code. Uses the sign-in
+        /// of `claude`.
+        #[arg(long, conflicts_with_all = ["device", "antigravity"])]
+        claude: bool,
     },
     /// Check local sign-in availability without requesting inference.
     Status,
@@ -160,23 +169,50 @@ fn parse_effort(s: &str) -> Result<ReasoningEffort, String> {
         .ok_or_else(|| "expected low, medium, high, xhigh or max".into())
 }
 
-/// The model and effort to start with: `--model`/`--effort`, else what the user last picked
-/// (if the catalog still has it), else the default model at its default effort. A `--model`
-/// the cached catalog lacks is looked up in the live one before giving up.
+/// The model and effort to start with: `--model`/`--effort`, else a resumed thread's recorded
+/// model/provider, else what the user last picked (if the catalog still has it), else the
+/// default model at its default effort. A `--model` the cached catalog lacks is looked up in
+/// the live catalogs before giving up.
 async fn starting_model(
     cli: &Cli,
     http: &reqwest::Client,
     home: &std::path::Path,
+    cwd: &std::path::Path,
 ) -> Result<(Vec<ModelInfo>, ModelInfo, ReasoningEffort)> {
-    let mut catalog = models::cached_catalog(home);
-    let saved = if cli.demo { settings::Saved::default() } else { settings::load(home) };
+    let mut catalog = if cli.demo {
+        models::cached_catalog(home)
+    } else {
+        models::cached_all_catalog(home)
+    };
+    let saved = if cli.demo {
+        settings::Saved::default()
+    } else {
+        settings::load(home)
+    };
+
+    let resumed_target = cli.resume.as_deref().filter(|s| !s.is_empty()).map(|id| {
+        (
+            chicken_core::session::thread_provider(home, id),
+            chicken_core::session::thread_model(home, id),
+        )
+    });
+
     let model = match &cli.model {
         Some(q) => {
             let found = chicken_view::models::resolve(&catalog, q).cloned();
             match found {
                 Ok(m) => m,
                 Err(_) if !cli.demo => {
-                    catalog = models::fetch_catalog(http, home).await.unwrap_or(catalog);
+                    let codex = models::fetch_catalog(http, home)
+                        .await
+                        .unwrap_or_else(|_| models::cached_catalog(home));
+                    let agy = models::fetch_antigravity_catalog(cwd, home)
+                        .await
+                        .unwrap_or_else(|_| models::cached_antigravity_catalog(home));
+                    let claude = models::fetch_claude_catalog(cwd, home)
+                        .await
+                        .unwrap_or_else(|_| models::cached_claude_catalog(home));
+                    catalog = models::merge_catalogs([codex, agy, claude]);
                     chicken_view::models::resolve(&catalog, q)
                         .cloned()
                         .map_err(anyhow::Error::msg)?
@@ -184,13 +220,26 @@ async fn starting_model(
                 Err(e) => anyhow::bail!(e),
             }
         }
-        None => saved
-            .model
-            .as_deref()
-            .and_then(|s| catalog.iter().find(|m| m.slug == s))
-            .or_else(|| catalog.iter().find(|m| m.slug == chicken_core::types::DEFAULT_MODEL))
-            .cloned()
-            .unwrap_or_else(ModelInfo::default_model),
+        None => {
+            if let Some((provider, Some(slug))) = resumed_target {
+                catalog
+                    .iter()
+                    .find(|m| m.slug == slug)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let name = chicken_view::models::display_from_slug(&slug);
+                        ModelInfo::unlisted(&slug, name, provider)
+                    })
+            } else {
+                saved
+                    .model
+                    .as_deref()
+                    .and_then(|s| catalog.iter().find(|m| m.slug == s))
+                    .or_else(|| catalog.iter().find(|m| m.slug == chicken_core::types::DEFAULT_MODEL))
+                    .cloned()
+                    .unwrap_or_else(ModelInfo::default_model)
+            }
+        }
     };
     let effort = cli.effort.or(saved.effort).unwrap_or(model.default_effort);
     let effort = model.clamp_effort(effort);
@@ -276,23 +325,55 @@ async fn main() -> Result<ExitCode> {
                 Some(id)
             };
         }
-        Some(Command::Login { device }) => {
-            if device {
+        Some(Command::Login {
+            device,
+            antigravity,
+            claude,
+        }) => {
+            if claude {
+                let info = chicken_core::runtime::install_claude_adapter(&auth::chicken_home()).await?;
+                println!("Claude is set up: {info}. If you aren't signed in, run `claude auth login`.");
+            } else if antigravity {
+                chicken_core::runtime::run_antigravity_login().await?;
+                println!("Signed in to Google Antigravity.");
+            } else if device {
                 auth::login_device(&http).await?;
+                println!("Signed in to Chicken with ChatGPT.");
             } else {
                 auth::login_pkce(&http).await?;
+                println!("Signed in to Chicken with ChatGPT.");
             }
-            println!("Signed in to Chicken with ChatGPT.");
             return Ok(ExitCode::SUCCESS);
         }
         Some(Command::Status) => {
-            auth::load_credentials(&http).await?;
-            let source = if auth::auth_file_path().exists() {
-                "Chicken"
-            } else {
-                "Codex CLI (read-only)"
-            };
-            println!("ChatGPT credentials available via {source} (not probed).");
+            let mut any_ok = false;
+            match auth::load_credentials(&http).await {
+                Ok(_) => {
+                    let source = if auth::auth_file_path().exists() {
+                        "Chicken"
+                    } else {
+                        "Codex CLI (read-only)"
+                    };
+                    println!("Codex (ChatGPT): available via {source} (not probed).");
+                    any_ok = true;
+                }
+                Err(e) => println!("Codex (ChatGPT): unavailable ({e})"),
+            }
+            match chicken_core::runtime::antigravity_binary_status().await {
+                Ok(info) => {
+                    println!("Antigravity (Gemini ACP): {info} (reuses existing agy login).");
+                    any_ok = true;
+                }
+                Err(e) => println!("Antigravity (Gemini ACP): unavailable ({e})"),
+            }
+            match chicken_core::runtime::claude_status(&auth::chicken_home()).await {
+                Ok(info) => {
+                    println!("Claude (ACP): {info} (uses the sign-in of `claude`).");
+                    any_ok = true;
+                }
+                Err(e) => println!("Claude (ACP): unavailable ({e})"),
+            }
+            ensure!(any_ok, "no provider credentials or ACP runtime available");
             return Ok(ExitCode::SUCCESS);
         }
         Some(Command::Ssh { args }) => {
@@ -337,16 +418,22 @@ async fn main() -> Result<ExitCode> {
         "empty prompt"
     );
     let demo_workspace;
-    let model: Arc<dyn ModelClient> = if cli.demo && std::env::var_os("CHICKEN_DEMO_AGENTS").is_some() {
-        Arc::new(ScriptedModel::routed_with_token_delay(demo_with_agent(), Duration::from_millis(40)))
-    } else if cli.demo {
-        demo_workspace = demo::workspace()?;
-        std::env::set_current_dir(demo_workspace.path().join("coop"))?;
-        Arc::new(ScriptedModel::with_token_delay(demo::script(), Duration::from_millis(30)))
-    } else {
-        auth::load_credentials(&http).await?;
-        Arc::new(CodexModel::new(http.clone()))
-    };
+    let codex_override: Option<Arc<dyn ModelClient>> =
+        if cli.demo && std::env::var_os("CHICKEN_DEMO_AGENTS").is_some() {
+            Some(Arc::new(ScriptedModel::routed_with_token_delay(
+                demo_with_agent(),
+                Duration::from_millis(40),
+            )))
+        } else if cli.demo {
+            demo_workspace = demo::workspace()?;
+            std::env::set_current_dir(demo_workspace.path().join("coop"))?;
+            Some(Arc::new(ScriptedModel::with_token_delay(
+                demo::script(),
+                Duration::from_millis(30),
+            )))
+        } else {
+            None
+        };
     let home = auth::chicken_home();
     let cwd = std::env::current_dir()?;
     if picked_resume
@@ -362,27 +449,49 @@ async fn main() -> Result<ExitCode> {
     } else {
         check_workspace_trust(&cwd, &home, interactive, fence.is_yolo())?
     };
-    let (catalog, model_info, effort) = starting_model(&cli, &http, &home).await?;
-    let options = |cwd, model_info, effort, fence, trust_workspace, resume_session| {
-        let mut opts = EngineOptions::new(cwd, model.clone());
-        opts.http = http.clone();
-        opts.effort = effort;
-        opts.model_info = model_info;
-        opts.fence = fence;
-        opts.trust_workspace = trust_workspace;
-        opts.connect_mcp = !cli.no_mcp && !cli.demo && trust_workspace;
-        opts.resume_session = resume_session;
-        opts
+    let (catalog, model_info, effort) = starting_model(&cli, &http, &home, &cwd).await?;
+    if !cli.demo {
+        match model_info.provider {
+            ProviderKind::Codex => {
+                auth::load_credentials(&http).await?;
+            }
+            ProviderKind::Antigravity => {
+                chicken_core::runtime::antigravity_binary_status().await?;
+            }
+            ProviderKind::Claude => {
+                chicken_core::runtime::claude_status(&home).await?;
+            }
+        }
+    }
+    let make_options = |cwd, model_info, effort, fence, trust_workspace, resume_session, initial_handoff| {
+        RuntimeOptions {
+            cwd,
+            home: home.clone(),
+            model_info,
+            effort,
+            summary_mode: ReasoningSummaryMode::Off,
+            fast: false,
+            resume_session,
+            connect_mcp: !cli.no_mcp && !cli.demo && trust_workspace,
+            http: http.clone(),
+            fence,
+            trust_workspace,
+            codex_client: codex_override
+                .clone()
+                .or_else(|| Some(Arc::new(CodexModel::new(http.clone())) as Arc<dyn ModelClient>)),
+            initial_handoff,
+        }
     };
-    let opts = options(
-        cwd,
+    let opts = make_options(
+        cwd.clone(),
         model_info.clone(),
         effort,
         fence,
         trust_workspace,
         cli.resume.clone(),
+        None,
     );
-    let (mut engine, handle, mut events) = Engine::new(opts).await?;
+    let (mut engine, handle, mut events) = AgentRuntime::open(opts).await?;
     let Some(prompt) = prompt else {
         ensure!(
             io::stdout().is_terminal(),
@@ -390,9 +499,10 @@ async fn main() -> Result<ExitCode> {
         );
         let (mut handle, mut events) = (handle, events);
         let mut is_resumed = cli.resume.is_some();
+        let mut current_catalog = catalog;
         loop {
             let chat_opts = app::ChatOptions {
-                catalog: catalog.clone(),
+                catalog: current_catalog.clone(),
                 home: home.clone(),
                 http: http.clone(),
                 demo: cli.demo,
@@ -402,13 +512,14 @@ async fn main() -> Result<ExitCode> {
             // Keep a clone so live `/model`, effort, and `/yolo` changes carry into `/new` or `/resume`.
             let handle_ref = handle.clone();
             let result = app::chat(&mut engine, handle, events, chat_opts).await?;
-            let (model_now, effort_now, yolo_now) = (
+            let (mut model_now, mut effort_now, yolo_now) = (
                 handle_ref.model(),
                 handle_ref.settings().effort,
                 handle_ref.yolo(),
             );
             let empty_new = !engine.has_messages() && !is_resumed;
             let is_quit = matches!(result, app::Exit::Quit);
+            let mut initial_handoff = None;
             let resume_session = match result {
                 app::Exit::Quit => {
                     if engine.has_messages() && !cli.demo {
@@ -418,14 +529,26 @@ async fn main() -> Result<ExitCode> {
                 }
                 app::Exit::NewThread => None,
                 app::Exit::OpenThread(thread) => Some(thread),
+                app::Exit::SwitchProvider { model, effort } => {
+                    if engine.has_messages() {
+                        initial_handoff = Some(
+                            engine
+                                .build_provider_handoff(&handle_ref, &std::env::current_dir()?)
+                                .await,
+                        );
+                    }
+                    model_now = model;
+                    effort_now = effort;
+                    None
+                }
             };
-            let remove_dir = if empty_new {
+            let remove_dir = if empty_new && initial_handoff.is_none() {
                 Some(engine.session_dir().await)
             } else {
                 None
             };
-            // Release this thread's writer lock before opening/resuming another thread (e.g.
-            // switching from a child thread back to its parent, which re-attaches the child).
+            // Release this thread's writer lock & ACP process before opening/resuming another thread.
+            engine.shutdown().await;
             drop(engine);
             if let Some(dir) = remove_dir {
                 let _ = std::fs::remove_dir_all(dir);
@@ -435,28 +558,53 @@ async fn main() -> Result<ExitCode> {
             }
             is_resumed = resume_session.is_some();
             let next_cwd = std::env::current_dir()?;
-            if let Some(id) = &resume_session
-                && handoff_other_folder(&home, &next_cwd, id)
-            {
-                return Ok(ExitCode::SUCCESS);
+            if let Some(id) = &resume_session {
+                if handoff_other_folder(&home, &next_cwd, id) {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                // Match the resumed thread's recorded provider and model.
+                let resumed_provider = chicken_core::session::thread_provider(&home, id);
+                if resumed_provider != model_now.provider {
+                    current_catalog = models::cached_all_catalog(&home);
+                    if let Some(slug) = chicken_core::session::thread_model(&home, id) {
+                        model_now = current_catalog
+                            .iter()
+                            .find(|m| m.slug == slug)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                        let name = chicken_view::models::display_from_slug(&slug);
+                        ModelInfo::unlisted(&slug, name, resumed_provider)
+                    });
+                    } else if resumed_provider == ProviderKind::Codex {
+                        model_now = ModelInfo::default_model();
+                    }
+                    effort_now = model_now.clamp_effort(effort_now);
+                }
             }
-            let fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
-            // Re-evaluate workspace trust on every `/new` or `/resume` so project config written
-            // during the previous session (e.g. `.mcp.json` or `AGENTS.md`) is never auto-trusted.
+            let fence = if yolo_now {
+                FenceMode::Yolo
+            } else {
+                FenceMode::Standard
+            };
+            // Re-evaluate workspace trust on every `/new`, `/resume`, or provider switch.
             let next_trust = if cli.demo {
                 true
             } else {
                 check_workspace_trust(&next_cwd, &home, interactive, fence.is_yolo())?
             };
-            let opts = options(
+            if !cli.demo {
+                current_catalog = models::cached_all_catalog(&home);
+            }
+            let opts = make_options(
                 next_cwd,
                 model_now,
                 effort_now,
                 fence,
                 next_trust,
                 resume_session,
+                initial_handoff,
             );
-            (engine, handle, events) = Engine::new(opts).await?;
+            (engine, handle, events) = AgentRuntime::open(opts).await?;
         }
     };
 
@@ -499,6 +647,7 @@ async fn main() -> Result<ExitCode> {
     if !cli.demo {
         eprintln!("chicken resume {}", engine.session_id().await);
     }
+    engine.shutdown().await;
     let report = result?;
     Ok(if report.cancelled || cancelled_in_wait {
         ExitCode::from(130)
@@ -569,7 +718,7 @@ fn check_workspace_trust(
 const REPORT_GRACE: Duration = Duration::from_millis(300);
 
 /// Subagents (at any depth) still in a turn.
-fn working_agents(handle: &chicken_core::engine::EngineHandle) -> usize {
+fn working_agents(handle: &RuntimeHandle) -> usize {
     handle.agents().iter().filter(|id| handle.agent_running(id)).count()
 }
 
@@ -583,8 +732,8 @@ enum OneShotWake {
 /// that could (no running jobs, no working subagents, no undelivered reports), or `Cancelled`
 /// on Ctrl+C (stopping jobs and subagents).
 async fn next_one_shot_wakeup(
-    engine: &mut Engine,
-    handle: &chicken_core::engine::EngineHandle,
+    engine: &mut AgentRuntime,
+    handle: &RuntimeHandle,
 ) -> OneShotWake {
     let mut said = String::new();
     loop {
@@ -626,7 +775,7 @@ async fn next_one_shot_wakeup(
 async fn drive(
     run: impl std::future::Future<Output = Result<TurnReport>>,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    handle: &chicken_core::engine::EngineHandle,
+    handle: &RuntimeHandle,
     verbose: bool,
 ) -> Result<TurnReport> {
     tokio::pin!(run);

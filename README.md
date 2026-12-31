@@ -29,6 +29,15 @@ Press Enter during a turn to queue a note, or ↑ to pull unsent notes back for 
 
 Thread files live under `~/.chicken/sessions/<id>/` (or `$CHICKEN_HOME/sessions/<id>/`); `events.jsonl` is the structured history and `transcript.md` is a readable copy with long tool payloads clipped.
 
+### Claude and Gemini
+
+`/model` also lists Claude and Gemini models once their own CLIs are set up. These run as complete agents over [ACP](https://agentclientprotocol.com): they use their own tools and permissions, and Chicken draws what they do. `/stats`, `/usage`, `/loop`, `/btw` and `/compact` work the same everywhere.
+
+- **Claude:** install [Claude Code](https://code.claude.com) and run `claude auth login`, then `chicken login --claude` to install the adapter (needs Node 22 or newer). Chicken starts your own `claude` and never handles its credentials. Claude's permission mode applies until you turn on `/yolo`.
+- **Gemini:** install the Antigravity CLI, then `chicken login --antigravity`. Gemini always runs without permission prompts. Its cache doesn't cover `/btw`, so in a thread over 50k tokens `/btw` sends only the recent conversation.
+
+Mermaid code blocks are drawn as text diagrams, also while they stream.
+
 ## what did we get rid of?
 
 - Full network access by default. The local credential fence (macOS Seatbelt / Linux `bwrap`) makes `~/.ssh` read-only for shell commands so Git and SSH work with existing hosts and keys. **Any shell command can read private keys.** Verify new hosts outside Chicken first. Native file tools still block `~/.ssh`. The fence also blocks cloud credentials, keychains, browser profiles, and Chicken auth/trust. Use `--yolo` or `/yolo` to disable it.

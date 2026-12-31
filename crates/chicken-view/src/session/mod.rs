@@ -71,6 +71,14 @@ pub enum Block {
     Steer(String),
     /// Committed assistant prose (Markdown). Grows while streaming.
     Assistant(String, Voice),
+    /// Settled reasoning trace from a thinking model (collapsed to a quiet line by default;
+    /// full thought text revealed under `Ctrl+O`).
+    Thought {
+        /// Its size, where the agent says; 0 if unknown.
+        tokens: u64,
+        text: String,
+        elapsed_ms: Option<u64>,
+    },
     /// The tool calls between two pieces of prose.
     Stretch(Stretch),
     Image(ImageRef),
@@ -243,8 +251,12 @@ pub struct Turn {
     pub quiet_since: Option<Instant>,
     /// Non-null while a reasoning item is open (for reasoning models switched via `/model`).
     pub reasoning_since: Option<Instant>,
-    /// First line of streamed reasoning summary, if any.
+    /// Active headline (latest bold heading or current thought line) while thinking.
     pub reasoning_summary: Option<String>,
+    /// Tokens spent on the open thought so far; 0 if unknown.
+    pub reasoning_tokens: u64,
+    /// Full accumulated reasoning text for the currently open thought span.
+    pub reasoning_buffer: String,
     /// The current or most recent non-edit step (shared by frontier, details mode, and dock).
     pub now_step: Option<NowStep>,
 }
@@ -266,6 +278,8 @@ impl Turn {
             quiet_since: Some(now),
             reasoning_since: None,
             reasoning_summary: None,
+            reasoning_buffer: String::new(),
+            reasoning_tokens: 0,
             now_step: None,
         }
     }
@@ -380,8 +394,8 @@ impl Turn {
         (elapsed >= crate::tuning::STALL_AFTER).then_some(elapsed.as_secs())
     }
 
-    /// Reasoning summary headline for reasoning models (switched via `/model`). Never fires on
-    /// Astra, where reasoning items are brief and summary-free.
+    /// Reasoning headline for thinking models (Gemini 4 Neon, etc.). Never fires on Astra,
+    /// where reasoning items are brief and summary-free.
     pub fn reasoning_headline(&self, now: Instant) -> Option<&str> {
         if let Some(summary) = self.reasoning_summary.as_deref()
             && !summary.is_empty()
@@ -390,7 +404,14 @@ impl Turn {
         }
         let since = self.reasoning_since?;
         (now.saturating_duration_since(since) >= crate::tuning::REASONING_AFTER)
-            .then_some("Reasoning")
+            .then_some("Thinking")
+    }
+
+    /// Seconds elapsed in the current reasoning span once it has run for at least `REASONING_AFTER`.
+    pub fn reasoning_elapsed_secs(&self, now: Instant) -> Option<u64> {
+        let since = self.reasoning_since?;
+        let elapsed = now.saturating_duration_since(since);
+        (elapsed >= crate::tuning::REASONING_AFTER).then_some(elapsed.as_secs())
     }
 
     /// Compact summary of what this turn is doing right now (for subagent headers/dock).
@@ -554,8 +575,13 @@ pub fn job_row(command: &str, exit_code: Option<i32>, duration_ms: u64) -> Strin
     text
 }
 
-fn fence_divider(yolo: bool) -> Block {
-    let text = if yolo { "yolo on · credential fence off" } else { "yolo off · credential fence on" };
+fn fence_divider(yolo: bool, agents_own: bool) -> Block {
+    let text = match (yolo, agents_own) {
+        (true, false) => "yolo on · credential fence off",
+        (false, false) => "yolo off · credential fence on",
+        (true, true) => "yolo on · no permission prompts",
+        (false, true) => "yolo off · permission checks on",
+    };
     Block::Divider { text: text.into(), detail: String::new() }
 }
 
@@ -612,6 +638,8 @@ pub struct Session {
     pub items: Vec<Item>,
     pub turn: Option<Turn>,
     pub usage: Option<TokenUsage>,
+    /// Tokens in context, when the agent reports that apart from `usage`.
+    pub reported_context: Option<u64>,
     /// Cumulative token usage across all model requests in this session.
     pub total_usage: TokenUsage,
     /// Number of completed model requests in this session.
@@ -804,6 +832,12 @@ impl PatchHeader {
 }
 
 impl Session {
+    /// Tokens in the context after the last request.
+    pub fn context_tokens(&self) -> Option<u64> {
+        let last = || self.usage.as_ref().map(|u| u.input_tokens.saturating_add(u.output_tokens));
+        self.reported_context.or_else(last)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

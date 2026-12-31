@@ -51,7 +51,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "/theme", args: "auto|dark|light", about: "switch color scheme; alone, toggle" },
     Command { name: "/usage", args: "", about: "Codex subscription rate limits" },
     Command { name: "/voice", args: "", about: "record a voice note (Ctrl+R)" },
-    Command { name: "/yolo", args: "on|off", about: "disable local credential fence; alone, toggle" },
+    Command { name: "/yolo", args: "on|off", about: "no credential fence or permission prompts; alone, toggle" },
     Command { name: "/quit", args: "", about: "leave chicken (Ctrl+D)" },
 ];
 

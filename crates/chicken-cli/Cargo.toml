@@ -28,6 +28,9 @@ crossterm.workspace = true
 futures-util.workspace = true
 image.workspace = true
 libc = "0.2"
+merman = { version = "0.14", default-features = false, features = [
+    "ascii", "core-diagrams", "diagram-git-graph", "diagram-journey", "diagram-quadrant-chart", "diagram-timeline",
+] }
 ratatui.workspace = true
 # Pinned to what Ghostty typesets with, so sizes agree.
 ratex-layout = "=0.1.16"

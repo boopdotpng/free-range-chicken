@@ -8,6 +8,7 @@ pub mod patch;
 pub mod profile;
 pub mod repl;
 pub mod runs;
+pub mod runtime;
 pub mod security;
 pub mod session;
 pub mod testing;

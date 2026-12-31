@@ -77,8 +77,25 @@ impl App {
             }
             Action::PickModel(m, effort) => {
                 self.set_overlay(None);
-                let model_changed = m.slug != self.handle.model().slug;
+                let current_model = self.handle.model();
                 let clamped = m.clamp_effort(effort);
+                if m.provider != current_model.provider {
+                    if self.root().is_running() {
+                        self.note(
+                            "↳ Wait for the current turn to finish before switching providers (Esc stops it)",
+                            Tone::Muted,
+                        );
+                        return Next::Stay;
+                    }
+                    if self.background_task_count() > 0 {
+                        let msg = self.background_block_hint("switching providers");
+                        self.note(msg, Tone::Muted);
+                        return Next::Stay;
+                    }
+                    self.remember_selection(&m.slug, clamped);
+                    return Next::SwitchProvider(m, clamped);
+                }
+                let model_changed = m.slug != current_model.slug;
                 let effort_changed = clamped != self.handle.settings().effort;
                 if model_changed {
                     let display = m.display_name.clone();

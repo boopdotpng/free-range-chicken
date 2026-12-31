@@ -183,8 +183,9 @@ impl App {
         let slot = self.account_usage.clone();
         let http = self.http.clone();
         let tx = self.usage_tx.clone();
+        let handle = self.handle.clone();
         tokio::spawn(async move {
-            let next = match chicken_core::usage::fetch_account_usage(&http).await {
+            let next = match handle.account_usage(&http).await {
                 Ok(u) => UsageFetch::Ready(u),
                 Err(e) => UsageFetch::Failed(format!("{e:#}")),
             };
@@ -200,11 +201,11 @@ impl App {
             self.note("Usage: /btw <question> · asks a side question without touching thread history", Tone::Muted);
             return;
         }
+        let (mut rx, cancel_tx) = self.handle.ask_btw(q.to_owned());
         if let Some(prev) = self.btw_cancel.take() {
             let _ = prev.send(true);
         }
         let state = Arc::new(Mutex::new(BtwState::new(q.to_owned())));
-        let (mut rx, cancel_tx) = self.handle.ask_btw(q.to_owned());
         self.set_overlay(Some(Box::new(BtwPanel::new(state.clone()))));
         self.btw_cancel = Some(cancel_tx);
         let wake_tx = self.usage_tx.clone();
@@ -411,11 +412,18 @@ impl App {
             }
         };
         if name == "/yolo" {
+            use chicken_core::models::ProviderKind;
+            let provider = self.handle.provider();
+            if provider == ProviderKind::Antigravity {
+                self.note("↳ Gemini models always run without permission prompts", Tone::Muted);
+                return;
+            }
             self.handle.set_yolo(enabled);
-            self.show_toast(if enabled {
-                "YOLO mode on (credential fence off)"
-            } else {
-                "YOLO mode off (credential fence on)"
+            self.show_toast(match (provider, enabled) {
+                (ProviderKind::Claude, true) => "YOLO mode on (no permission prompts)",
+                (ProviderKind::Claude, false) => "YOLO mode off (Claude's permissions apply)",
+                (_, true) => "YOLO mode on (credential fence off)",
+                (_, false) => "YOLO mode off (credential fence on)",
             });
             return;
         }

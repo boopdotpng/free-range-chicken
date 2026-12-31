@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chicken-acp = { path = "../chicken-acp" }
 chicken-mcp = { path = "../chicken-mcp" }
 anyhow.workspace = true
 async-trait.workspace = true

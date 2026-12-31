@@ -23,9 +23,16 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
     let mut reads = HashSet::new();
     let (mut added, mut removed) = (0, 0);
     let (mut commands, mut searches, mut agents, mut other, mut failed_steps) = (0, 0, 0, 0, 0);
+    let mut thought_ms: u64 = 0;
+    let mut thought_tokens: u64 = 0;
     for item in before.iter().rev() {
         let st = match &item.block {
             Block::User(_) | Block::Assistant(_, Voice::Answer) => break,
+            Block::Thought { elapsed_ms, tokens, .. } => {
+                thought_tokens = thought_tokens.saturating_add(*tokens);
+                thought_ms = thought_ms.saturating_add(elapsed_ms.unwrap_or(0));
+                continue;
+            }
             Block::Stretch(st) => st,
             _ => continue,
         };
@@ -78,6 +85,15 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
         }
     }
     let mut spans = vec![Span::raw("  ")];
+    if thought_ms >= 2_000
+        && let Some(dur) = took(thought_ms)
+    {
+        spans.push(Span::styled(format!("Thought for {dur}"), muted()));
+        if thought_tokens > 0 {
+            let size = chicken_view::format::tokens(thought_tokens);
+            spans.push(Span::styled(format!(" ({size} tokens)"), muted()));
+        }
+    }
     for (count, verb, noun) in [
         (edits.len(), "edited", "file"),
         (reads.len(), "read", "file"),

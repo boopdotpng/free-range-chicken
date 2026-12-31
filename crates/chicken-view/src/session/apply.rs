@@ -29,6 +29,8 @@ impl Session {
                     turn.quiet_since = Some(now);
                     turn.reasoning_since = None;
                     turn.reasoning_summary = None;
+                    turn.reasoning_buffer.clear();
+                    turn.reasoning_tokens = 0;
                 }
             }
             ReasoningStarted { .. } => {
@@ -37,13 +39,36 @@ impl Session {
                     turn.quiet_since = None;
                 }
             }
-            ReasoningDone { .. } => {
+            ReasoningTokens { tokens, .. } => {
+                self.note_stream(now);
                 if let Some(turn) = &mut self.turn {
-                    turn.reasoning_since = None;
+                    turn.reasoning_since.get_or_insert(now);
+                    turn.reasoning_tokens = *tokens;
+                }
+            }
+            ReasoningDone { .. } => {
+                let pending = self.turn.as_mut().and_then(|turn| {
+                    let elapsed = turn
+                        .reasoning_since
+                        .take()
+                        .map(|s| now.saturating_duration_since(s).as_millis() as u64);
                     turn.reasoning_summary = None;
+                    let text = std::mem::take(&mut turn.reasoning_buffer);
+                    let tokens = std::mem::take(&mut turn.reasoning_tokens);
                     if !turn.tools_running && !turn.live_edit_running {
                         turn.quiet_since = Some(now);
                     }
+                    (tokens > 0 || !text.trim().is_empty()).then_some((text, elapsed, tokens))
+                });
+                if let Some((text, elapsed_ms, tokens)) = pending {
+                    self.push(
+                        Block::Thought {
+                            tokens,
+                            text: clean(text.trim()),
+                            elapsed_ms,
+                        },
+                        false,
+                    );
                 }
             }
             ModelWaiting { waiting } => {
@@ -104,23 +129,35 @@ impl Session {
                 self.note_stream(now);
                 if let Some(turn) = &mut self.turn {
                     turn.reasoning_since.get_or_insert(now);
-                    let cur = turn.reasoning_summary.get_or_insert_with(String::new);
-                    if !cur.contains('\n') && cur.len() < 120 {
-                        for ch in delta.chars() {
-                            if ch == '\n' {
-                                if !cur.trim().is_empty() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if !ch.is_control() && cur.len() < 120 {
-                                cur.push(ch);
-                            }
-                        }
+                    turn.reasoning_buffer.push_str(delta);
+                    if let Some(headline) = extract_thought_headline(&turn.reasoning_buffer) {
+                        turn.reasoning_summary = Some(headline);
                     }
                 }
             }
-            ReasoningSummaryDone { .. } => {}
+            ReasoningSummaryDone { full, .. } => {
+                let tokens = self.turn.as_mut().map_or(0, |t| std::mem::take(&mut t.reasoning_tokens));
+                let elapsed_ms = self.turn.as_mut().and_then(|turn| {
+                    let elapsed = turn
+                        .reasoning_since
+                        .take()
+                        .map(|s| now.saturating_duration_since(s).as_millis() as u64);
+                    turn.reasoning_summary = None;
+                    turn.reasoning_buffer.clear();
+                    elapsed
+                });
+                let cleaned = clean(full.trim());
+                if !cleaned.is_empty() {
+                    self.push(
+                        Block::Thought {
+                            tokens,
+                            text: cleaned,
+                            elapsed_ms,
+                        },
+                        false,
+                    );
+                }
+            }
             ToolInputDelta { call_id, delta } => {
                 self.note_stream(now);
                 if let Some(args) = self.message_args.get_mut(call_id) {
@@ -461,6 +498,12 @@ impl Session {
                     self.touch(pc.item_idx);
                 }
             }
+            ContextUpdated { used_tokens, context_window } => {
+                self.reported_context = Some(*used_tokens);
+                if *context_window > 0 {
+                    self.context_window = Some(*context_window);
+                }
+            }
             CompactionUsage { usage, model, fast } => {
                 self.total_usage.add_usage(usage);
                 self.usage_calls = self.usage_calls.saturating_add(1);
@@ -630,6 +673,7 @@ impl Session {
                 }
                 self.context_full = false;
                 self.usage = None;
+                self.reported_context = None;
                 self.end_prose(now);
                 self.close_stretch(now);
                 let text = compaction_divider_text(
@@ -661,10 +705,10 @@ impl Session {
                     self.push(Block::Divider { text, detail: String::new() }, true);
                 }
             }
-            FenceChanged { yolo } => {
+            FenceChanged { yolo, agents_own } => {
                 self.end_prose(now);
                 self.close_stretch(now);
-                self.push(fence_divider(*yolo), true);
+                self.push(fence_divider(*yolo, *agents_own), true);
             }
             QuestionRequested { .. } => {
                 self.end_prose(now);
@@ -1050,4 +1094,45 @@ impl Session {
 fn parse_message(args: &str) -> Option<(String, String)> {
     let v: serde_json::Value = serde_json::from_str(args).ok()?;
     Some((v.get("to")?.as_str()?.to_owned(), clean(v.get("text")?.as_str()?)))
+}
+
+/// Extract a concise live headline from a streaming reasoning trace:
+/// prefers the latest Markdown bold heading (`**...**`) or `# Heading` (the pattern Gemini and
+/// other thinking models use to label reasoning phases), falling back to the newest paragraph.
+fn extract_thought_headline(buf: &str) -> Option<String> {
+    let mut latest_heading: Option<&str> = None;
+    let mut paragraph: Option<&str> = None;
+    let mut fresh = true;
+    for raw in buf.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            fresh = true;
+            continue;
+        }
+        if std::mem::take(&mut fresh) {
+            paragraph = Some(line);
+        }
+        if let Some(inner) = line
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("**"))
+        {
+            latest_heading = Some(inner);
+        } else if let Some(inner) = line
+            .trim_start_matches('#')
+            .strip_prefix(' ')
+            .map(str::trim)
+            .filter(|_| line.starts_with('#'))
+            .filter(|s| !s.is_empty())
+        {
+            latest_heading = Some(inner);
+        }
+    }
+    let picked = latest_heading.or(paragraph)?;
+    let cleaned = picked
+        .trim_matches('*')
+        .trim_start_matches(['-', '•', ' '])
+        .trim();
+    (!cleaned.is_empty()).then(|| one_line(cleaned, 120))
 }

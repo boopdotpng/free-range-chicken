@@ -70,7 +70,7 @@ impl Component for UsagePanel {
         match &fetched {
             UsageFetch::Loading => limit_lines.push(info(
                 "Limits",
-                Span::styled("fetching Codex subscription usage…", muted()),
+                Span::styled("fetching subscription usage…", muted()),
             )),
             UsageFetch::Demo => limit_lines.push(info(
                 "Limits",

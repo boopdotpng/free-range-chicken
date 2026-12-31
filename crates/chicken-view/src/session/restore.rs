@@ -24,8 +24,8 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
             Tone::Error,
         )),
         UserSource::Context if text.starts_with("<agent>\n") => None,
-        UserSource::Context if text == YOLO_ENABLED_NOTICE => Some(fence_divider(true)),
-        UserSource::Context if text == YOLO_DISABLED_NOTICE => Some(fence_divider(false)),
+        UserSource::Context if text == YOLO_ENABLED_NOTICE => Some(fence_divider(true, false)),
+        UserSource::Context if text == YOLO_DISABLED_NOTICE => Some(fence_divider(false, false)),
         UserSource::Context if text.starts_with(chicken_core::engine::USER_SHELL_TAG) => {
             let (command, output, exit_code, interrupted) =
                 chicken_core::engine::parse_user_shell_item(text)?;
@@ -95,6 +95,24 @@ impl Session {
                             _ => format!("[Image #{images}]"),
                         };
                         self.push_image(image, label);
+                    }
+                }
+                HistoryItem::Reasoning { summary, .. } if !summary.is_empty() => {
+                    let joined = summary
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if !joined.is_empty() {
+                        self.push(
+                            Block::Thought {
+                                tokens: 0,
+                                text: clean(&joined),
+                                elapsed_ms: None,
+                            },
+                            false,
+                        );
                     }
                 }
                 HistoryItem::AssistantMessage { text, phase, .. } => {

@@ -234,8 +234,14 @@ async fn stream_latency() {
         resumed: false,
         verbose: false,
     };
-    let (mut engine, handle, events) = Engine::new(opts).await.unwrap();
-    crate::app::chat(&mut engine, handle, events, chat)
+    let (engine, handle, events) = Engine::new(opts).await.unwrap();
+    let mut runtime = chicken_core::runtime::AgentRuntime::Codex(Box::new(engine));
+    crate::app::chat(
+        &mut runtime,
+        chicken_core::runtime::RuntimeHandle::Codex(handle),
+        events,
+        chat,
+    )
         .await
         .unwrap();
 }

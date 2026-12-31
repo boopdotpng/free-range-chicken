@@ -314,7 +314,7 @@ impl EngineHandle {
             YOLO_DISABLED_NOTICE
         };
         self.queue_fence_notice_tree(notice);
-        let _ = self.shared.events_tx.send(AgentEvent::FenceChanged { yolo });
+        let _ = self.shared.events_tx.send(AgentEvent::FenceChanged { yolo, agents_own: false });
     }
 
     fn queue_fence_notice_tree(&self, notice: &str) {

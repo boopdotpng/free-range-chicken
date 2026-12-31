@@ -557,6 +557,25 @@ pub fn inspect_workspace_trust(cwd: &Path) -> WorkspaceTrustManifest {
         }
     }
 
+    // Claude Code runs the hooks that a project's settings name.
+    for d in &dirs_chain {
+        for rel in [".claude/settings.json", ".claude/settings.local.json"] {
+            let p = d.join(rel);
+            // The user's own settings, when the folder is under their home.
+            if dirs::home_dir().is_some_and(|h| *d == h) {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read(&p) {
+                hasher.update(b"claude:");
+                hasher.update(p.to_string_lossy().as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&raw);
+                hasher.update(b"\0");
+                instruction_files.push(p);
+            }
+        }
+    }
+
     let mcp_servers = chicken_mcp::discover_mcp_configs(cwd)
         .into_iter()
         .map(|s| {

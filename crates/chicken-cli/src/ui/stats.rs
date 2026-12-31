@@ -49,9 +49,8 @@ impl Component for StatsPanel {
             .context_window
             .unwrap_or(cx.model.context_window)
             .max(1);
-        let context_line = match &cx.session.usage {
-            Some(u) => {
-                let used = u.input_tokens.saturating_add(u.output_tokens);
+        let context_line = match cx.session.context_tokens() {
+            Some(used) => {
                 let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
                 let fill_color = if ratio >= 0.9 {
                     failed()
@@ -152,7 +151,8 @@ impl Component for StatsPanel {
         Line::from(truncate(cache_line, width)).render(row(4), canvas.buf);
 
         // Row 5: Estimated API cost (summed per request by model and fast tier).
-        let cost_line = if summary.calls == 0 && summary.cost_usd <= 0.0 {
+        // Some models, such as Codex's internal ones, have no published price.
+        let cost_line = if summary.cost_usd <= 0.0 {
             vec![
                 Span::styled("API cost  ", dim()),
                 Span::styled("—", dim()),
@@ -314,7 +314,7 @@ mod tests {
                     output_tokens: 0,
                     ..Default::default()
                 },
-                model: "gpt-5-mini".into(),
+                model: "gpt-5.4-mini".into(),
                 fast: false,
             },
             now,
@@ -332,8 +332,8 @@ mod tests {
             assert!(text.contains("Context"), "{text}");
             assert!(text.contains("Tokens") && text.contains("2 requests"), "{text}");
             assert!(text.contains("Cache") && text.contains("hit"), "{text}");
-            // $2.20 + $0.0125 = $2.2125 -> ~$2.21 est.
-            assert!(text.contains("API cost") && text.contains("~$2.21 est."), "{text}");
+            // $9.84 (long request) + $0.0375 = $9.8775 -> ~$9.88 est.
+            assert!(text.contains("API cost") && text.contains("~$9.88 est."), "{text}");
             assert!(text.contains("Speed") && text.contains("Session") && text.contains("Model"), "{text}");
         });
     }

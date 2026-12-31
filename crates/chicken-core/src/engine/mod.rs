@@ -162,6 +162,8 @@ pub struct EngineOptions {
     pub trust_workspace: bool,
     /// Optional timeout for `ask` questions (`None` waits until the user answers or dismisses).
     pub question_timeout: Option<Duration>,
+    /// Optional provider handoff context carried from a previous thread on another provider.
+    pub initial_handoff: Option<String>,
 }
 
 /// Something addressed to this engine asynchronously (subagent mail or question answers).
@@ -309,6 +311,7 @@ impl EngineOptions {
             shared_fence: None,
             trust_workspace: true,
             question_timeout: None,
+            initial_handoff: None,
         }
     }
 }
@@ -567,6 +570,14 @@ impl Engine {
             history.clone()
         };
         if !resumed {
+            if let Some(handoff) = opts.initial_handoff.as_deref()
+                && !handoff.trim().is_empty()
+            {
+                history.push(HistoryItem::notice(
+                    UserSource::Context,
+                    handoff.to_owned(),
+                ));
+            }
             // Appended after any inherited prefix so forked subagents keep KV prefix caching,
             // while giving the child accurate facts about its identity and environment.
             if let Some(pc) = &opts.parent_channel {
@@ -579,6 +590,11 @@ impl Engine {
                 session.append_history(item)?;
             }
         }
+        let display_history = if resumed {
+            display_history
+        } else {
+            history.clone()
+        };
 
         let session_id = session.session_id.clone();
         let chain_id = session.chain_id.clone();

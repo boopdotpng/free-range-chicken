@@ -111,6 +111,39 @@ pub fn layout(
             };
             hanging("● ", Style::new().fg(dot), md_lines)
         }
+        Block::Thought { text, elapsed_ms, tokens } => {
+            // Collapsed by default (surfaced in the focus summary above the answer);
+            // Ctrl+O reveals the full thought trace.
+            if !cx.details || (text.trim().is_empty() && *tokens == 0) {
+                return Laid::default();
+            }
+            let mut header = match elapsed_ms.and_then(chicken_view::format::took) {
+                Some(dur) => format!("Thought · {dur}"),
+                None => "Thought".to_owned(),
+            };
+            if *tokens > 0 {
+                header += &format!(" · {} tokens", chicken_view::format::tokens(*tokens));
+            }
+            let mut lines = vec![Line::from(vec![
+                Span::styled("◇ ", dim()),
+                Span::styled(header, Style::new().fg(dim())),
+            ])];
+            let inner_w = width.saturating_sub(2).max(4);
+            for raw in text.lines() {
+                if raw.trim().is_empty() {
+                    lines.push(Line::default());
+                    continue;
+                }
+                let span = [Span::styled(raw.to_owned(), dim())];
+                for wrapped in wrap(&span, inner_w) {
+                    let mut row = Vec::with_capacity(wrapped.len() + 1);
+                    row.push(Span::raw("  "));
+                    row.extend(wrapped);
+                    lines.push(Line::from(row));
+                }
+            }
+            lines
+        }
         Block::Stretch(st) => {
             let s = stretch::layout(st, cx.session, width, expanded);
             laid.volatile = !s.jobs.is_empty();

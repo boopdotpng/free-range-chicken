@@ -3,7 +3,7 @@
 use super::theme::{accent, blend, dim, failed, green, honey, muted, settled, sunlight};
 use super::wrap;
 use chicken_view::activity::StepKind;
-use chicken_view::format::one_line;
+use chicken_view::format::{one_line, tokens};
 use chicken_view::{
     Block, FilesDisplay, NowState, NowStep, Outcome, Session, Step, Stretch, Voice, tuning,
 };
@@ -344,7 +344,19 @@ pub fn frontier(
         });
 
     let now_row = if let Some(r) = reasoning {
-        Some(vec![Span::styled(one_line(r, head_room.max(8)), muted())])
+        let elapsed = turn.reasoning_elapsed_secs(now);
+        let mut suffix = elapsed
+            .map(|s| format!(" · {}", chicken_core::types::format_duration_secs(s)))
+            .unwrap_or_default();
+        if turn.reasoning_tokens > 0 {
+            suffix += &format!(" · ↓ {} tokens", tokens(turn.reasoning_tokens));
+        }
+        let text_room = head_room.saturating_sub(suffix.chars().count()).max(8);
+        let mut spans = vec![Span::styled(one_line(r, text_room), muted())];
+        if !suffix.is_empty() {
+            spans.push(Span::styled(suffix, dim()));
+        }
+        Some(spans)
     } else {
         now_step.and_then(|ns| {
             let sub_room = if files.is_some() && !narrow {
@@ -714,5 +726,25 @@ mod tests {
             t_par + Duration::from_millis(50),
         );
         assert!(!status(&session, t_par + Duration::from_secs(40)).contains("waiting on"));
+    }
+
+    #[test]
+    fn thinking_shows_the_newest_thought_and_its_tokens() {
+        let mut session = Session::new();
+        let start = Instant::now();
+        session.begin_turn(start);
+        let at = |s: u64| start + Duration::from_secs(s);
+        let id = || "r".to_string();
+        let status = |s: &Session, t| frontier(s, None, "Opus 5.6", false, 80, t, true)[0].to_string();
+        session.apply_at(&AgentEvent::ReasoningStarted { item_id: id() }, at(0));
+        session.apply_at(&AgentEvent::ReasoningTokens { item_id: id(), tokens: 2_600 }, at(18));
+        assert_eq!(status(&session, at(19)), "✦ Thinking · 19s · ↓ 2.6k tokens");
+        for (t, delta) in [(20, "First idea.\n\n"), (23, "Second idea,\nstill going")] {
+            session.apply_at(&AgentEvent::ReasoningSummaryDelta { item_id: id(), delta: delta.into() }, at(t));
+        }
+        assert_eq!(status(&session, at(24)), "✦ Second idea, · 24s · ↓ 2.6k tokens");
+        session.apply_at(&AgentEvent::ReasoningDone { item_id: id() }, at(25));
+        assert!(session.items.iter().any(|i| matches!(i.block, Block::Thought { tokens: 2_600, .. })));
+        assert_eq!(session.turn.as_ref().unwrap().reasoning_tokens, 0);
     }
 }

@@ -37,10 +37,11 @@ use crate::ui::transcript::TranscriptView;
 use crate::ui::usage::UsageFetch;
 use crate::ui::{Cx, Overlay};
 use anyhow::Result;
-use chicken_core::engine::{EngineHandle, TurnReport, Wakeup};
-use chicken_core::models::ModelInfo;
+use chicken_core::engine::{TurnReport, Wakeup};
+use chicken_core::models::{ModelInfo, ProviderKind};
+use chicken_core::runtime::RuntimeHandle;
 use chicken_core::session::StashedPrompt;
-use chicken_core::types::{AgentEvent, AudioAttachment, ImageAttachment};
+use chicken_core::types::{AgentEvent, AudioAttachment, ImageAttachment, ReasoningEffort};
 use chicken_view::format::clean;
 use chicken_view::{ImageRef, Session, Tone};
 use ratatui::layout::Rect;
@@ -123,15 +124,28 @@ enum Next {
     NewThread,
     /// Leave this thread for another thread's session ID (`/resume` or closed chick).
     OpenThread(String),
+    /// Switch to a model owned by a different provider (linking this thread as handoff context).
+    SwitchProvider(ModelInfo, ReasoningEffort),
     /// Confirmed exit (kill any remaining background tasks before leaving).
     Quit,
 }
 
-/// Why `chat` returned: leave chicken, start a fresh thread, or switch to another thread.
+/// Why `chat` returned: leave chicken, start a fresh thread, switch thread, or switch provider.
 pub enum Exit {
     Quit,
     NewThread,
     OpenThread(String),
+    SwitchProvider {
+        model: ModelInfo,
+        effort: ReasoningEffort,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct FreshCatalog {
+    pub codex: Option<Vec<ModelInfo>>,
+    pub antigravity: Option<Vec<ModelInfo>>,
+    pub claude: Option<Vec<ModelInfo>>,
 }
 
 /// How the next turn starts.
@@ -166,7 +180,7 @@ pub struct App {
     questions: VecDeque<QuestionPrompt>,
     overlay: Option<Box<dyn Overlay>>,
     gallery: Gallery,
-    handle: EngineHandle,
+    handle: RuntimeHandle,
     cwd: PathBuf,
     attachments: PathBuf,
     details: bool,
@@ -189,10 +203,10 @@ pub struct App {
     last_scroll_view: Option<(Option<String>, Rect, usize)>,
     /// Voice-note recording and playback (`app/voice.rs`).
     voice: Voice,
-    /// The models `/model` offers: the cached catalog, replaced by the live one once fetched.
+    /// The models `/model` offers: the cached catalog, replaced by live fetches as they land.
     catalog: Vec<ModelInfo>,
-    /// Where the background catalog fetch leaves its result.
-    fresh_catalog: Arc<Mutex<Option<Vec<ModelInfo>>>>,
+    /// Where background catalog fetches leave their results.
+    fresh_catalog: Arc<Mutex<FreshCatalog>>,
     home: PathBuf,
     /// Remember model and effort picks in `settings.json` (not in the offline demo).
     persist: bool,
@@ -710,26 +724,41 @@ impl App {
         }
     }
 
-    /// The catalog, with the background fetch's result folded in once it has arrived.
+    /// The catalog, with background fetch results folded in as they arrive.
     fn catalog(&mut self) -> &[ModelInfo] {
-        if let Some(fresh) = self.fresh_catalog.lock().unwrap().take() {
+        let fresh = std::mem::take(&mut *self.fresh_catalog.lock().unwrap());
+        if fresh.codex.is_some() || fresh.antigravity.is_some() || fresh.claude.is_some() {
+            let or_known = |fresh: Option<Vec<ModelInfo>>, provider| {
+                fresh.unwrap_or_else(|| {
+                    self.catalog.iter().filter(|m| m.provider == provider).cloned().collect()
+                })
+            };
+            let merged = chicken_core::models::merge_catalogs([
+                or_known(fresh.codex, ProviderKind::Codex),
+                or_known(fresh.antigravity, ProviderKind::Antigravity),
+                or_known(fresh.claude, ProviderKind::Claude),
+            ]);
             // The model in use may have gained levels or a bigger window: keep it current.
             let current = self.handle.model();
-            if let Some(m) = fresh.iter().find(|m| m.slug == current.slug && **m != current) {
+            if let Some(m) = merged.iter().find(|m| m.slug == current.slug && **m != current) {
                 self.handle.set_model(m.clone());
             }
-            self.catalog = fresh;
+            self.catalog = merged;
         }
         &self.catalog
     }
 
     fn remember(&self) {
+        self.remember_selection(&self.handle.model().slug, self.handle.settings().effort);
+    }
+
+    pub(super) fn remember_selection(&self, model_slug: &str, effort: ReasoningEffort) {
         if self.persist {
             crate::settings::save(
                 &self.home,
                 &crate::settings::Saved {
-                    model: Some(self.handle.model().slug),
-                    effort: Some(self.handle.settings().effort),
+                    model: Some(model_slug.to_owned()),
+                    effort: Some(effort),
                 },
             );
         }

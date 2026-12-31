@@ -33,9 +33,8 @@ const CONTEXT_UI_RATIO: f64 = 0.75;
 /// The last measured request, hidden until compaction is imminent (≥ 75% context window) so
 /// routine turns keep the bottom bar quiet. `/stats` always shows exact usage.
 fn context_label(session: &chicken_view::Session, default_window: u64) -> Option<Span<'static>> {
-    let usage = session.usage.as_ref()?;
     let window = session.context_window.unwrap_or(default_window);
-    let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+    let tokens = session.context_tokens()?;
     if window == 0 || tokens == 0 {
         return None;
     }

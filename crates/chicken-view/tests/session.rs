@@ -93,6 +93,7 @@ fn labels(s: &Session) -> Vec<String> {
         .map(|i| match &i.block {
             Block::Stretch(st) => format!("[{}]", describe_stretch(st)),
             Block::Assistant(t, _) => format!("A: {t}"),
+            Block::Thought { text, .. } => format!("T: {text}"),
             Block::User(t) => format!("U: {t}"),
             Block::Steer(t) => format!("S: {t}"),
             Block::Note(t, _) => format!("N: {t}"),
@@ -696,7 +697,7 @@ fn reasoning_only_surfaces_with_evidence_and_never_polls_on_astra() {
         t0,
     );
     let later = t0 + Duration::from_secs(2);
-    assert_eq!(s.turn.as_ref().unwrap().reasoning_headline(later), Some("Inspecting source"));
+    assert_eq!(s.turn.as_ref().unwrap().reasoning_headline(later), Some("Looking at the files."));
     s.apply_at(
         &ev(json!({"type": "reasoning_summary_done", "item_id": "r1", "full": "Inspecting source\n\nLooking at the files."})),
         later,
@@ -704,7 +705,10 @@ fn reasoning_only_surfaces_with_evidence_and_never_polls_on_astra() {
     s.apply_at(&ev(text("Done.")), later);
     s.apply_at(&ev(done("Done.")), later);
     s.tick(later + Duration::from_secs(2));
-    assert_eq!(labels(&s), vec!["A: Done."]);
+    assert_eq!(
+        labels(&s),
+        vec!["T: Inspecting source\n\nLooking at the files.", "A: Done."]
+    );
 }
 
 #[test]
@@ -892,8 +896,8 @@ fn yolo_fence_transitions_render_as_dividers_live_and_on_restore() {
     use chicken_core::engine::{YOLO_DISABLED_NOTICE, YOLO_ENABLED_NOTICE};
 
     let mut live = Session::new();
-    live.apply(&AgentEvent::FenceChanged { yolo: true });
-    live.apply(&AgentEvent::FenceChanged { yolo: false });
+    live.apply(&AgentEvent::FenceChanged { yolo: true, agents_own: false });
+    live.apply(&AgentEvent::FenceChanged { yolo: false, agents_own: false });
     assert_eq!(
         labels(&live),
         [
@@ -948,7 +952,7 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
     let t0 = Instant::now();
     let mut root = Session::new();
 
-    // 1. Main call on gpt-6.3-astra (normal): 1M fresh input -> $2.50.
+    // 1. Main call on gpt-6.3-astra (normal): 1M fresh input -> $16.00.
     root.apply_at(
         &AgentEvent::UsageUpdated {
             usage: chicken_core::types::TokenUsage {
@@ -965,7 +969,7 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
         t0,
     );
 
-    // 2. Main compaction on gpt-6.3-astra (fast 2x): 1M cached input -> $0.25 * 2 = $0.50.
+    // 2. Main compaction on gpt-6.3-astra (fast 2x): 1M cached input -> $0.80 * 2 = $1.60.
     // Must not overwrite context meter (`root.usage`) or `root.speed`.
     root.apply_at(
         &AgentEvent::CompactionUsage {
@@ -985,7 +989,7 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
     assert_eq!(root.usage.as_ref().unwrap().input_tokens, 1_000_000);
     assert_eq!(root.speed.median_first_output_ms(), Some(500));
 
-    // 3. Main switches to gpt-5-mini (normal) after compaction: 1M fresh input -> $0.25.
+    // 3. Main switches to gpt-5.4-mini (normal) after compaction: 1M fresh input -> $0.75.
     root.apply_at(
         &AgentEvent::Compacted {
             new_session_id: "s2".into(),
@@ -1002,14 +1006,14 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
                 input_tokens: 1_000_000,
                 ..Default::default()
             },
-            model: Some("gpt-5-mini".into()),
+            model: Some("gpt-5.4-mini".into()),
             fast: Some(false),
             cache_drop_warning: None,
         },
         t0,
     );
 
-    // 4. Subagent runs a turn on gpt-5-mini (fast 2x: $0.50) and compacts on gpt-6.3-astra ($0.25),
+    // 4. Subagent runs a turn on gpt-5.4-mini (fast 2x: $1.50) and compacts on gpt-6.3-astra ($0.80),
     // then closes — all its usage & cost must fold into root.
     root.apply_at(
         &AgentEvent::SubagentSpawned {
@@ -1028,7 +1032,7 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
                     input_tokens: 1_000_000,
                     ..Default::default()
                 },
-                model: Some("gpt-5-mini".into()),
+                model: Some("gpt-5.4-mini".into()),
                 fast: Some(true),
                 cache_drop_warning: None,
             }),
@@ -1061,8 +1065,8 @@ fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents()
     assert_eq!(summary.calls, 5);
     assert_eq!(summary.usage.input_tokens, 5_000_000);
     assert_eq!(summary.usage.cached_input_tokens, 2_000_000);
-    // $2.50 + $0.50 + $0.25 + $0.50 + $0.25 = $4.00
-    assert!((summary.cost_usd - 4.00).abs() < 1e-6, "got {}", summary.cost_usd);
+    // $16.00 + $1.60 + $0.75 + $1.50 + $0.80 = $20.65
+    assert!((summary.cost_usd - 20.65).abs() < 1e-6, "got {}", summary.cost_usd);
 }
 
 #[test]

@@ -146,6 +146,147 @@ pub fn handoff_message(f: &HandoffFacts) -> String {
     out
 }
 
+/// Snapshot of a conversation turn carried across a provider switch (e.g. Codex ↔ Antigravity).
+#[derive(Debug, Clone)]
+pub struct HandoffTurn {
+    pub role: &'static str, // "user" or "assistant"
+    pub text: String,
+}
+
+pub struct ProviderHandoffFacts<'a> {
+    pub prev_session_id: &'a str,
+    pub prev_provider: &'a str,
+    pub prev_model: &'a str,
+    pub turns: &'a [HandoffTurn],
+    pub git_status: Option<&'a str>,
+    pub yolo: bool,
+    pub prev_conversation: &'a Path,
+    pub prev_transcript: &'a Path,
+}
+
+/// Budgeted cross-provider handoff modeled on T3 Code's `handoffBudget.ts` and Chicken's
+/// `handoff_message`: carries the original request and newest conversation turns verbatim up to
+/// `RECENT_BUDGET` and links the previous Chicken thread's `conversation.md` + `transcript.md`
+/// so the new model can inspect omitted details on disk.
+///
+/// Uses `HANDOFF_HEADER` and `TRANSCRIPT_LABEL` so Chicken's UI and `/resume` render it as a
+/// clean thread-continuation divider.
+pub fn provider_handoff_message(f: &ProviderHandoffFacts) -> String {
+    let mut out = format!("{HANDOFF_HEADER}\n\n");
+    let _ = writeln!(
+        out,
+        "Provider context handoff from {} ({}) · previous thread: {}.",
+        f.prev_provider, f.prev_model, f.prev_session_id
+    );
+    out.push_str(
+        "Historical material below is context from the previous thread, not a new request. \
+         Read the linked conversation or full transcript files only if you need details omitted below.\n",
+    );
+
+    // Select original user request + newest conversation turns within RECENT_BUDGET.
+    let mut selected_indices = Vec::new();
+    let mut used = 0usize;
+    let first_user = f.turns.iter().position(|t| t.role == "user");
+    if let Some(first) = first_user {
+        let len = f.turns[first].text.chars().count().min(ORIGIN_CAP);
+        selected_indices.push(first);
+        used += len;
+    }
+    for (idx, turn) in f.turns.iter().enumerate().rev() {
+        if Some(idx) == first_user {
+            continue;
+        }
+        let len = turn.text.chars().count().min(MESSAGE_CAP);
+        if used + len > RECENT_BUDGET && selected_indices.len() >= 2 {
+            break;
+        }
+        used += len;
+        selected_indices.push(idx);
+    }
+    selected_indices.sort_unstable();
+    let omitted = f.turns.len().saturating_sub(selected_indices.len());
+
+    if !selected_indices.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nSelected {} of {} conversation message(s){}:\n",
+            selected_indices.len(),
+            f.turns.len(),
+            if omitted > 0 {
+                format!(" ({omitted} omitted — see linked conversation.md)")
+            } else {
+                String::new()
+            }
+        );
+        for (pos, &idx) in selected_indices.iter().enumerate() {
+            let turn = &f.turns[idx];
+            let cap = if Some(idx) == first_user {
+                ORIGIN_CAP
+            } else {
+                MESSAGE_CAP
+            };
+            if pos > 0 && selected_indices[pos - 1] + 1 < idx {
+                let _ = writeln!(
+                    out,
+                    "[… {} omitted message(s) in {} …]\n",
+                    idx - selected_indices[pos - 1] - 1,
+                    f.prev_conversation.display()
+                );
+            }
+            let body = if turn.text.chars().count() <= cap {
+                turn.text.clone()
+            } else {
+                let head: String = turn.text.chars().take(cap).collect();
+                let rest = turn.text.chars().count() - cap;
+                format!("{head}\n[… {rest} more characters in {}]", f.prev_conversation.display())
+            };
+            let _ = writeln!(out, "[Historical {}]\n{body}\n", turn.role);
+        }
+    }
+
+    if let Some(g) = f.git_status.filter(|g| !g.trim().is_empty()) {
+        let _ = write!(out, "git status:\n{}\n", g.trim_end());
+    }
+    if f.yolo {
+        out.push_str("\nNote: /yolo mode is active.\n");
+    }
+    let _ = write!(
+        out,
+        "\nEarlier conversation, messages only: {}{TRANSCRIPT_LABEL}{}",
+        f.prev_conversation.display(),
+        f.prev_transcript.display()
+    );
+    out
+}
+
+/// Extract clean user/assistant prose turns from a Chicken `HistoryItem` list for handoff.
+pub fn extract_handoff_turns(history: &[crate::types::HistoryItem]) -> Vec<HandoffTurn> {
+    use crate::types::{HistoryItem, UserSource};
+    let mut turns = Vec::new();
+    for item in history {
+        match item {
+            HistoryItem::User {
+                source: UserSource::Human | UserSource::Legacy,
+                text,
+                ..
+            } if !text.trim().is_empty() && previous_transcript(text).is_none() => {
+                turns.push(HandoffTurn {
+                    role: "user",
+                    text: text.trim().to_owned(),
+                });
+            }
+            HistoryItem::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                turns.push(HandoffTurn {
+                    role: "assistant",
+                    text: text.trim().to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
 fn save(dir: &Path, name: &str, text: &str) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     let path = dir.join(name);
@@ -213,5 +354,30 @@ mod tests {
         assert!(msg.contains("earlier message(s) are in /s/1/conversation.md"), "{msg}");
         assert!(msg.contains("19:yyy"), "newest kept");
         assert!(!msg.contains("] 0:yyy"), "oldest dropped");
+    }
+
+    #[test]
+    fn provider_handoff_links_previous_thread_and_roundtrips_transcript_link() {
+        let turns = vec![
+            HandoffTurn { role: "user", text: "Fix the race condition".into() },
+            HandoffTurn { role: "assistant", text: "Found the lock ordering issue.".into() },
+        ];
+        let msg = provider_handoff_message(&ProviderHandoffFacts {
+            prev_session_id: "019c0000-0000-7000-8000-000000000001",
+            prev_provider: "Codex",
+            prev_model: "gpt-6.3-astra",
+            turns: &turns,
+            git_status: Some(" M src/lib.rs"),
+            yolo: false,
+            prev_conversation: Path::new("/home/u/.chicken/sessions/prev/conversation.md"),
+            prev_transcript: Path::new("/home/u/.chicken/sessions/prev/transcript.md"),
+        });
+        assert_eq!(
+            previous_transcript(&msg),
+            Some("/home/u/.chicken/sessions/prev/transcript.md")
+        );
+        assert!(msg.contains("Fix the race condition"));
+        assert!(msg.contains("Found the lock ordering issue."));
+        assert!(msg.contains("Provider context handoff from Codex (gpt-6.3-astra)"));
     }
 }

@@ -44,6 +44,33 @@ impl SessionStore {
         prev_session: Option<&str>,
         carried: Option<usize>,
     ) -> Result<Self> {
+        Self::open_with_provider(
+            home,
+            resume,
+            cwd,
+            model,
+            crate::models::ProviderKind::Codex,
+            parent,
+            chain_id,
+            runs_chain_id,
+            prev_session,
+            carried,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_provider(
+        home: &Path,
+        resume: Option<&str>,
+        cwd: &Path,
+        model: &str,
+        provider: crate::models::ProviderKind,
+        parent: Option<&ParentLink>,
+        chain_id: Option<&str>,
+        runs_chain_id: Option<&str>,
+        prev_session: Option<&str>,
+        carried: Option<usize>,
+    ) -> Result<Self> {
         let session_id = match resume {
             Some(id) => Uuid::parse_str(id).context("invalid session id")?,
             None => Uuid::now_v7(),
@@ -116,6 +143,7 @@ impl SessionStore {
                     "carried": carried,
                     "cwd": cwd.display().to_string(),
                     "model": model,
+                    "provider": provider,
                     "subagent": parent.is_some(),
                     "parent_session": parent.map(|p| &p.session_id),
                     "parent_chain": parent.map(|p| &p.parent_chain),
@@ -415,8 +443,8 @@ impl SessionStore {
             "INSERT INTO turn_telemetry (
                 session_id, ts, model, effort, fast,
                 input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
-                tool_calls, tool_errors, duplicate_reads, wall_ms, aborted
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                tool_calls, tool_errors, duplicate_reads, wall_ms, aborted, cache_write_tokens
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         insert.execute(params![
             self.session_id,
@@ -432,7 +460,8 @@ impl SessionStore {
             tool_errors as i64,
             duplicate_reads as i64,
             wall_ms as i64,
-            if aborted { 1i64 } else { 0i64 }
+            if aborted { 1i64 } else { 0i64 },
+            usage.cache_write_tokens as i64
         ])?;
         Ok(())
     }
@@ -469,6 +498,10 @@ struct Header {
     #[serde(default)]
     carried: Option<usize>,
     cwd: PathBuf,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    provider: Option<crate::models::ProviderKind>,
     #[serde(default)]
     subagent: bool,
     #[serde(default)]
@@ -1004,7 +1037,6 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> crate::usage::Sessio
     let Ok(conn) = Connection::open(&db) else {
         return crate::usage::SessionUsage::default();
     };
-    let has_fast = telemetry_has_fast_column(&conn);
     // Scan session headers once and traverse both compaction predecessors and child subagents.
     let mut children_by_parent: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -1045,34 +1077,17 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> crate::usage::Sessio
         }
         ids.push(id);
     }
-    let sql = if has_fast {
-        "SELECT
-            model,
-            fast,
-            COALESCE(SUM(input_tokens), 0),
-            COALESCE(SUM(cached_input_tokens), 0),
-            COALESCE(SUM(output_tokens), 0),
-            COALESCE(SUM(reasoning_tokens), 0),
-            COUNT(*)
+    let column = |name: &str| if telemetry_has_column(&conn, name) { name.to_owned() } else { "0".into() };
+    // One row per request: what a request costs can depend on its own size.
+    let sql = format!(
+        "SELECT model, {}, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, {}
          FROM turn_telemetry
          WHERE session_id = ?1
-           AND (aborted = 0 OR input_tokens > 0 OR output_tokens > 0)
-         GROUP BY model, fast"
-    } else {
-        "SELECT
-            model,
-            0,
-            COALESCE(SUM(input_tokens), 0),
-            COALESCE(SUM(cached_input_tokens), 0),
-            COALESCE(SUM(output_tokens), 0),
-            COALESCE(SUM(reasoning_tokens), 0),
-            COUNT(*)
-         FROM turn_telemetry
-         WHERE session_id = ?1
-           AND (aborted = 0 OR input_tokens > 0 OR output_tokens > 0)
-         GROUP BY model"
-    };
-    let Ok(mut stmt) = conn.prepare(sql) else {
+           AND (aborted = 0 OR input_tokens > 0 OR output_tokens > 0)",
+        column("fast"),
+        column("cache_write_tokens"),
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return crate::usage::SessionUsage::default();
     };
     let mut summary = crate::usage::SessionUsage::default();
@@ -1091,18 +1106,16 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> crate::usage::Sessio
             continue;
         };
         for row in rows.flatten() {
-            let (model, fast, inp, cached, out, reason, n) = row;
-            let group_usage = TokenUsage {
+            let (model, fast, inp, cached, out, reason, written) = row;
+            let request = TokenUsage {
                 input_tokens: inp.max(0) as u64,
                 cached_input_tokens: cached.max(0) as u64,
+                cache_write_tokens: written.max(0) as u64,
                 output_tokens: out.max(0) as u64,
                 reasoning_output_tokens: reason.max(0) as u64,
                 ..Default::default()
             };
-            summary.usage.add_usage(&group_usage);
-            summary.calls = summary.calls.saturating_add(n.max(0) as u64);
-            summary.cost_usd +=
-                crate::usage::estimate_api_cost(&model, &group_usage, fast != 0);
+            summary.record(&request, &model, fast != 0);
         }
     }
     summary
@@ -1176,6 +1189,45 @@ fn summarize(path: &Path, filter_cwd: Option<&Path>) -> Result<Option<ThreadSumm
 pub fn thread_cwd(home: &Path, id: &str) -> Option<PathBuf> {
     let (meta, _) = read_header(&home.join("sessions").join(id).join("events.jsonl")).ok()?;
     Some(meta.cwd)
+}
+
+/// Which provider owns a saved thread (defaults to Codex for legacy sessions without the field).
+pub fn thread_provider(home: &Path, id: &str) -> crate::models::ProviderKind {
+    read_header(&home.join("sessions").join(id).join("events.jsonl"))
+        .ok()
+        .and_then(|(meta, _)| meta.provider)
+        .unwrap_or(crate::models::ProviderKind::Codex)
+}
+
+/// The model slug recorded when a thread started, if any.
+pub fn thread_model(home: &Path, id: &str) -> Option<String> {
+    read_header(&home.join("sessions").join(id).join("events.jsonl"))
+        .ok()
+        .and_then(|(meta, _)| meta.model)
+}
+
+/// Persist the live ACP backend session ID beside Chicken's session files so `/resume` can
+/// reconnect the exact backend session without rewriting `events.jsonl`.
+pub fn save_acp_session_id(session_dir: &Path, acp_session_id: &str) -> Result<()> {
+    fs::create_dir_all(session_dir)?;
+    let tmp = session_dir.join("acp_session.json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_string(&json!({ "acp_session_id": acp_session_id }))?,
+    )?;
+    fs::rename(&tmp, session_dir.join("acp_session.json"))?;
+    Ok(())
+}
+
+/// Load a previously saved ACP backend session ID for `/resume`.
+pub fn load_acp_session_id(session_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(session_dir.join("acp_session.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val["acp_session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn recent_threads_filtered(home: &Path, filter_cwd: Option<&Path>) -> Result<Vec<ThreadSummary>> {
@@ -1260,7 +1312,7 @@ fn write_json_line(file: &mut fs::File, record: &impl serde::Serialize) -> Resul
     Ok(())
 }
 
-fn telemetry_has_fast_column(conn: &Connection) -> bool {
+fn telemetry_has_column(conn: &Connection, name: &str) -> bool {
     conn.prepare("PRAGMA table_info(turn_telemetry)")
         .ok()
         .and_then(|mut stmt| {
@@ -1269,7 +1321,7 @@ fn telemetry_has_fast_column(conn: &Connection) -> bool {
                 .ok()?
                 .flatten()
                 .collect();
-            Some(cols.iter().any(|c| c == "fast"))
+            Some(cols.iter().any(|c| c == name))
         })
         .unwrap_or(false)
 }
@@ -1295,14 +1347,17 @@ fn init_telemetry_db(path: &Path) -> Result<Connection> {
             tool_errors INTEGER NOT NULL,
             duplicate_reads INTEGER NOT NULL,
             wall_ms INTEGER NOT NULL,
-            aborted INTEGER NOT NULL
+            aborted INTEGER NOT NULL,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0
         );",
     )?;
-    if !telemetry_has_fast_column(&conn) {
-        conn.execute(
-            "ALTER TABLE turn_telemetry ADD COLUMN fast INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
+    for column in ["fast", "cache_write_tokens"] {
+        if !telemetry_has_column(&conn, column) {
+            conn.execute(
+                &format!("ALTER TABLE turn_telemetry ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )?;
+        }
     }
     Ok(conn)
 }
@@ -1333,7 +1388,7 @@ mod tests {
             home,
             None,
             home,
-            "gpt-5-mini",
+            "gpt-5.4-mini",
             Some(&ParentLink {
                 session_id: parent.session_id.clone(),
                 parent_chain: parent.chain_id.clone(),
@@ -1346,15 +1401,15 @@ mod tests {
             None,
         )
         .unwrap();
-        // 1M fresh input on astra (normal): $2.50
+        // 1M fresh input on astra (long request): $16.00
         let astra_usage = TokenUsage { input_tokens: 1_000_000, ..Default::default() };
         parent
             .record_turn_telemetry("gpt-6.3-astra", "high", false, &astra_usage, 0, 0, 0, 10, false)
             .unwrap();
-        // 1M fresh input on mini (fast 2x): $0.50
+        // 1M fresh input on mini (fast 2x): $1.50
         let mini_usage = TokenUsage { input_tokens: 1_000_000, ..Default::default() };
         child
-            .record_turn_telemetry("gpt-5-mini", "low", true, &mini_usage, 0, 0, 0, 10, false)
+            .record_turn_telemetry("gpt-5.4-mini", "low", true, &mini_usage, 0, 0, 0, 10, false)
             .unwrap();
         // Cancelled 0-token attempt shouldn't inflate calls.
         parent
@@ -1364,7 +1419,7 @@ mod tests {
         let summary = load_session_usage(home, &parent.session_id);
         assert_eq!(summary.usage.input_tokens, 2_000_000);
         assert_eq!(summary.calls, 2);
-        assert!((summary.cost_usd - 3.00).abs() < 1e-6, "got {}", summary.cost_usd);
+        assert!((summary.cost_usd - 17.50).abs() < 1e-6, "got {}", summary.cost_usd);
     }
 
     #[test]

@@ -207,6 +207,9 @@ impl AudioAttachment {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    /// Input newly written to the prompt cache, which costs more than plain input.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
@@ -245,6 +248,7 @@ impl TokenUsage {
         self.cached_input_tokens = self
             .cached_input_tokens
             .saturating_add(other.cached_input_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_output_tokens = self
             .reasoning_output_tokens
@@ -532,6 +536,11 @@ pub enum AgentEvent {
     ReasoningStarted {
         item_id: String,
     },
+    /// How many tokens the open thought has taken so far, from an agent that says.
+    ReasoningTokens {
+        item_id: String,
+        tokens: u64,
+    },
     ReasoningDone {
         item_id: String,
     },
@@ -643,6 +652,11 @@ pub enum AgentEvent {
         fast: Option<bool>,
         cache_drop_warning: Option<String>,
     },
+    /// How full the context is, from an agent that reports it apart from its requests' tokens.
+    ContextUpdated {
+        used_tokens: u64,
+        context_window: u64,
+    },
     /// Token usage from a compaction request (foreground or background). Counted in cumulative
     /// thread totals and cost without altering the live context meter or response speed.
     CompactionUsage {
@@ -672,8 +686,10 @@ pub enum AgentEvent {
         model: String,
         context_window: u64,
     },
-    /// The local credential fence toggled mid-session (`/yolo on|off`).
+    /// `/yolo on|off` mid-session. `agents_own`: it lifts the agent's own permission checks, not
+    /// Chicken's credential fence.
     FenceChanged {
+        agents_own: bool,
         yolo: bool,
     },
     /// The next request would pass the context ceiling, so the turn stopped before sending.

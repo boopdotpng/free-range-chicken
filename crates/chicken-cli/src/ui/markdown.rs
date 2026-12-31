@@ -2,10 +2,11 @@
 //! holding unfinished spans and committing tables and fences by complete rows.
 use super::blocks::{ImageBox, inline_frame};
 use super::highlight;
-use super::theme::{code, dim, link, muted, row_rule, rule};
+use super::theme::{accent, code, dim, link, muted, row_rule, rule};
 use super::wrap::{self, wrap};
 use crate::images::Gallery;
 use crate::math::{self, Extracted, Piece};
+use crate::mermaid::{self, Ink};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -49,15 +50,13 @@ pub fn close_open_spans(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+fn in_fence(text: &str) -> bool {
+    let fence = |l: &&str| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
+    text.lines().filter(fence).count() % 2 == 1
+}
+
 fn close_markup(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut in_fence = false;
-    for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
-        }
-    }
-    if in_fence {
+    if in_fence(text) {
         return std::borrow::Cow::Borrowed(text);
     }
     let tail = text.rsplit_once("\n\n").map_or(text, |(_, rest)| rest);
@@ -122,7 +121,10 @@ fn render_inner(
         ..Md::default()
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(&text, opts) {
+    let open_fence = in_fence(&text);
+    let end = text.trim_end().len();
+    for (event, range) in Parser::new_ext(&text, opts).into_offset_iter() {
+        md.open_code = open_fence && range.end >= end;
         md.event(event);
     }
     md.flush();
@@ -149,6 +151,8 @@ struct Md<'a> {
     marker: Option<String>,
     quote: usize,
     code: Option<(String, String)>,
+    /// The current event is in a code block that is still streaming in.
+    open_code: bool,
     table: Option<Table>,
     link: Option<(String, usize)>,
     /// Collecting alt text for an open `![alt](dest_url)` image tag.
@@ -591,6 +595,21 @@ impl<'a> Md<'a> {
             return;
         };
         let (first, rest) = self.prefixes();
+        if lang.split_whitespace().next().is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) {
+            let avail = self.width.saturating_sub(wrap::width(&rest));
+            if let Some(rows) = mermaid::draw(&code, avail, self.open_code) {
+                for (i, row) in rows.iter().enumerate() {
+                    let mut out = if i == 0 { first.clone() } else { rest.clone() };
+                    out.extend(mermaid::inks(row).into_iter().map(|(ink, text)| match ink {
+                        Ink::Label => Span::raw(text),
+                        Ink::Line => Span::styled(text, muted()),
+                        Ink::Mark => Span::styled(text, Style::new().fg(accent())),
+                    }));
+                    self.out.push(Line::from(out));
+                }
+                return;
+            }
+        }
         let rail = Span::styled("▏ ", rule());
         let avail = self
             .width
@@ -922,5 +941,19 @@ mod tests {
         // Once closed, raw markers disappear completely when rendered.
         let rendered = plain(&render(&close_open_spans("see **bold text"), 80));
         assert_eq!(rendered, ["see bold text"]);
+    }
+
+    #[test]
+    fn mermaid_draws_and_falls_back_to_its_source() {
+        let text = |md: &str| {
+            render(md, 60).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")
+        };
+        let done = text("See:\n\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n\nDone.");
+        assert!(done.contains("│ One ├") && done.contains("Done.") && !done.contains("flowchart"), "{done}");
+        // Still streaming: what is there so far.
+        let open = text("```mermaid\nflowchart LR\n  A[One] --> B[Two]\n  B --> C[Thr");
+        assert!(open.contains("│ Two │") && !open.contains("flowchart"), "{open}");
+        let broken = text("```mermaid\nflowchart LR\n  A[One --> B{\n```");
+        assert!(broken.contains("flowchart LR"), "{broken}");
     }
 }
