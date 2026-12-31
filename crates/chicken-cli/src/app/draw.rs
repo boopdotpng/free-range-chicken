@@ -1,6 +1,6 @@
 //! Frame layout and rendering for [`App`].
-use super::{App, Focused};
-use crate::term;
+use super::{App, Focused, ITERM_SCROLL_DEBOUNCE};
+use crate::term::{self, ScrollHint};
 use crate::ui::queue::QueueLines;
 use crate::ui::{Canvas, Component};
 use anyhow::Result;
@@ -13,9 +13,18 @@ impl App {
         if !self.dirty {
             return Ok(());
         }
-        self.dirty = false;
         let now = Instant::now();
+        if self.frame_due.is_some_and(|due| now < due) {
+            return Ok(());
+        }
+        self.frame_due = None;
+        self.dirty = false;
         self.last_draw = now;
+        let scrolling = self
+            .last_scroll
+            .is_some_and(|t| now.saturating_duration_since(t) < ITERM_SCROLL_DEBOUNCE);
+        let prev_scroll_view = self.last_scroll_view.clone();
+        let active_agent = self.active_agent.clone();
         let model = self.handle.model();
         let quit_armed = self
             .quit_until
@@ -48,7 +57,8 @@ impl App {
         menu.draft.clone_from(&composer.model.draft.text);
         let mut bottom_row = None;
         let mut overlay_rect = None;
-        term.draw(cx.gallery, |area, canvas: &mut Canvas| {
+        let mut next_scroll_view = None;
+        term.draw(cx.gallery, scrolling, |area, canvas: &mut Canvas| {
             cx.screen_height = area.height;
             let mut queue = QueueLines;
             // Above composer: queued steers, stashed prompt indicator, and `/` menu (0 rows when inactive).
@@ -86,7 +96,9 @@ impl App {
                 }
                 y += h;
             }
+            let has_preview = preview.path.is_some() || preview.audio.is_some();
             preview.render(Rect::new(area.x, area.y, area.width, main.bottom()), canvas, &cx);
+            let has_overlay = overlay.is_some();
             if let Some(o) = overlay {
                 // Overlays cover the transcript, so clear inline placements and OSC 8 links underneath them.
                 canvas.placements.clear();
@@ -95,6 +107,21 @@ impl App {
                 o.render(main, canvas, &cx);
                 overlay_rect = canvas.overlay_rect;
             }
+            // Under Kitty, blank hidden RGB halfblock cells ONLY for placements that actually
+            // survive to be painted (so opening a bottom overlay keeps halfblocks visible in
+            // upper transcript images instead of leaving hollow frames).
+            if cx.graphics == crate::images::Graphics::Kitty {
+                for p in &canvas.placements {
+                    for ry in p.rect.top()..p.rect.bottom() {
+                        for rx in p.rect.left()..p.rect.right() {
+                            if rx < area.right() && ry < area.bottom() {
+                                canvas.buf[(rx, ry)].reset();
+                            }
+                        }
+                    }
+                }
+            }
+            let has_selection = selection.is_some_and(|s| s.anchor != s.focus);
             if let Some(sel) = selection
                 && sel.anchor != sel.focus
             {
@@ -104,11 +131,28 @@ impl App {
                 }
                 selected_text = term::extract_selection_from_buffer(canvas.buf, sel.anchor, sel.focus);
             }
+            if !has_overlay && !has_selection && !has_preview
+                && let Some((rect, top)) = transcript.last_viewport
+            {
+                next_scroll_view = Some((active_agent.clone(), rect, top));
+                if let Some((prev_agent, prev_rect, prev_top)) = &prev_scroll_view
+                    && *prev_agent == active_agent
+                    && *prev_rect == rect
+                {
+                    let delta = (*prev_top as isize - top as isize)
+                        .clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+                    if delta != 0 {
+                        return Some(ScrollHint { rect, delta });
+                    }
+                }
+            }
+            None
         })?;
         self.screen_height = cx.screen_height;
         self.selected_text = selected_text;
         self.bottom_row = bottom_row;
         self.overlay_rect = overlay_rect;
+        self.last_scroll_view = next_scroll_view;
         self.sync_terminal_chrome();
         Ok(())
     }

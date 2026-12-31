@@ -11,7 +11,7 @@ use crate::activity::{self, StepKind};
 use crate::chunker::Chunker;
 use crate::format::{clean, duration, one_line};
 use crate::stretch::{Outcome, Step, Stretch};
-use crate::tuning::{self, PHASE_HOLD};
+use crate::tuning;
 use chicken_core::types::{ImageAttachment, ReasoningEffort, TokenUsage};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -100,6 +100,14 @@ pub enum Block {
         entries: Vec<QuestionEntry>,
         outcome: QuestionOutcome,
     },
+    /// A user-initiated `!` shell command and its captured output (also sent to the model).
+    Shell {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        running: bool,
+        interrupted: bool,
+    },
 }
 
 /// One question/answer row inside a settled [`Block::Question`] block.
@@ -157,42 +165,88 @@ fn step_at(items: &mut [Item], (i, index): StepAt) -> &mut Step {
     &mut s.steps[index]
 }
 
-/// What the model is doing right now. Astra reasons in short bursts (usually under a second,
-/// often without a summary) and spends seconds writing each call, so each moment is named as
-/// it happens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    /// A request is out and nothing has streamed back yet.
-    Waiting,
-    Thinking,
-    /// Writing prose.
-    Writing,
-    /// Writing a tool call's arguments.
-    Calling(StepKind),
-    /// A tool is running.
-    Running(StepKind),
-    /// The next request waits for a context compaction.
-    Compacting,
+/// Lifecycle state of the single current/most-recent non-edit step shown on the live frontier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NowState {
+    Streaming,
+    Running { since: Instant },
+    Done,
+    Background,
+    Failed(String),
+}
+
+/// The current or most recent non-edit step, shared by the live frontier, details mode, and
+/// subagent status views. Persists dimmed when done until replaced by the next step or prose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NowStep {
+    pub call_id: Option<String>,
+    pub kind: StepKind,
+    pub tool: String,
+    /// What it is doing in its own words (command, code first line, file, pattern, server/tool).
+    pub text: String,
+    /// Streamed line count for multiline commands/heredocs/scripts.
+    pub lines: usize,
+    /// Extra simultaneous live calls beyond this one (`+2`).
+    pub extra: usize,
+    pub state: NowState,
+    pub updated: Instant,
+}
+
+/// Display snapshot for the Files fact of the live frontier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesDisplay {
+    pub editing: bool,
+    pub names: String,
+    pub count: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+fn format_file_names(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let labels = activity::disambiguate_paths(paths);
+    let shown: Vec<&str> = paths
+        .iter()
+        .take(2)
+        .map(|p| labels.get(p).unwrap_or(p).as_str())
+        .collect();
+    let mut out = shown.join(", ");
+    if paths.len() > 2 {
+        out.push_str(&format!(" and {} more", paths.len() - 2));
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub started: Instant,
-    /// Successful file changes, most recent first, across intermediate messages.
+    /// Successful file changes committed so far in this turn, most recent first.
     edited_paths: Vec<String>,
-    /// Compact, disambiguated names for the live display, refreshed only on edits.
+    /// Compact, disambiguated names of committed edits, refreshed on edits.
     edited_summary: String,
-    /// Most recent file read in this turn, kept across intermediate updates until edits start.
-    last_read: Option<String>,
-    /// Set when the model wire stream has gone quiet (`ModelWaiting { waiting: true }`).
-    pub waiting_since: Option<Instant>,
-    phase: Phase,
-    /// The phase on display and since when: changes are held for `PHASE_HOLD` so
-    /// sub-second bursts don't flicker.
-    pub shown: Phase,
-    pub shown_since: Instant,
-    /// When the model last streamed anything (prose, tool input, a reasoning summary).
+    /// Committed `(added, removed)` line counts across edits in this turn.
+    edited_diffstat: (usize, usize),
+    /// In-flight `edit` call's streaming file paths and live `+`/`−` line counts.
+    live_edit_active: bool,
+    live_edit_running: bool,
+    live_edit_paths: Vec<String>,
+    live_edit_diffstat: (usize, usize),
+    /// Non-null while a turn is blocked on foreground context compaction.
+    pub compacting_since: Option<Instant>,
+    /// True while any local tool, `code` block, or foreground subagent is still executing.
+    pub tools_running: bool,
+    /// When the model last streamed any visible byte (prose, tool input, reasoning summary).
     pub last_byte: Option<Instant>,
+    /// When the active request went quiet waiting on the model with nothing back yet.
+    pub quiet_since: Option<Instant>,
+    /// Non-null while a reasoning item is open (for reasoning models switched via `/model`).
+    pub reasoning_since: Option<Instant>,
+    /// First line of streamed reasoning summary, if any.
+    pub reasoning_summary: Option<String>,
+    /// The current or most recent non-edit step (shared by frontier, details mode, and dock).
+    pub now_step: Option<NowStep>,
 }
 
 impl Turn {
@@ -201,75 +255,164 @@ impl Turn {
             started: now,
             edited_paths: Vec::new(),
             edited_summary: String::new(),
-            last_read: None,
-            waiting_since: None,
-            phase: Phase::Waiting,
-            shown: Phase::Waiting,
-            shown_since: now,
+            edited_diffstat: (0, 0),
+            live_edit_active: false,
+            live_edit_running: false,
+            live_edit_paths: Vec::new(),
+            live_edit_diffstat: (0, 0),
+            compacting_since: None,
+            tools_running: false,
             last_byte: None,
+            quiet_since: Some(now),
+            reasoning_since: None,
+            reasoning_summary: None,
+            now_step: None,
         }
     }
 
-    fn record_edits(&mut self, paths: &[String]) {
+    fn record_edits(&mut self, paths: &[String], diffstat: Option<(usize, usize)>) {
         for path in paths {
-            self.edited_paths.retain(|p| p != path);
-            self.edited_paths.insert(0, path.clone());
+            let norm = activity::normalize_rel_path(path);
+            if norm.is_empty() {
+                continue;
+            }
+            self.edited_paths.retain(|p| p != &norm);
+            self.edited_paths.insert(0, norm);
         }
-        let labels = activity::disambiguate_paths(&self.edited_paths);
-        self.edited_summary = self.edited_paths.iter().take(2)
-            .map(|p| labels.get(p).unwrap_or(p).as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if self.edited_paths.len() > 2 {
-            self.edited_summary.push_str(&format!(" +{}", self.edited_paths.len() - 2));
+        self.edited_summary = format_file_names(&self.edited_paths);
+        if let Some((a, r)) = diffstat {
+            self.edited_diffstat.0 += a;
+            self.edited_diffstat.1 += r;
         }
+        self.live_edit_active = false;
+        self.live_edit_running = false;
+        self.live_edit_paths.clear();
+        self.live_edit_diffstat = (0, 0);
+    }
+
+    fn start_live_edit(&mut self) {
+        self.live_edit_active = true;
+        self.live_edit_running = false;
+        self.live_edit_paths.clear();
+        self.live_edit_diffstat = (0, 0);
+    }
+
+    fn update_live_edit(&mut self, paths: &[String], added: usize, removed: usize) {
+        self.live_edit_active = true;
+        self.live_edit_paths = paths.to_vec();
+        self.live_edit_diffstat = (added, removed);
+    }
+
+    fn finish_live_edit(&mut self) {
+        self.live_edit_active = false;
+        self.live_edit_running = false;
+        self.live_edit_paths.clear();
+        self.live_edit_diffstat = (0, 0);
     }
 
     pub fn edited_summary(&self) -> Option<&str> {
         (!self.edited_summary.is_empty()).then_some(&self.edited_summary)
     }
 
-    fn record_read(&mut self, name: &str) {
-        if !name.is_empty() && !name.contains(char::is_control) {
-            self.last_read = Some(name.to_owned());
+    /// Combined Files display: live `Editing ... +A −R` while a patch streams/applies,
+    /// otherwise settled `Edited ... +A −R` once any edit has landed in this turn.
+    pub fn files_display(&self) -> Option<FilesDisplay> {
+        if !self.live_edit_active && self.edited_paths.is_empty() {
+            return None;
         }
-    }
-
-    pub fn last_read(&self) -> Option<&str> {
-        self.last_read.as_deref()
-    }
-
-    fn enter(&mut self, phase: Phase, now: Instant) {
-        let prev = self.phase;
-        self.phase = phase;
-        // Advance immediately when prose or execution starts so the label never contradicts
-        // visible output. Still hold brief Thinking/Waiting bursts to prevent flicker.
-        let immediate = matches!(phase, Phase::Writing | Phase::Running(_) | Phase::Compacting)
-            || (matches!(prev, Phase::Calling(_)) && matches!(phase, Phase::Calling(_)));
-        if immediate && self.shown != phase {
-            self.shown = phase;
-            self.shown_since = now;
+        let mut combined = Vec::new();
+        if self.live_edit_active {
+            for p in self.live_edit_paths.iter().rev() {
+                if !combined.contains(p) {
+                    combined.push(p.clone());
+                }
+            }
+        }
+        for p in &self.edited_paths {
+            if !combined.contains(p) {
+                combined.push(p.clone());
+            }
+        }
+        let (added, removed) = if self.live_edit_active {
+            (
+                self.edited_diffstat.0 + self.live_edit_diffstat.0,
+                self.edited_diffstat.1 + self.live_edit_diffstat.1,
+            )
         } else {
-            self.settle_phase(now);
-        }
+            self.edited_diffstat
+        };
+        Some(FilesDisplay {
+            editing: self.live_edit_active,
+            names: format_file_names(&combined),
+            count: combined.len(),
+            added,
+            removed,
+        })
     }
 
-    /// Show the actual phase once the shown one has been up long enough.
-    fn settle_phase(&mut self, now: Instant) -> bool {
-        if self.shown != self.phase
-            && now.saturating_duration_since(self.shown_since) >= PHASE_HOLD
-        {
-            self.shown = self.phase;
-            self.shown_since = now;
-            return true;
-        }
-        false
-    }
-
-    /// Whether bytes are arriving right now, as opposed to waiting on the server.
+    /// Whether bytes are arriving right now (within `STREAMING_WINDOW`).
     pub fn streaming(&self, now: Instant) -> bool {
         self.last_byte
             .is_some_and(|t| now.saturating_duration_since(t) < crate::tuning::STREAMING_WINDOW)
+    }
+
+    /// Whether the sun should pulse (bytes arriving, a tool/code block executing, reasoning,
+    /// or compacting). When false, the sun holds still at `✦` to show we're waiting on the API.
+    pub fn alive(&self, now: Instant) -> bool {
+        self.streaming(now)
+            || self.compacting_since.is_some()
+            || self.live_edit_running
+            || self.tools_running
+            || self.reasoning_since.is_some()
+            || matches!(
+                self.now_step.as_ref().map(|n| &n.state),
+                Some(NowState::Running { .. })
+            )
+    }
+
+    /// Seconds of unexplained silence once a request has been quiet past `STALL_AFTER`.
+    pub fn stall_secs(&self, now: Instant) -> Option<u64> {
+        if self.alive(now) {
+            return None;
+        }
+        let since = self.quiet_since?;
+        let elapsed = now.saturating_duration_since(since);
+        (elapsed >= crate::tuning::STALL_AFTER).then_some(elapsed.as_secs())
+    }
+
+    /// Reasoning summary headline for reasoning models (switched via `/model`). Never fires on
+    /// Astra, where reasoning items are brief and summary-free.
+    pub fn reasoning_headline(&self, now: Instant) -> Option<&str> {
+        if let Some(summary) = self.reasoning_summary.as_deref()
+            && !summary.is_empty()
+        {
+            return Some(summary);
+        }
+        let since = self.reasoning_since?;
+        (now.saturating_duration_since(since) >= crate::tuning::REASONING_AFTER)
+            .then_some("Reasoning")
+    }
+
+    /// Compact summary of what this turn is doing right now (for subagent headers/dock).
+    pub fn now_summary(&self) -> Option<String> {
+        if self.compacting_since.is_some() {
+            return Some("compacting".into());
+        }
+        if self.live_edit_active {
+            let names = format_file_names(&self.live_edit_paths);
+            return Some(if names.is_empty() {
+                "editing".into()
+            } else {
+                format!("editing {names}")
+            });
+        }
+        if let Some(n) = &self.now_step
+            && matches!(n.state, NowState::Streaming | NowState::Running { .. })
+            && !n.text.is_empty()
+        {
+            return Some(one_line(&n.text, 48));
+        }
+        None
     }
 }
 
@@ -384,15 +527,18 @@ impl AgentView {
         Some(now.saturating_duration_since(since))
     }
 
-    /// Its current step as a short line, e.g. `reading cache.rs`.
+    /// Its current activity as a short line, e.g. `cargo test` or `editing cache.rs`.
     pub fn doing(&self) -> Option<String> {
+        if let Some(summary) = self.session.turn.as_ref().and_then(Turn::now_summary) {
+            return Some(summary);
+        }
         let step = self.session.stretches().last()?.current()?;
-        let verb = tuning::doing(step.kind());
-        Some(match step.targets.last() {
-            Some(t) if !t.is_empty() && step.kind() == StepKind::Search => format!("{verb} \"{t}\""),
-            Some(t) if !t.is_empty() => format!("{verb} {t}"),
-            _ => verb.to_owned(),
-        })
+        step.command
+            .as_deref()
+            .or(step.preview_target.as_deref())
+            .or_else(|| step.targets.last().map(String::as_str))
+            .filter(|s| !s.is_empty())
+            .map(|s| one_line(s, 48))
     }
 }
 
@@ -470,6 +616,8 @@ pub struct Session {
     pub total_usage: TokenUsage,
     /// Number of completed model requests in this session.
     pub usage_calls: u64,
+    /// Cumulative estimated API cost (USD), priced per request by model and fast tier.
+    pub total_cost_usd: f64,
     /// How fast this session's responses arrived.
     pub speed: Speed,
     pub applied: Option<Applied>,
@@ -483,6 +631,8 @@ pub struct Session {
     pub loops: Vec<chicken_core::loops::LoopSnapshot>,
     /// Subagents by the activity ID of the call that started them (UUIDv7, so in start order).
     pub agents: BTreeMap<String, AgentView>,
+    /// Closed subagent activity IDs, so trailing events (e.g. late `TurnFinished`) never recreate them.
+    closed_agents: std::collections::HashSet<String>,
     /// Edits survive closing the agent that made them.
     closed_diffstat: (usize, usize),
     /// The last turn stopped at the context ceiling and the user hasn't chosen what to do.
@@ -491,6 +641,16 @@ pub struct Session {
     pub queue: crate::controls::Queue,
     rev: u64,
     text: Option<usize>,
+    /// True after any non-empty `TextDelta` for the current assistant message, cleared on
+    /// `TextDone`/new request/turn settle so an intervening `end_prose` cannot cause `TextDone`
+    /// to re-push `full` as a duplicate block.
+    saw_text_delta: bool,
+    /// Index of the assistant block created for the current streaming message, preserved across
+    /// an intervening `end_prose` so `TextDone` can still promote its voice without duplicating it.
+    last_text_item: Option<usize>,
+    /// Async subagent notices (`Block::Message` / `Block::Status`) deferred while prose is
+    /// actively streaming so they don't split a paragraph mid-sentence.
+    deferred_blocks: Vec<Block>,
     voice: Voice,
     /// The newest prose, oldest first, all in the last assistant block.
     fresh: VecDeque<Fresh>,
@@ -504,12 +664,14 @@ pub struct Session {
     activities: HashMap<String, (StepAt, bool)>,
     /// Streamed arguments of `message` calls, to show what was said.
     message_args: HashMap<String, String>,
-    /// Bounded prefix of streamed arguments per call, to peek at targets while writing.
-    call_args: HashMap<String, String>,
-    /// Streaming file-header tracker for in-progress `edit` patches.
+    /// Bounded prefix + line counter of streamed arguments per call, to peek while writing.
+    call_args: HashMap<String, StreamArg>,
+    /// Streaming file-header and diffstat tracker for in-progress `edit` patches.
     patch_headers: HashMap<String, PatchHeader>,
     /// Messages this thread sent to its parent, for the parent's timeline.
     to_parent: Vec<String>,
+    /// True when `AgentEvent::Error` already recorded an error for the active turn.
+    turn_errored: bool,
     /// Most recent compaction divider awaiting the exact server-reported input token count.
     pending_compaction: Option<PendingCompaction>,
 }
@@ -540,11 +702,65 @@ pub fn compaction_divider_text(
     text
 }
 
-/// Incremental file-header peeker for streaming `edit` patches.
+/// Streaming argument prefix + line counter for in-flight tool calls (`bash`, `code`, etc.).
+#[derive(Clone, Debug, Default)]
+struct StreamArg {
+    prefix: String,
+    lines: usize,
+    prev_escape: bool,
+    raw_text: bool,
+}
+
+impl StreamArg {
+    fn new(raw_text: bool) -> Self {
+        Self {
+            prefix: String::new(),
+            lines: 0,
+            prev_escape: false,
+            raw_text,
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if self.prefix.len() < 1024 {
+            let take = delta.ceil_char_boundary(1024 - self.prefix.len());
+            self.prefix.push_str(&delta[..take]);
+        }
+        if self.raw_text {
+            for ch in delta.chars() {
+                if self.lines == 0 && !ch.is_whitespace() {
+                    self.lines = 1;
+                }
+                if ch == '\n' {
+                    self.lines = self.lines.max(1) + 1;
+                }
+            }
+        } else {
+            for ch in delta.chars() {
+                if self.prev_escape {
+                    if ch == 'n' {
+                        self.lines = self.lines.max(1) + 1;
+                    }
+                    self.prev_escape = false;
+                } else if ch == '\\' {
+                    self.prev_escape = true;
+                }
+            }
+            if self.lines == 0 && !self.prefix.is_empty() {
+                self.lines = 1;
+            }
+        }
+    }
+}
+
+/// Incremental file-header and `+`/`−` line peeker for streaming `edit` patches.
 #[derive(Clone, Debug, Default)]
 struct PatchHeader {
     line_buf: String,
     files: Vec<String>,
+    in_file: bool,
+    added: usize,
+    removed: usize,
 }
 
 impl PatchHeader {
@@ -554,16 +770,28 @@ impl PatchHeader {
         for ch in delta.chars() {
             if ch == '\n' {
                 if let Some(path) = activity::patch_path(&self.line_buf) {
+                    let norm = activity::normalize_rel_path(path);
                     let name = activity::file_name(path);
+                    if !norm.is_empty() && !self.files.contains(&norm) {
+                        self.files.push(norm);
+                    }
+                    self.in_file = true;
                     if !name.is_empty() {
-                        if !self.files.contains(&name) {
-                            self.files.push(name.clone());
-                        }
                         latest_label = Some(if self.files.len() > 1 {
                             format!("{name} +{}", self.files.len() - 1)
                         } else {
                             name
                         });
+                    }
+                } else if self.line_buf.starts_with("*** ") {
+                    if !self.line_buf.starts_with("*** Move to: ") {
+                        self.in_file = false;
+                    }
+                } else if self.in_file {
+                    if self.line_buf.starts_with('+') && !self.line_buf.starts_with("+++ ") {
+                        self.added += 1;
+                    } else if self.line_buf.starts_with('-') && !self.line_buf.starts_with("--- ") {
+                        self.removed += 1;
                     }
                 }
                 self.line_buf.clear();
@@ -594,12 +822,11 @@ impl Session {
         self.turn.is_some()
     }
 
-    /// True only while a turn is actually blocked waiting on compaction (silent background
-    /// compaction never puts a stuck `compacting…` badge beside `Working`).
+    /// True only while a turn is actually blocked waiting on foreground compaction.
     pub fn is_compacting(&self) -> bool {
         self.turn
             .as_ref()
-            .is_some_and(|t| t.shown == Phase::Compacting)
+            .is_some_and(|t| t.compacting_since.is_some())
     }
 
     /// The stretch calls are joining right now, if any.
@@ -615,21 +842,24 @@ impl Session {
     }
 
     /// Seed cumulative usage (e.g. from `telemetry.sqlite` when resuming a saved thread).
-    pub fn seed_usage(&mut self, usage: TokenUsage, calls: u64) {
-        self.total_usage = usage;
-        self.usage_calls = calls;
+    pub fn seed_usage(&mut self, summary: chicken_core::usage::SessionUsage) {
+        self.total_usage = summary.usage;
+        self.usage_calls = summary.calls;
+        self.total_cost_usd = summary.cost_usd;
     }
 
-    /// Cumulative token usage and call count across this session and all of its subagents.
-    pub fn session_usage(&self) -> (TokenUsage, u64) {
-        let mut total = self.total_usage.clone();
-        let mut calls = self.usage_calls;
+    /// Cumulative token usage, call count, and per-request estimated API cost across this
+    /// session, its compactions, and all of its subagents.
+    pub fn session_usage(&self) -> chicken_core::usage::SessionUsage {
+        let mut total = chicken_core::usage::SessionUsage {
+            usage: self.total_usage.clone(),
+            calls: self.usage_calls,
+            cost_usd: self.total_cost_usd,
+        };
         for agent in self.agents.values() {
-            let (u, c) = agent.session.session_usage();
-            total.add_usage(&u);
-            calls = calls.saturating_add(c);
+            total.merge(&agent.session.session_usage());
         }
-        (total, calls)
+        total
     }
 
     /// Cumulative `(added, removed)` lines across all completed edits in this session and its
@@ -658,13 +888,15 @@ impl Session {
     /// Remove a closed subagent (and any descendants) from the live UI dock/tree.
     pub fn remove_agent(&mut self, activity_id: &str) -> bool {
         if let Some(agent) = self.agents.remove(activity_id) {
+            self.closed_agents.insert(activity_id.to_owned());
             if let Some((added, removed)) = agent.session.session_diffstat() {
                 self.closed_diffstat.0 += added;
                 self.closed_diffstat.1 += removed;
             }
-            let (usage, calls) = agent.session.session_usage();
-            self.total_usage.add_usage(&usage);
-            self.usage_calls += calls;
+            let sub = agent.session.session_usage();
+            self.total_usage.add_usage(&sub.usage);
+            self.usage_calls = self.usage_calls.saturating_add(sub.calls);
+            self.total_cost_usd += sub.cost_usd;
         } else if !self.agents.values_mut().any(|a| a.session.remove_agent(activity_id)) {
             return false;
         }
@@ -682,16 +914,12 @@ impl Session {
             .find_map(|a| a.session.find_agent_mut(activity_id))
     }
 
-    /// Commit any prose due this frame and advance held phase labels. True if anything here or
-    /// in a subagent changed.
+    /// Commit any prose due this frame. True if anything here or in a subagent changed.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
         if let Some(chunk) = self.text_chunks.tick(now) {
             self.append_text(&chunk, now);
             changed = true;
-        }
-        if let Some(turn) = &mut self.turn {
-            changed |= turn.settle_phase(now);
         }
         for agent in self.agents.values_mut() {
             changed |= agent.session.tick(now);
@@ -704,13 +932,9 @@ impl Session {
 
     /// The earliest time `tick` could change something, here or in a subagent.
     pub fn deadline(&self) -> Option<Instant> {
-        let phase = self
-            .turn
-            .as_ref()
-            .filter(|t| t.shown != t.phase)
-            .map(|t| t.shown_since + PHASE_HOLD);
-        self.text_chunks.deadline().into_iter()
-            .chain(phase)
+        self.text_chunks
+            .deadline()
+            .into_iter()
             .chain(self.agents.values().filter_map(|a| a.session.deadline()))
             .min()
     }
@@ -719,6 +943,7 @@ impl Session {
     pub fn begin_turn(&mut self, now: Instant) {
         self.rev += 1;
         self.context_full = false;
+        self.turn_errored = false;
         self.turn = Some(Turn::new(now));
     }
 
@@ -742,6 +967,47 @@ impl Session {
         }
     }
 
+    /// Append a live user-initiated `!` shell block and return its item index for updates.
+    pub fn push_shell_running(&mut self, command: &str) -> usize {
+        self.pending_compaction = None;
+        self.push(
+            Block::Shell {
+                command: clean(command),
+                output: String::new(),
+                exit_code: None,
+                running: true,
+                interrupted: false,
+            },
+            true,
+        )
+    }
+
+    /// Update a `!` shell block's output and final status in place.
+    pub fn update_shell(
+        &mut self,
+        idx: usize,
+        output: &str,
+        exit_code: Option<i32>,
+        running: bool,
+        interrupted: bool,
+    ) {
+        if let Some(item) = self.items.get_mut(idx)
+            && let Block::Shell {
+                output: out,
+                exit_code: code,
+                running: run,
+                interrupted: intr,
+                ..
+            } = &mut item.block
+        {
+            *out = output.to_owned();
+            *code = exit_code;
+            *run = running;
+            *intr = interrupted;
+            self.touch(idx);
+        }
+    }
+
     /// The turn's future resolved. Idempotent after `TurnFinished`; `error` explains a turn
     /// that failed without one.
     pub fn end_turn(&mut self, error: Option<String>) {
@@ -751,8 +1017,11 @@ impl Session {
             self.settle(error.is_some(), now);
         }
         self.turn = None;
-        if let Some(e) = error {
-            self.note(format!("Failed: {e}"), Tone::Muted);
+        let already_shown = std::mem::take(&mut self.turn_errored);
+        if let Some(e) = error
+            && !already_shown
+        {
+            self.note(format!("! {e}"), Tone::Error);
         }
     }
 
@@ -818,13 +1087,15 @@ impl Session {
     fn note_stream(&mut self, now: Instant) {
         if let Some(turn) = &mut self.turn {
             turn.last_byte = Some(now);
-            turn.waiting_since = None;
+            turn.quiet_since = None;
         }
     }
 
     /// Add a step to the open stretch, opening one after any prose.
     fn add_step(&mut self, step: Step) -> StepAt {
         self.end_prose(step.started);
+        self.saw_text_delta = false;
+        self.last_text_item = None;
         let i = match self.stretch {
             Some(i) => i,
             None => {
@@ -871,13 +1142,32 @@ impl Session {
                 if let Block::Assistant(text, _) = &mut self.items[i].block {
                     text.push_str(&clean(chunk));
                 }
+                self.last_text_item = Some(i);
                 self.touch(i);
             }
             None => {
                 // Prose ends the stretch before it.
                 self.close_stretch(now);
-                self.text = Some(self.push(Block::Assistant(clean(chunk), self.voice), true));
+                let i = self.push(Block::Assistant(clean(chunk), self.voice), true);
+                self.text = Some(i);
+                self.last_text_item = Some(i);
             }
+        }
+    }
+
+    /// True while an assistant prose message is mid-stream (waiting for `TextDone`).
+    fn streaming_prose(&self) -> bool {
+        self.text.is_some() || self.saw_text_delta
+    }
+
+    /// Emit any async subagent notices that arrived while prose was mid-stream.
+    fn flush_deferred_blocks(&mut self) {
+        if self.deferred_blocks.is_empty() {
+            return;
+        }
+        let blocks = std::mem::take(&mut self.deferred_blocks);
+        for block in blocks {
+            self.push(block, true);
         }
     }
 
@@ -893,6 +1183,7 @@ impl Session {
     fn end_prose(&mut self, now: Instant) {
         self.flush_prose(now);
         self.text = None;
+        self.flush_deferred_blocks();
     }
 
     fn promote_final_answer(&mut self) {
@@ -913,6 +1204,8 @@ impl Session {
 
     /// End of turn: close the stretch; steps still open finished (or were interrupted).
     fn settle(&mut self, interrupted: bool, now: Instant) {
+        self.saw_text_delta = false;
+        self.last_text_item = None;
         self.end_prose(now);
         if let Some(i) = self.stretch
             && let Block::Stretch(s) = &mut self.items[i].block

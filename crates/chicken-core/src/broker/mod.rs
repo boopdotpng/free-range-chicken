@@ -8,8 +8,10 @@ pub use bash::{BashResult, clip_shell_output, head_tail_clip};
 pub use crate::types::one_line as truncate_one_line;
 pub use fs::{ReadResult, image_mime_for_path, rel_display};
 pub use jobs::{JobNotification, JobTable};
+pub use search::SearchOptions;
 
 use crate::engine::EngineCtx;
+use crate::runs::RunStore;
 use crate::security::FenceMode;
 use crate::session::SessionStore;
 use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
@@ -17,14 +19,14 @@ use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chicken_mcp::McpManager;
-use fs::ReadCacheKey;
+use fs::ReadSnapshot;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 use tokio::sync::{Mutex, mpsc, watch};
 use uuid::Uuid;
 
@@ -47,7 +49,7 @@ pub struct SubagentReport {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoopRequest {
     pub action: String,
     pub interval: Option<String>,
@@ -65,7 +67,13 @@ pub struct ToolBroker {
     /// Shared by a parent and its subagents, so job IDs are unique across the tree and a job
     /// outlives the subagent that started it.
     pub(crate) job_table: Arc<JobTable>,
-    read_cache: Mutex<HashMap<ReadCacheKey, SystemTime>>,
+    /// Shared across a thread compaction chain and its subagents: persistent shell run log + snapshots.
+    pub(crate) run_store: Arc<RunStore>,
+    /// Canonical paths modified by `write`/`edit` across this tree, included in dirty-file snapshots.
+    pub(crate) touched_paths: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    /// Latest direct `read` snapshot per canonical path in the current active context.
+    /// Cleared on compaction/handoff so the model is never told a compacted file is unchanged.
+    read_cache: Mutex<HashMap<PathBuf, ReadSnapshot>>,
     pub duplicate_reads_this_turn: AtomicU64,
     pub tool_calls_this_turn: AtomicU64,
     pub tool_errors_this_turn: AtomicU64,
@@ -78,6 +86,9 @@ pub struct ToolBroker {
     pub(crate) chicken_home: PathBuf,
     /// Live fence mode shared across parent and subagents so `/yolo` takes effect mid-session.
     pub(crate) fence: Arc<std::sync::Mutex<FenceMode>>,
+    /// Handle to the main engine Tokio runtime so background job monitors & pipe readers spawned
+    /// from a subagent's private QuickJS runtime survive after that subagent/REPL closes.
+    pub(crate) engine_rt: tokio::runtime::Handle,
 }
 
 /// Per-user-turn counters for the end-of-turn receipt.
@@ -157,6 +168,9 @@ impl Activity<'_> {
                 .tool_errors_this_turn
                 .fetch_add(1, Ordering::SeqCst);
         }
+        if let Some(ctx) = self.broker.engine.get() {
+            ctx.note_activity_finished();
+        }
         let _ = self
             .broker
             .events_tx
@@ -185,10 +199,12 @@ impl ToolBroker {
     pub fn new(
         cwd: PathBuf,
         session: Arc<Mutex<SessionStore>>,
+        run_store: Arc<RunStore>,
         mcp: Arc<McpManager>,
         events_tx: mpsc::UnboundedSender<AgentEvent>,
         job_done_tx: mpsc::UnboundedSender<JobNotification>,
     ) -> Self {
+        let persisted_touched: HashSet<PathBuf> = run_store.touched_paths().into_iter().collect();
         Self {
             cwd,
             session,
@@ -196,6 +212,8 @@ impl ToolBroker {
             events_tx,
             job_done_tx,
             job_table: Arc::new(JobTable::default()),
+            run_store,
+            touched_paths: Arc::new(std::sync::Mutex::new(persisted_touched)),
             read_cache: Mutex::new(HashMap::new()),
             duplicate_reads_this_turn: AtomicU64::new(0),
             tool_calls_this_turn: AtomicU64::new(0),
@@ -205,6 +223,7 @@ impl ToolBroker {
             stats: TurnStats::default(),
             chicken_home: crate::auth::chicken_home(),
             fence: Arc::new(std::sync::Mutex::new(FenceMode::Standard)),
+            engine_rt: tokio::runtime::Handle::current(),
         }
     }
 
@@ -260,6 +279,36 @@ impl ToolBroker {
         self.tool_errors_this_turn.store(0, Ordering::SeqCst);
     }
 
+    /// Clear cached direct-read snapshots (must be called on compaction or handoff).
+    pub async fn clear_read_cache(&self) {
+        self.read_cache.lock().await.clear();
+    }
+
+    pub(crate) fn with_touched_paths(
+        mut self,
+        touched: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    ) -> Self {
+        self.touched_paths = touched;
+        self
+    }
+
+    pub(crate) fn record_touched_path(&self, abs: &std::path::Path) {
+        let p = crate::security::resolve_canonical(abs);
+        self.run_store.record_touched_path(&p);
+        self.touched_paths.lock().unwrap().insert(p);
+    }
+
+    pub(crate) fn touched_paths_snapshot(&self) -> Vec<PathBuf> {
+        self.touched_paths.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub(crate) fn agent_name(&self) -> &str {
+        self.engine
+            .get()
+            .map(|e| e.self_name.as_str())
+            .unwrap_or("main")
+    }
+
     /// Clip `text` to `max_bytes` if needed, saving the full content to a session log file.
     pub(crate) async fn clip_and_log(
         &self,
@@ -292,11 +341,19 @@ impl ToolBroker {
     ) -> Activity<'_> {
         self.tool_calls_this_turn.fetch_add(1, Ordering::SeqCst);
         let id = Uuid::now_v7().to_string();
+        let label = label.into();
+        if let Some(ctx) = self.engine.get() {
+            let desc = match &target {
+                Some(t) if !t.is_empty() => format!("{label} {}", truncate_one_line(t, 80)),
+                _ => label.clone(),
+            };
+            ctx.note_activity_started(desc);
+        }
         let _ = self.events_tx.send(AgentEvent::ToolActivityStarted {
             activity_id: id.clone(),
             call_id: current_call_id(),
             category,
-            label: label.into(),
+            label,
             target,
             from_code_mode,
         });
@@ -315,6 +372,7 @@ impl ToolBroker {
         server: &str,
         tool: &str,
         args: Value,
+        timeout_ms: Option<u64>,
         from_code_mode: bool,
     ) -> Result<(chicken_mcp::McpCallOutput, Vec<ImageAttachment>)> {
         let label = format!("{server}:{tool}");
@@ -326,8 +384,9 @@ impl ToolBroker {
         );
         self.stats.mcp_calls.fetch_add(1, Ordering::SeqCst);
         let gen0 = self.cancel_gen();
+        let timeout_override = timeout_ms.map(std::time::Duration::from_millis);
         let res = tokio::select! {
-            r = self.mcp.call_tool(server, tool, args, None) => r,
+            r = self.mcp.call_tool(server, tool, args, timeout_override) => r,
             _ = self.cancelled_since(gen0) => Err(anyhow!(chicken_mcp::McpError::new(
                 chicken_mcp::McpErrorKind::Interrupted,
                 "interrupted by user",

@@ -1,7 +1,7 @@
 //! Live `AgentEvent` and `Wakeup` reduction into [`Session`].
 use super::{
     compaction_divider_text, fence_divider, job_row, question_block, step_at, AgentView, Applied,
-    Block, Job, PendingCompaction, Phase, Session, Tone, Voice,
+    Block, Job, NowState, NowStep, PendingCompaction, Session, StreamArg, Tone, Voice,
 };
 use crate::activity::{self, StepKind};
 use crate::format::{clean, one_line};
@@ -20,20 +20,40 @@ impl Session {
     pub fn apply_at(&mut self, ev: &AgentEvent, now: Instant) {
         use AgentEvent::*;
         self.rev += 1;
-        self.track_phase(ev, now);
         match ev {
-            ModelRequestStarted { .. } | ReasoningStarted { .. } | ReasoningDone { .. } => {
+            ModelRequestStarted { .. } => {
+                self.saw_text_delta = false;
+                self.last_text_item = None;
                 if let Some(turn) = &mut self.turn {
-                    turn.waiting_since = None;
+                    turn.tools_running = false;
+                    turn.quiet_since = Some(now);
+                    turn.reasoning_since = None;
+                    turn.reasoning_summary = None;
+                }
+            }
+            ReasoningStarted { .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since.get_or_insert(now);
+                    turn.quiet_since = None;
+                }
+            }
+            ReasoningDone { .. } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since = None;
+                    turn.reasoning_summary = None;
+                    if !turn.tools_running && !turn.live_edit_running {
+                        turn.quiet_since = Some(now);
+                    }
                 }
             }
             ModelWaiting { waiting } => {
                 if let Some(turn) = &mut self.turn {
-                    turn.waiting_since = if *waiting {
-                        Some(turn.waiting_since.unwrap_or(now))
+                    if *waiting {
+                        turn.quiet_since.get_or_insert(now);
+                        turn.reasoning_since = None;
                     } else {
-                        None
-                    };
+                        turn.quiet_since = None;
+                    }
                 }
             }
             TurnStarted { .. } => {
@@ -43,27 +63,63 @@ impl Session {
             }
             TextDelta { delta, phase } => {
                 self.note_stream(now);
+                if !delta.is_empty() {
+                    self.saw_text_delta = true;
+                }
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since = None;
+                    turn.reasoning_summary = None;
+                    turn.now_step = None;
+                }
                 self.voice = Voice::from_phase(phase.as_deref());
                 if let Some(chunk) = self.text_chunks.push(delta, now) {
                     self.append_text(&chunk, now);
                 }
             }
             TextDone { full, phase } => {
+                let saw_delta = std::mem::take(&mut self.saw_text_delta);
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since = None;
+                    turn.reasoning_summary = None;
+                    turn.now_step = None;
+                }
                 self.voice = Voice::from_phase(phase.as_deref());
                 self.flush_prose(now);
-                if let Some(i) = self.text.take() {
+                let item = self.text.take().or_else(|| self.last_text_item.take());
+                self.last_text_item = None;
+                if let Some(i) = item {
                     if let Block::Assistant(_, voice) = &mut self.items[i].block
                         && *voice != self.voice
                     {
                         *voice = self.voice;
                         self.touch(i);
                     }
-                } else if !full.is_empty() {
+                } else if !saw_delta && !full.is_empty() {
                     self.close_stretch(now);
                     self.push(Block::Assistant(clean(full), self.voice), true);
                 }
+                self.flush_deferred_blocks();
             }
-            ReasoningSummaryDelta { .. } => self.note_stream(now),
+            ReasoningSummaryDelta { delta, .. } => {
+                self.note_stream(now);
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since.get_or_insert(now);
+                    let cur = turn.reasoning_summary.get_or_insert_with(String::new);
+                    if !cur.contains('\n') && cur.len() < 120 {
+                        for ch in delta.chars() {
+                            if ch == '\n' {
+                                if !cur.trim().is_empty() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if !ch.is_control() && cur.len() < 120 {
+                                cur.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
             ReasoningSummaryDone { .. } => {}
             ToolInputDelta { call_id, delta } => {
                 self.note_stream(now);
@@ -71,22 +127,41 @@ impl Session {
                     args.push_str(delta);
                 }
                 let Some(&at) = self.calls.get(call_id) else { return };
-                let step = step_at(&mut self.items, at);
-                // Don't keep parsing the same first kilobyte throughout a long call.
-                if let Some(buf) = self.call_args.get_mut(call_id).filter(|s| s.len() < 1024) {
-                    buf.push_str(&delta[..delta.ceil_char_boundary(1024 - buf.len())]);
-                    if let Some(target) = activity::peek_input(&step.tool, buf) {
-                        step.preview_target = Some(target);
+                let tool_name = step_at(&mut self.items, at).tool.clone();
+                let mut now_update: Option<(String, usize)> = None;
+                if let Some(arg) = self.call_args.get_mut(call_id) {
+                    arg.push(delta);
+                    let lines = arg.lines;
+                    let preview = activity::peek_input(&tool_name, &arg.prefix);
+                    let step = step_at(&mut self.items, at);
+                    step.streaming_lines = lines;
+                    if let Some(target) = preview {
+                        step.preview_target = Some(target.clone());
+                        now_update = Some((target, lines));
+                    } else if let Some(prev) = step.preview_target.clone() {
+                        now_update = Some((prev, lines));
                     }
                 }
-                if matches!(step.tool.as_str(), "edit" | "apply_patch" | "patch")
-                    && let Some(label) = self
-                        .patch_headers
-                        .entry(call_id.clone())
-                        .or_default()
-                        .push_patch(delta)
+                if matches!(tool_name.as_str(), "edit" | "apply_patch" | "patch") {
+                    let ph = self.patch_headers.entry(call_id.clone()).or_default();
+                    let label = ph.push_patch(delta);
+                    let files = ph.files.clone();
+                    let added = ph.added;
+                    let removed = ph.removed;
+                    if let Some(label) = label {
+                        step_at(&mut self.items, at).preview_target = Some(label);
+                    }
+                    if let Some(turn) = &mut self.turn {
+                        turn.update_live_edit(&files, added, removed);
+                    }
+                } else if let Some((text, lines)) = now_update
+                    && let Some(turn) = &mut self.turn
+                    && let Some(ns) = &mut turn.now_step
+                    && ns.call_id.as_deref() == Some(call_id.as_str())
                 {
-                    step.preview_target = Some(label);
+                    ns.text = text;
+                    ns.lines = lines;
+                    ns.updated = now;
                 }
                 self.touch(at.0);
             }
@@ -94,16 +169,55 @@ impl Session {
                 if name == "ask" {
                     return;
                 }
+                self.note_stream(now);
+                if let Some(turn) = &mut self.turn {
+                    turn.reasoning_since = None;
+                    turn.reasoning_summary = None;
+                }
                 if name == "message" {
                     self.message_args.insert(call_id.clone(), String::new());
                 }
                 if activity::peeks_input(name) {
-                    self.call_args.insert(call_id.clone(), String::new());
+                    let raw = matches!(name.as_str(), "code" | "js");
+                    self.call_args.insert(call_id.clone(), StreamArg::new(raw));
                 }
+                let kind = StepKind::from_tool(name);
                 let at = self.add_step(Step::new(Some(call_id.clone()), name, now));
                 self.calls.insert(call_id.clone(), at);
                 if name == "code" {
                     self.code_steps.push_back(at);
+                    if let Some(turn) = &mut self.turn {
+                        turn.tools_running = true;
+                    }
+                }
+                let extra = self
+                    .stretch
+                    .and_then(|i| match &self.items.get(i)?.block {
+                        Block::Stretch(s) => Some(
+                            s.steps
+                                .iter()
+                                .filter(|st| st.live() && st.base != StepKind::Edit)
+                                .count()
+                                .saturating_sub(1),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if let Some(turn) = &mut self.turn {
+                    if kind == StepKind::Edit {
+                        turn.start_live_edit();
+                    } else {
+                        turn.now_step = Some(NowStep {
+                            call_id: Some(call_id.clone()),
+                            kind,
+                            tool: name.clone(),
+                            text: String::new(),
+                            lines: 0,
+                            extra,
+                            state: NowState::Streaming,
+                            updated: now,
+                        });
+                    }
                 }
             }
             ToolActivityStarted {
@@ -115,7 +229,16 @@ impl Session {
                 from_code_mode,
             } => {
                 let kind = StepKind::from_activity(*category, label);
-                self.activity_started(activity_id, call_id, kind, target, *from_code_mode, now);
+                let is_spawn = label == "Subagent";
+                self.activity_started(
+                    activity_id,
+                    call_id,
+                    kind,
+                    is_spawn,
+                    target,
+                    *from_code_mode,
+                    now,
+                );
             }
             ToolActivityFinished {
                 activity_id,
@@ -138,8 +261,15 @@ impl Session {
                 }
                 let kind = StepKind::from_activity(*category, "");
                 let changes = (kind == StepKind::Edit && *ok).then(|| activity::edited_paths(detail));
-                if let (Some(turn), Some(paths)) = (&mut self.turn, &changes) {
-                    turn.record_edits(paths);
+                let edit_stat = (kind == StepKind::Edit && *ok)
+                    .then(|| activity::edit_diffstat(detail))
+                    .flatten();
+                if let Some(turn) = &mut self.turn {
+                    if let Some(paths) = &changes {
+                        turn.record_edits(paths, edit_stat);
+                    } else if kind == StepKind::Edit && !nested {
+                        turn.finish_live_edit();
+                    }
                 }
                 let step = step_at(&mut self.items, at);
                 let message = step.base == StepKind::Message;
@@ -150,11 +280,13 @@ impl Session {
                 if let Some(paths) = changes {
                     step.targets.extend(paths.iter().map(|p| activity::file_name(p)));
                     step.paths.extend(paths);
-                    if let Some((a, d)) = activity::edit_diffstat(detail) {
+                    if let Some((a, d)) = edit_stat {
                         let (pa, pd) = step.diffstat.unwrap_or((0, 0));
                         step.diffstat = Some((pa + a, pd + d));
                     }
                 }
+                let mut finished_reason: Option<String> = None;
+                let step_is_bg = step.job.is_some();
                 if !nested {
                     let outcome = if *ok {
                         Outcome::Ok
@@ -163,9 +295,34 @@ impl Session {
                         let prefix = reason.trim_end_matches('…');
                         step.error_hint = activity::error_hint_line(detail)
                             .filter(|h| !h.starts_with(prefix) && !reason.starts_with(h.trim_end_matches('…')));
+                        finished_reason = Some(reason.clone());
                         Outcome::Failed(reason)
                     };
                     step.finish(outcome, now);
+                }
+                if let Some(turn) = &mut self.turn {
+                    if !nested && kind != StepKind::Edit {
+                        if let Some(ns) = &mut turn.now_step {
+                            let same_call = call_id.is_none()
+                                || ns.call_id.is_none()
+                                || ns.call_id.as_deref() == call_id.as_deref();
+                            if same_call && ns.state != NowState::Background {
+                                ns.state = if step_is_bg {
+                                    NowState::Background
+                                } else if let Some(reason) = finished_reason {
+                                    NowState::Failed(reason)
+                                } else {
+                                    NowState::Done
+                                };
+                                ns.lines = 0;
+                                ns.updated = now;
+                            }
+                        }
+                    }
+                    turn.tools_running = !self.activities.is_empty() || !self.code_steps.is_empty();
+                    if !turn.tools_running && !turn.live_edit_running {
+                        turn.quiet_since = Some(now);
+                    }
                 }
                 if let Some(cid) = call_id {
                     self.call_args.remove(cid);
@@ -208,15 +365,39 @@ impl Session {
                 if !hint.is_empty() {
                     step.code_hint = Some(hint);
                 }
-                let outcome = if *ok {
-                    Outcome::Ok
-                } else {
-                    step.error_hint = activity::error_hint_line(output_preview);
-                    Outcome::Failed(one_line(output_preview, 100))
+                let fail_reason = (!*ok).then(|| one_line(output_preview, 100));
+                let outcome = match &fail_reason {
+                    None => Outcome::Ok,
+                    Some(r) => {
+                        step.error_hint = activity::error_hint_line(output_preview);
+                        Outcome::Failed(r.clone())
+                    }
                 };
+                let step_is_bg = step.job.is_some();
+                let step_call_id = step.call_id.clone();
                 step.finish(outcome, now);
-                if let Some(cid) = step.call_id.clone() {
-                    self.call_args.remove(&cid);
+                if let Some(cid) = step_call_id.as_ref() {
+                    self.call_args.remove(cid);
+                }
+                if let Some(turn) = &mut self.turn {
+                    if let Some(ns) = &mut turn.now_step
+                        && (ns.call_id.is_none() || ns.call_id == step_call_id)
+                        && ns.state != NowState::Background
+                    {
+                        ns.state = if step_is_bg {
+                            NowState::Background
+                        } else if let Some(r) = fail_reason {
+                            NowState::Failed(r)
+                        } else {
+                            NowState::Done
+                        };
+                        ns.lines = 0;
+                        ns.updated = now;
+                    }
+                    turn.tools_running = !self.activities.is_empty() || !self.code_steps.is_empty();
+                    if !turn.tools_running && !turn.live_edit_running {
+                        turn.quiet_since = Some(now);
+                    }
                 }
                 self.touch(at.0);
             }
@@ -237,6 +418,10 @@ impl Session {
                     agent.session.push(Block::User(clean(prompt)), true);
                 }
             }
+            SubagentClosed { activity_id } => {
+                self.closed_agents.insert(activity_id.clone());
+                self.remove_agent(activity_id);
+            }
             Subagent { activity_id, event } => self.subagent(activity_id, event, now),
             ImageDisplayed { image, caption } => {
                 self.end_prose(now);
@@ -247,10 +432,19 @@ impl Session {
             }
             UsageUpdated {
                 usage,
-                cache_drop_warning,
+                model,
+                fast,
+                ..
             } => {
+                let slug = model
+                    .as_deref()
+                    .or(self.model.as_deref())
+                    .unwrap_or("");
+                let is_fast = fast.unwrap_or_else(|| self.applied.is_some_and(|a| a.fast));
                 self.total_usage.add_usage(usage);
-                self.usage_calls += 1;
+                self.usage_calls = self.usage_calls.saturating_add(1);
+                self.total_cost_usd +=
+                    chicken_core::usage::estimate_api_cost(slug, usage, is_fast);
                 self.speed.record(usage);
                 self.usage = Some(usage.clone());
                 if usage.input_tokens > 0
@@ -266,11 +460,12 @@ impl Session {
                     );
                     self.touch(pc.item_idx);
                 }
-                if let Some(warning) = cache_drop_warning {
-                    self.end_prose(now);
-                    self.close_stretch(now);
-                    self.note(format!("↳ {warning}"), Tone::Accent);
-                }
+            }
+            CompactionUsage { usage, model, fast } => {
+                self.total_usage.add_usage(usage);
+                self.usage_calls = self.usage_calls.saturating_add(1);
+                self.total_cost_usd +=
+                    chicken_core::usage::estimate_api_cost(model, usage, *fast);
             }
             SettingsApplied { effort, fast, .. } => {
                 self.applied = Some(Applied {
@@ -320,6 +515,22 @@ impl Session {
                         step.job = Some(job_id.clone());
                     }
                     self.touch(i);
+                }
+                if let Some(turn) = &mut self.turn {
+                    if self.code_steps.is_empty()
+                        && let Some(ns) = &mut turn.now_step
+                    {
+                        if ns.text.is_empty() {
+                            ns.text = activity::command_line(command);
+                        }
+                        ns.state = NowState::Background;
+                        ns.lines = 0;
+                        ns.updated = now;
+                    }
+                    turn.tools_running = !self.activities.is_empty() || !self.code_steps.is_empty();
+                    if !turn.tools_running && !turn.live_edit_running {
+                        turn.quiet_since = Some(now);
+                    }
                 }
                 self.jobs.push(Job {
                     id: job_id.clone(),
@@ -399,7 +610,13 @@ impl Session {
                 );
                 self.note(text, Tone::Accent);
             }
-            CompactionStarted { .. } => {}
+            CompactionStarted { background } => {
+                if !background
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.compacting_since = Some(now);
+                }
+            }
             Compacted {
                 prev_transcript_path,
                 waited_ms,
@@ -407,6 +624,10 @@ impl Session {
                 tokens_after,
                 ..
             } => {
+                if let Some(turn) = &mut self.turn {
+                    turn.compacting_since = None;
+                    turn.quiet_since = Some(now);
+                }
                 self.context_full = false;
                 self.usage = None;
                 self.end_prose(now);
@@ -456,53 +677,27 @@ impl Session {
                 self.close_stretch(now);
                 self.push(question_block(response), true);
             }
-            HandoffTriggered { .. } => {
-                self.context_full = false;
-                self.usage = None;
-                self.end_prose(now);
-                self.close_stretch(now);
-                self.note("Continued in a fresh thread", Tone::Muted);
-            }
             Error { message } => {
                 self.end_prose(now);
                 self.close_stretch(now);
+                self.turn_errored = true;
                 self.note(format!("! {message}"), Tone::Error);
             }
         }
     }
 
-    fn track_phase(&mut self, ev: &AgentEvent, now: Instant) {
-        use AgentEvent::*;
-        let phase = match ev {
-            ModelRequestStarted { .. } | ReasoningDone { .. } => Phase::Waiting,
-            ReasoningStarted { .. } | ReasoningSummaryDelta { .. } => Phase::Thinking,
-            TextDelta { .. } => Phase::Writing,
-            CompactionStarted { background: false } => Phase::Compacting,
-            Compacted { .. } => Phase::Waiting,
-            ToolCallStarted { name, .. } => Phase::Calling(StepKind::from_tool(name)),
-            ToolActivityStarted {
-                category,
-                label,
-                from_code_mode: false,
-                ..
-            } => Phase::Running(StepKind::from_activity(*category, label)),
-            _ => return,
-        };
-        if let Some(turn) = &mut self.turn {
-            turn.enter(phase, now);
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn activity_started(
         &mut self,
         activity_id: &str,
         call_id: &Option<String>,
         kind: StepKind,
+        is_spawn: bool,
         target: &Option<String>,
         from_code_mode: bool,
         now: Instant,
     ) {
-        if kind == StepKind::Agent {
+        if kind == StepKind::Agent && is_spawn {
             let task = target.as_deref().unwrap_or("");
             self.agents
                 .entry(activity_id.to_owned())
@@ -521,10 +716,16 @@ impl Session {
             }
         };
         let step = step_at(&mut self.items, at);
+        let step_tool = step.tool.clone();
         let command = target.as_deref().filter(|_| kind == StepKind::Run).map(activity::command_line);
         let shown = match &command {
             Some(line) => one_line(line, activity::COMMAND_NAME_CHARS),
             None => target.as_deref().map(|t| activity::short_target(kind, t)).unwrap_or_default(),
+        };
+        let now_text = match &command {
+            Some(line) => line.clone(),
+            None if kind == StepKind::Search && !shown.is_empty() => format!("\"{shown}\""),
+            None => shown.clone(),
         };
         step.outcome = Outcome::Running;
         if nested {
@@ -539,7 +740,6 @@ impl Session {
             step.command = command;
             step.run_started = Some(now);
         }
-        let read_name = (kind == StepKind::Read && !shown.is_empty()).then(|| shown.clone());
         if !shown.is_empty() && kind != StepKind::Agent {
             if nested && kind == StepKind::Search {
                 step.patterns.push(shown);
@@ -558,10 +758,43 @@ impl Session {
                 step.image_path = Some(PathBuf::from(raw));
             }
         }
-        if let (Some(turn), Some(name)) = (&mut self.turn, read_name) {
-            turn.record_read(&name);
+        if let Some(turn) = &mut self.turn {
+            turn.quiet_since = None;
+            turn.tools_running = true;
+            if kind == StepKind::Edit && !nested {
+                turn.live_edit_active = true;
+                turn.live_edit_running = true;
+            } else if kind != StepKind::Edit {
+                let can_replace = !nested
+                    || turn.now_step.as_ref().is_none_or(|ns| {
+                        !matches!(ns.state, NowState::Running { .. })
+                            || now.saturating_duration_since(ns.updated) >= crate::tuning::NOW_HOLD
+                    });
+                if can_replace {
+                    let prev_extra = turn.now_step.as_ref().map_or(0, |n| n.extra);
+                    let text = if !now_text.is_empty() {
+                        now_text
+                    } else if let Some(prev) = turn.now_step.as_ref().map(|n| n.text.clone())
+                        && !prev.is_empty()
+                    {
+                        prev
+                    } else {
+                        String::new()
+                    };
+                    turn.now_step = Some(NowStep {
+                        call_id: call_id.clone(),
+                        kind,
+                        tool: step_tool,
+                        text,
+                        lines: 0,
+                        extra: prev_extra,
+                        state: NowState::Running { since: now },
+                        updated: now,
+                    });
+                }
+            }
         }
-        if kind == StepKind::Agent {
+        if kind == StepKind::Agent && is_spawn {
             step.agent = Some(activity_id.to_owned());
             if let Block::Stretch(s) = &mut self.items[at.0].block {
                 s.agents.push(activity_id.to_owned());
@@ -606,6 +839,16 @@ impl Session {
             }
             _ => {}
         }
+        if self.closed_agents.contains(activity_id) {
+            if let CompactionUsage { usage, model, fast } = inner {
+                self.total_usage.add_usage(usage);
+                self.usage_calls = self.usage_calls.saturating_add(1);
+                self.total_cost_usd +=
+                    chicken_core::usage::estimate_api_cost(model, usage, *fast);
+                self.rev += 1;
+            }
+            return;
+        }
         let (from, to_parent, finished) = {
             let agent = self
                 .agents
@@ -618,6 +861,9 @@ impl Session {
                 TurnStarted { .. } => {
                     agent.stopped = false;
                     agent.failed = None;
+                }
+                Compacted { new_session_id, .. } => {
+                    agent.session_id = Some(new_session_id.clone());
                 }
                 TurnFinished { cancelled, .. } => {
                     agent.stopped = *cancelled;
@@ -646,33 +892,39 @@ impl Session {
         };
         for text in to_parent {
             if !self.has_recent_message(&from, false, &text) {
-                self.end_prose(now);
-                self.close_stretch(now);
-                self.push(
-                    Block::Message {
-                        peer: from.clone(),
-                        outgoing: false,
-                        text,
-                    },
-                    true,
-                );
+                let block = Block::Message {
+                    peer: from.clone(),
+                    outgoing: false,
+                    text,
+                };
+                if self.streaming_prose() {
+                    self.deferred_blocks.push(block);
+                } else {
+                    self.end_prose(now);
+                    self.close_stretch(now);
+                    self.push(block, true);
+                }
             }
         }
         if let Some((title, report)) = finished {
             let already = self.items.iter().rev().take(6).any(|it| {
                 matches!(&it.block, Block::Status { text, failed: false, .. } if text == &title)
+            }) || self.deferred_blocks.iter().any(|b| {
+                matches!(b, Block::Status { text, failed: false, .. } if text == &title)
             });
             if !already {
-                self.end_prose(now);
-                self.close_stretch(now);
-                self.push(
-                    Block::Status {
-                        text: title,
-                        failed: false,
-                        detail: report,
-                    },
-                    true,
-                );
+                let block = Block::Status {
+                    text: title,
+                    failed: false,
+                    detail: report,
+                };
+                if self.streaming_prose() {
+                    self.deferred_blocks.push(block);
+                } else {
+                    self.end_prose(now);
+                    self.close_stretch(now);
+                    self.push(block, true);
+                }
             }
         }
         // The stretch that started it shows its progress line.
@@ -715,15 +967,17 @@ impl Session {
         }
     }
 
-    /// The same directional message is already among the last few items.
+    /// The same directional message is already among the last few items (or deferred).
     fn has_recent_message(&self, peer: &str, outgoing: bool, text: &str) -> bool {
-        self.items.iter().rev().take(50).any(|it| {
+        let matches_block = |b: &Block| {
             matches!(
-                &it.block,
+                b,
                 Block::Message { peer: p, outgoing: o, text: t }
                     if p == peer && *o == outgoing && t == text
             )
-        })
+        };
+        self.items.iter().rev().take(50).any(|it| matches_block(&it.block))
+            || self.deferred_blocks.iter().any(matches_block)
     }
 
     /// What woke this idle thread. Job completions already arrived as events, and messages
@@ -745,35 +999,8 @@ impl Session {
         }
         for item in &wake.inbox {
             match item {
-                InboxItem::Finished { from, text, .. } => {
-                    let title = format!("{from} finished");
-                    let report = clean(text);
-                    let report = (!report.trim().is_empty()).then_some(report);
-                    // Update an existing status emitted on TurnFinished rather than duplicating.
-                    if let Some((i, item)) = self.items.iter_mut().enumerate().rev().take(6).find(
-                        |(_, it)| matches!(&it.block, Block::Status { text, failed: false, .. } if text == &title),
-                    ) {
-                        if let Block::Status { detail, .. } = &mut item.block
-                            && detail.is_none()
-                        {
-                            *detail = report;
-                            self.touch(i);
-                        }
-                    } else {
-                        self.push(
-                            Block::Status {
-                                text: title,
-                                failed: false,
-                                detail: report,
-                            },
-                            true,
-                        );
-                    }
-                }
                 // Stopped by the user: not a failure; it stays and can be messaged.
-                InboxItem::Failed { from, error }
-                    if error.contains("stopped") || error.contains("interrupted") =>
-                {
+                InboxItem::Stopped { from, .. } => {
                     let text = format!("{from} stopped");
                     self.push(
                         Block::Status {

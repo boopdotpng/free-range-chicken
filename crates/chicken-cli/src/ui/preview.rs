@@ -62,7 +62,6 @@ impl Component for ImagePreview {
         cx.gallery.request(path, None);
         let tag = cx.gallery.tag(path);
         let thumb = cx.gallery.thumb(path);
-        let blank_interior = thumb.is_some() && cx.graphics != Graphics::Halfblocks;
         let hit = self
             .cached
             .as_ref()
@@ -73,7 +72,9 @@ impl Component for ImagePreview {
                 Some(Slot::Failed(_)) => "can't preview",
                 _ => "loading…",
             };
-            let lines = images::framed_with(thumb.as_deref(), note, 30, 8, 0, blank_interior);
+            // Always render half-block fallback inside the frame; `draw.rs` blanks the interior
+            // only for surviving Kitty placements so overlays never expose an empty frame.
+            let lines = images::framed(thumb.as_deref(), note, 30, 8, 0);
             self.cached = Some((path.clone(), tag, cx.graphics, lines));
         }
         let lines = &self.cached.as_ref().expect("populated").3;
@@ -89,10 +90,13 @@ impl Component for ImagePreview {
             h,
         );
         Clear.render(rect, canvas.buf);
+        // Drop any transcript image placement behind this floating preview so neither Kitty's
+        // z-order/cell-blanking nor iTerm2's cell writes paint over the preview box.
+        canvas.placements.retain(|p| !p.rect.intersects(rect));
         for (i, line) in lines.iter().enumerate() {
             line.clone().render(Rect::new(rect.x, rect.y + i as u16, w, 1), canvas.buf);
         }
-        if blank_interior {
+        if thumb.is_some() && cx.graphics != Graphics::Halfblocks && w > 2 && h > 2 {
             canvas.placements.push(Placement {
                 id: PREVIEW_ID,
                 path: path.clone(),

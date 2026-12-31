@@ -46,6 +46,12 @@ pub struct HandoffFacts<'a> {
     /// One line each: background jobs and subagents that are still alive.
     pub live: &'a [String],
     pub git_status: Option<&'a str>,
+    /// Highest recorded shell run ID in the shared thread-chain run store, if any.
+    pub latest_run_id: Option<u64>,
+    /// True when automatic/manual compaction kept the QuickJS REPL bindings alive.
+    pub repl_preserved: bool,
+    /// True when `/yolo` disabled the credential fence mid-session.
+    pub yolo: bool,
     pub prev_conversation: &'a Path,
     pub prev_transcript: &'a Path,
     /// Where clipped messages are saved in full.
@@ -119,6 +125,18 @@ pub fn handoff_message(f: &HandoffFacts) -> String {
     if let Some(g) = f.git_status.filter(|g| !g.trim().is_empty()) {
         let _ = write!(out, "\ngit status:\n{}\n", g.trim_end());
     }
+    if f.repl_preserved || f.latest_run_id.is_some() || f.yolo {
+        out.push('\n');
+        if f.repl_preserved {
+            out.push_str("JavaScript REPL state from before compaction is still live.\n");
+        }
+        if let Some(n) = f.latest_run_id {
+            let _ = writeln!(out, "Recorded shell runs: #1–#{n}.");
+        }
+        if f.yolo {
+            out.push_str("Credential fence: off (/yolo is active).\n");
+        }
+    }
     let _ = write!(
         out,
         "\nEarlier conversation, messages only: {}{TRANSCRIPT_LABEL}{}",
@@ -154,6 +172,9 @@ mod tests {
             recent,
             live: &[],
             git_status: Some(" M src/a.rs"),
+            latest_run_id: None,
+            repl_preserved: false,
+            yolo: false,
             prev_conversation: Path::new("/s/1/conversation.md"),
             prev_transcript: Path::new("/s/1/transcript.md"),
             overflow_dir: dir,

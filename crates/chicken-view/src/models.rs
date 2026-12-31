@@ -295,13 +295,11 @@ mod tests {
             e = next_effort(e, &astra);
             seen.push(e);
         }
-        // Ultra and persistent are Codex harness modes the API rejects: never offered.
         assert_eq!(seen, vec![Xhigh, Max, Low, Medium, High]);
-        assert_eq!(next_effort(Persistent, &astra), Low);
         let sol = &catalog()[2];
         assert_eq!(next_effort(High, sol), Low);
         // A level the model lacks (after a switch that didn't clamp) starts from its first.
-        assert_eq!(next_effort(Ultra, sol), Low);
+        assert_eq!(next_effort(Max, sol), Low);
         // A model that lists no levels falls back to the classic five.
         let bare = &catalog()[5];
         assert_eq!(efforts(bare), ReasoningEffort::API_LEVELS.to_vec());
@@ -310,7 +308,7 @@ mod tests {
     #[test]
     fn switching_clamps_effort_to_the_new_model() {
         let sol = &catalog()[2];
-        assert_eq!(sol.clamp_effort(Ultra), High);
+        assert_eq!(sol.clamp_effort(Max), High);
         assert_eq!(sol.clamp_effort(Medium), Medium);
     }
 
@@ -329,7 +327,7 @@ mod tests {
         assert_eq!(step_effort(High, sol, -1), Medium);
         assert_eq!(step_effort(Low, sol, -1), Low);
         let bare = &catalog()[5];
-        assert_eq!(step_effort(Ultra, bare, -1), Xhigh);
-        assert_eq!(step_effort(Ultra, bare, 1), Max);
+        assert_eq!(step_effort(Max, bare, -1), Xhigh);
+        assert_eq!(step_effort(Max, bare, 1), Max);
     }
 }

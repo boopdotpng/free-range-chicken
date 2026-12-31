@@ -91,6 +91,15 @@ impl AgentDock {
         self.confirm = None;
     }
 
+    /// Clear any pending close confirmation whose target agent has already disappeared.
+    pub fn prune(&mut self, root: &chicken_view::Session) {
+        if let Some(id) = &self.confirm
+            && root.find_agent(id).is_none()
+        {
+            self.confirm = None;
+        }
+    }
+
     /// Clicking any row in the dock immediately switches to `main` or that chick.
     pub fn click(&mut self, row: u16) -> Outcome {
         let Some((_, target)) = self.hits.iter().find(|(y, _)| *y == row).cloned() else {
@@ -150,10 +159,7 @@ impl Component for AgentDock {
         // Column width for the name column so chick task summaries align neatly.
         let name_col_w = all
             .iter()
-            .map(|(d, a)| {
-                let (nick, wire) = chick_label(a);
-                d * 2 + nick.width() + wire.as_ref().map_or(0, |w| w.width())
-            })
+            .map(|(d, a)| d * 2 + a.chick_title().width())
             .max()
             .unwrap_or(4)
             .clamp(4, 24);
@@ -191,19 +197,14 @@ impl Component for AgentDock {
                     _ if is_active => chip(),
                     _ => dim(),
                 };
-                let (nick, wire) = chick_label(agent);
+                let nick = agent.chick_title();
                 let indent = "  ".repeat(depth);
                 let color = if matches!(status, AgentStatus::Failed(_)) { failed() } else { muted() };
-                let used = indent.len()
-                    + nick.width()
-                    + wire.as_ref().map_or(0, |w| w.width());
+                let used = indent.len() + nick.width();
                 let mut left = vec![
                     Span::styled(dot, dot_color),
                     Span::styled(format!("{indent}{nick}"), name_style(color)),
                 ];
-                if let Some(w) = wire {
-                    left.push(Span::styled(w, dim()));
-                }
                 let task = one_line(&agent.task, 120);
                 if !task.is_empty() {
                     left.push(Span::raw(" ".repeat(name_col_w.saturating_sub(used) + 2)));
@@ -222,7 +223,7 @@ impl Component for AgentDock {
 
             let right_w = super::wrap::width(&right_spans);
             let left_room = if right_w > 0 {
-                width.saturating_sub(right_w + 2).max(8)
+                width.saturating_sub(right_w + 2).max(8).min(width)
             } else {
                 width
             };
@@ -286,6 +287,9 @@ impl Component for AgentDock {
             KeyCode::Char('t') if ctrl => return Outcome::Act(Action::UnfocusDock),
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected == 0 {
+                    if !cx.root.jobs.is_empty() {
+                        return Outcome::Act(Action::FocusJobs);
+                    }
                     return Outcome::Act(Action::UnfocusDock);
                 }
                 self.selected -= 1;
@@ -397,6 +401,8 @@ mod tests {
         root.apply_at(
             &AgentEvent::UsageUpdated {
                 usage: TokenUsage { input_tokens: 12_000, output_tokens: 2_000, ..Default::default() },
+                model: None,
+                fast: None,
                 cache_drop_warning: None,
             },
             now,
@@ -422,6 +428,8 @@ mod tests {
                 activity_id: "a1".into(),
                 event: Box::new(AgentEvent::UsageUpdated {
                     usage: TokenUsage { input_tokens: 20_000, output_tokens: 1_000, ..Default::default() },
+                    model: None,
+                    fast: None,
                     cache_drop_warning: None,
                 }),
             },
@@ -432,6 +440,8 @@ mod tests {
                 activity_id: "a1".into(),
                 event: Box::new(AgentEvent::UsageUpdated {
                     usage: TokenUsage { input_tokens: 40_000, output_tokens: 2_000, ..Default::default() },
+                    model: None,
+                    fast: None,
                     cache_drop_warning: None,
                 }),
             },
@@ -450,7 +460,7 @@ mod tests {
                 .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
                 .collect();
             assert!(rows[1].contains("main") && !rows[1].contains("14k") && !rows[1].contains("running"), "row 1: {}", rows[1]);
-            assert!(rows[2].contains("Pip (agent-1)") && rows[2].contains("Trim bloat") && rows[2].contains("42k") && rows[2].contains("running"), "row 2: {}", rows[2]);
+            assert!(rows[2].contains("Pip") && !rows[2].contains("agent-1") && rows[2].contains("Trim bloat") && rows[2].contains("42k") && rows[2].contains("running"), "row 2: {}", rows[2]);
             assert!(!rows[2].contains("63k"), "chick should show current context, not cumulative: {}", rows[2]);
             assert!(!rows[2].contains("working"));
         });

@@ -2,7 +2,7 @@
 use chicken_core::engine::{InboxItem, Wakeup};
 use chicken_core::types::{AgentEvent, ReasoningEffort};
 use chicken_view::activity::StepKind;
-use chicken_view::{AgentStatus, Block, Outcome, Phase, Session, Stretch, Tone, Voice};
+use chicken_view::{AgentStatus, Block, NowState, Outcome, Session, Stretch, Tone, Voice};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,13 @@ fn labels(s: &Session) -> Vec<String> {
                     format!("Q: {s}")
                 }
             },
+            Block::Shell { command, exit_code, interrupted, .. } => {
+                if *interrupted {
+                    format!("!: {command} (interrupted)")
+                } else {
+                    format!("!: {command} (exit {:?})", exit_code)
+                }
+            }
         })
         .collect()
 }
@@ -205,8 +212,11 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
         delta("p", &"x".repeat(2048)),
     ]);
     let step = stretch(&s, 0).current().unwrap();
-    // Raw JS lines don't flicker into the live target while streaming.
-    assert_eq!(step.preview_target, None);
+    // Streaming code peeks its first substantive line live while writing.
+    assert_eq!(
+        step.preview_target.as_deref(),
+        Some("const entries = await read('.')")
+    );
     assert_eq!(step.outcome, Outcome::Writing);
     s.apply(&ev(start("n", "p", "read", Some("a.rs"), true)));
     assert_eq!(stretch(&s, 0).current().unwrap().outcome, Outcome::Running);
@@ -215,7 +225,7 @@ fn streaming_tool_targets_refine_and_execution_replaces_drafting() {
     let s = replay(&[call("c", "bash"), delta("c", r#"{"command":"cat > src/a.rs"}"#)]);
     let step = stretch(&s, 0).current().unwrap();
     assert_eq!(step.kind(), StepKind::Run);
-    assert_eq!(step.preview_target, None);
+    assert_eq!(step.preview_target.as_deref(), Some("cat > src/a.rs"));
 }
 
 #[test]
@@ -224,7 +234,7 @@ fn prose_commits_by_sentence_and_flushes_before_tools() {
     let t0 = Instant::now();
     s.begin_turn(t0);
     s.apply_at(&ev(text("Checking the wor")), t0);
-    assert_eq!(s.turn.as_ref().unwrap().shown, Phase::Writing);
+    assert!(s.turn.as_ref().unwrap().streaming(t0));
     assert_eq!(labels(&s), ["A: Checking the "], "only the partial word is held");
     let first = s.prose_rev().unwrap();
     s.apply_at(&ev(text("kspace. Then")), t0);
@@ -249,24 +259,44 @@ fn prose_commits_by_sentence_and_flushes_before_tools() {
 }
 
 #[test]
-fn phases_name_each_moment_and_hold_briefly() {
+fn turn_tracks_liveness_stall_and_now_step_instead_of_phases() {
     let mut s = Session::new();
     let t0 = Instant::now();
     s.begin_turn(t0);
-    let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
-    let t1 = t0 + Duration::from_millis(500);
     s.apply_at(&ev(json!({"type": "model_request_started", "model_call": 1})), t0);
-    assert_eq!(shown(&s), Phase::Waiting);
-    s.apply_at(&ev(json!({"type": "reasoning_started", "item_id": "r"})), t1);
-    assert_eq!(shown(&s), Phase::Thinking);
-    // A burst shorter than the hold doesn't flash past: the label stays a moment.
-    let t2 = t1 + Duration::from_millis(100);
-    s.apply_at(&ev(json!({"type": "reasoning_done", "item_id": "r"})), t2);
-    s.apply_at(&ev(call("c1", "bash")), t2);
-    assert_eq!(shown(&s), Phase::Thinking);
-    assert!(s.deadline().is_some());
-    assert!(s.tick(t1 + Duration::from_millis(300)));
-    assert_eq!(shown(&s), Phase::Calling(StepKind::Run));
+    assert!(!s.turn.as_ref().unwrap().alive(t0));
+    assert_eq!(s.turn.as_ref().unwrap().stall_secs(t0 + Duration::from_secs(24)), None);
+    assert_eq!(s.turn.as_ref().unwrap().stall_secs(t0 + Duration::from_secs(25)), Some(25));
+    let t1 = t0 + Duration::from_secs(26);
+    s.apply_at(&ev(call("c1", "bash")), t1);
+    s.apply_at(&ev(json!({"type": "tool_input_delta", "call_id": "c1", "delta": r#"{"command":"cargo test"#})), t1);
+    assert!(s.turn.as_ref().unwrap().alive(t1));
+    let ns = s.turn.as_ref().unwrap().now_step.as_ref().unwrap();
+    assert_eq!(ns.text, "cargo test");
+    assert_eq!(ns.state, NowState::Streaming);
+
+    // Cache drop warnings stay silent in the transcript UI.
+    s.apply_at(
+        &AgentEvent::UsageUpdated {
+            usage: chicken_core::types::TokenUsage {
+                input_tokens: 2000,
+                cached_input_tokens: 1500,
+                output_tokens: 10,
+                ..Default::default()
+            },
+            model: None,
+            fast: None,
+            cache_drop_warning: Some(
+                "KV cache drop: expected ~2000 cached, got 1500 (dropped 500 tok)".into(),
+            ),
+        },
+        t1,
+    );
+    assert!(
+        !labels(&s).iter().any(|l| l.contains("KV cache drop")),
+        "cache drop alerts should not interrupt the transcript: {:?}",
+        labels(&s)
+    );
 }
 
 #[test]
@@ -286,7 +316,7 @@ fn steers_settings_and_endings() {
     );
     s.begin_turn(Instant::now());
     s.end_turn(Some("network down".into()));
-    assert_eq!(labels(&s).last().unwrap(), "N: Failed: network down");
+    assert_eq!(labels(&s).last().unwrap(), "N: ! network down");
 }
 
 #[test]
@@ -341,7 +371,7 @@ fn subagents_are_full_nested_sessions() {
     assert_eq!(agent.status(), AgentStatus::Running);
     assert_eq!(agent.title(), "agent-1");
     assert_eq!(agent.steps(), 2);
-    assert_eq!(agent.doing().as_deref(), Some("delegating"));
+    assert_eq!(agent.doing().as_deref(), Some("Dig deeper"));
     assert_eq!(
         labels(&agent.session),
         [
@@ -359,7 +389,7 @@ fn subagents_are_full_nested_sessions() {
     assert_eq!(all, [(0, "agent-1".into()), (1, "agent-2".into())]);
     let grandchild = s.find_agent("ag2").unwrap();
     assert_eq!(grandchild.session_id.as_deref(), Some("child-2"));
-    assert_eq!(grandchild.doing().as_deref(), Some("running"));
+    assert_eq!(grandchild.doing(), None);
     // Background commands surface at every level up to the main thread.
     assert_eq!(s.jobs.len(), 1);
     assert_eq!(agent.session.jobs.len(), 1);
@@ -485,15 +515,11 @@ fn jobs_errors_and_warnings() {
         json!({"type": "background_job_completed", "job_id": "j1", "command": "sleep 3",
             "exit_code": 0, "duration_ms": 3000}),
         json!({"type": "error", "message": "model request failed"}),
-        json!({"type": "handoff_triggered", "new_session_id": "n", "prev_transcript_path": "/t"}),
     ]);
     assert!(s.jobs.is_empty());
     assert_eq!(stretch(&s, 0).jobs, ["j1"]);
     // The completion joins the stretch that started it; no row of its own.
-    assert_eq!(
-        labels(&s)[1..],
-        ["N: ! model request failed", "N: Continued in a fresh thread"]
-    );
+    assert_eq!(labels(&s)[1..], ["N: ! model request failed"]);
     let step = &stretch(&s, 0).steps[0];
     assert_eq!((step.job.as_deref(), step.job_ended), (Some("j1"), Some((Some(0), 3000))));
     assert!(matches!(s.items[1].block, Block::Note(_, Tone::Error)));
@@ -588,12 +614,10 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
     let mut s = Session::new();
     let t0 = Instant::now();
     s.begin_turn(t0);
-    let shown = |s: &Session| s.turn.as_ref().unwrap().shown;
     // Background: the model keeps working silently without showing Compacting.
     s.usage = Some(Default::default());
     s.apply_at(&ev(json!({"type": "compaction_started", "background": true})), t0);
     assert!(!s.is_compacting());
-    assert_eq!(shown(&s), Phase::Waiting);
     assert!(s.items.is_empty());
     s.apply_at(
         &ev(json!({"type": "compacted", "new_session_id": "s2",
@@ -612,23 +636,24 @@ fn compaction_shows_a_phase_or_a_flag_then_one_divider() {
                 output_tokens: 100,
                 ..Default::default()
             },
+            model: None,
+            fast: None,
             cache_drop_warning: None,
         },
         t0,
     );
     assert_eq!(labels(&s), ["D: context compacted · 247k → 21k"]);
-    // Foreground: the phase reflects the wait.
+    // Foreground: compacting_since tracks the wait.
     let t1 = t0 + Duration::from_secs(1);
     s.apply_at(&ev(json!({"type": "compaction_started", "background": false})), t1);
     assert!(s.is_compacting());
-    assert_eq!(shown(&s), Phase::Compacting);
     s.apply_at(
         &ev(json!({"type": "compacted", "new_session_id": "s3",
             "prev_transcript_path": "/h/sessions/s2.jsonl", "waited_ms": 12_000,
             "tokens_before": 251_000})),
         t1 + Duration::from_secs(12),
     );
-    assert_ne!(shown(&s), Phase::Compacting);
+    assert!(!s.is_compacting());
     assert_eq!(
         labels(&s),
         [
@@ -658,20 +683,22 @@ fn turn_finished_shows_worked_duration_when_at_least_one_second() {
 }
 
 #[test]
-fn reasoning_summaries_are_never_shown_but_thinking_is() {
+fn reasoning_only_surfaces_with_evidence_and_never_polls_on_astra() {
     let t0 = Instant::now();
     let mut s = Session::new();
     s.begin_turn(t0);
     s.apply_at(&ev(json!({"type": "reasoning_started", "item_id": "r1"})), t0);
+    // Short reasoning without a summary stays invisible (Astra cadence).
+    assert_eq!(s.turn.as_ref().unwrap().reasoning_headline(t0 + Duration::from_millis(800)), None);
+    // Summary deltas or >=2s reasoning surface for reasoning models.
     s.apply_at(
-        &ev(json!({"type": "reasoning_summary_delta", "item_id": "r1", "delta": "**Inspecting source**\n\nLooking at the files."})),
+        &ev(json!({"type": "reasoning_summary_delta", "item_id": "r1", "delta": "Inspecting source\n\nLooking at the files."})),
         t0,
     );
     let later = t0 + Duration::from_secs(2);
-    s.tick(later);
-    assert_eq!(s.turn.as_ref().unwrap().shown, Phase::Thinking);
+    assert_eq!(s.turn.as_ref().unwrap().reasoning_headline(later), Some("Inspecting source"));
     s.apply_at(
-        &ev(json!({"type": "reasoning_summary_done", "item_id": "r1", "full": "**Inspecting source**\n\nLooking at the files."})),
+        &ev(json!({"type": "reasoning_summary_done", "item_id": "r1", "full": "Inspecting source\n\nLooking at the files."})),
         later,
     );
     s.apply_at(&ev(text("Done.")), later);
@@ -721,6 +748,7 @@ fn a_job_that_wakes_the_model_gets_one_compact_row() {
     let mut s = Session::new();
     let job = |command: &str, exit_code, duration_ms| JobNotification {
         job_id: "j".into(),
+        run_id: None,
         command: command.into(),
         exit_code,
         duration_ms,
@@ -775,11 +803,38 @@ fn recent_edits_roll_across_prose_but_not_across_turns() {
     ]);
     assert_eq!(
         session.turn.as_ref().unwrap().edited_summary(),
-        Some("a/lib.rs, b/lib.rs +1")
+        Some("a/lib.rs, b/lib.rs and 1 more")
     );
+    let fd = session.turn.as_ref().unwrap().files_display().unwrap();
+    assert!(!fd.editing);
+    assert_eq!((fd.added, fd.removed), (5, 1));
     session.end_turn(None);
     session.begin_turn(Instant::now());
     assert_eq!(session.turn.as_ref().unwrap().edited_summary(), None);
+}
+
+#[test]
+fn user_shell_context_item_restores_as_shell_block() {
+    let text = chicken_core::engine::format_user_shell_item(
+        r#"echo "hi""#,
+        "hi\n",
+        Some(0),
+        false,
+    );
+    let s = restore(json!([
+        {"kind": "user", "source": "context", "text": text},
+    ]));
+    assert_eq!(labels(&s), [r#"!: echo "hi" (exit Some(0))"#]);
+    match &s.items[0].block {
+        Block::Shell { command, output, exit_code, running, interrupted } => {
+            assert_eq!(command, r#"echo "hi""#);
+            assert_eq!(output, "hi");
+            assert_eq!(*exit_code, Some(0));
+            assert!(!running);
+            assert!(!interrupted);
+        }
+        other => panic!("expected Block::Shell, got {other:?}"),
+    }
 }
 
 #[test]
@@ -885,4 +940,215 @@ fn speed_weights_timed_responses_and_ignores_untimed_ones() {
     let avg = s.speed.average_rate().unwrap();
     assert!((avg - 605.0 / 12.5).abs() < 1e-9, "{avg}");
     assert_eq!(s.speed.median_first_output_ms(), Some(1200));
+}
+
+#[test]
+fn cumulative_usage_prices_each_request_and_includes_compactions_and_subagents() {
+    use chicken_core::types::{AgentEvent, TokenUsage};
+    let t0 = Instant::now();
+    let mut root = Session::new();
+
+    // 1. Main call on gpt-6.3-astra (normal): 1M fresh input -> $2.50.
+    root.apply_at(
+        &AgentEvent::UsageUpdated {
+            usage: chicken_core::types::TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                first_output_ms: 500,
+                generation_ms: 1_000,
+                ..Default::default()
+            },
+            model: Some("gpt-6.3-astra".into()),
+            fast: Some(false),
+            cache_drop_warning: None,
+        },
+        t0,
+    );
+
+    // 2. Main compaction on gpt-6.3-astra (fast 2x): 1M cached input -> $0.25 * 2 = $0.50.
+    // Must not overwrite context meter (`root.usage`) or `root.speed`.
+    root.apply_at(
+        &AgentEvent::CompactionUsage {
+            usage: TokenUsage {
+                input_tokens: 1_000_000,
+                cached_input_tokens: 1_000_000,
+                output_tokens: 0,
+                first_output_ms: 9_999,
+                generation_ms: 10_000,
+                ..Default::default()
+            },
+            model: "gpt-6.3-astra".into(),
+            fast: true,
+        },
+        t0,
+    );
+    assert_eq!(root.usage.as_ref().unwrap().input_tokens, 1_000_000);
+    assert_eq!(root.speed.median_first_output_ms(), Some(500));
+
+    // 3. Main switches to gpt-5-mini (normal) after compaction: 1M fresh input -> $0.25.
+    root.apply_at(
+        &AgentEvent::Compacted {
+            new_session_id: "s2".into(),
+            prev_transcript_path: "/tmp/s1".into(),
+            waited_ms: 0,
+            tokens_before: 200_000,
+            tokens_after: 10_000,
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::UsageUpdated {
+            usage: chicken_core::types::TokenUsage {
+                input_tokens: 1_000_000,
+                ..Default::default()
+            },
+            model: Some("gpt-5-mini".into()),
+            fast: Some(false),
+            cache_drop_warning: None,
+        },
+        t0,
+    );
+
+    // 4. Subagent runs a turn on gpt-5-mini (fast 2x: $0.50) and compacts on gpt-6.3-astra ($0.25),
+    // then closes — all its usage & cost must fold into root.
+    root.apply_at(
+        &AgentEvent::SubagentSpawned {
+            activity_id: "a1".into(),
+            session_id: "c1".into(),
+            prompt: "work".into(),
+            name: "agent-1".into(),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::Subagent {
+            activity_id: "a1".into(),
+            event: Box::new(AgentEvent::UsageUpdated {
+                usage: TokenUsage {
+                    input_tokens: 1_000_000,
+                    ..Default::default()
+                },
+                model: Some("gpt-5-mini".into()),
+                fast: Some(true),
+                cache_drop_warning: None,
+            }),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::Subagent {
+            activity_id: "a1".into(),
+            event: Box::new(AgentEvent::CompactionUsage {
+                usage: TokenUsage {
+                    input_tokens: 1_000_000,
+                    cached_input_tokens: 1_000_000,
+                    ..Default::default()
+                },
+                model: "gpt-6.3-astra".into(),
+                fast: false,
+            }),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::SubagentClosed {
+            activity_id: "a1".into(),
+        },
+        t0,
+    );
+
+    let summary = root.session_usage();
+    assert_eq!(summary.calls, 5);
+    assert_eq!(summary.usage.input_tokens, 5_000_000);
+    assert_eq!(summary.usage.cached_input_tokens, 2_000_000);
+    // $2.50 + $0.50 + $0.25 + $0.50 + $0.25 = $4.00
+    assert!((summary.cost_usd - 4.00).abs() < 1e-6, "got {}", summary.cost_usd);
+}
+
+#[test]
+fn subagent_message_during_streaming_prose_does_not_duplicate_or_split_text() {
+    use chicken_core::types::AgentEvent;
+    let t0 = Instant::now();
+    let mut root = Session::new();
+    root.apply_at(&AgentEvent::TurnStarted { turn_id: 1 }, t0);
+    root.apply_at(
+        &AgentEvent::SubagentSpawned {
+            activity_id: "a1".into(),
+            session_id: "c1".into(),
+            prompt: "task".into(),
+            name: "agent-7".into(),
+        },
+        t0,
+    );
+
+    // Main streams prose across two chunks; a subagent message + TurnFinished arrive mid-stream
+    // before main's TextDone.
+    root.apply_at(
+        &AgentEvent::TextDelta {
+            phase: Some("commentary".into()),
+            delta: "The four changes are in. ".into(),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::Subagent {
+            activity_id: "a1".into(),
+            event: Box::new(AgentEvent::MessageSent {
+                to: "parent".into(),
+                text: "Task 2 complete.".into(),
+            }),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::TextDelta {
+            phase: Some("commentary".into()),
+            delta: "All tests pass.".into(),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::Subagent {
+            activity_id: "a1".into(),
+            event: Box::new(AgentEvent::TurnFinished {
+                elapsed_ms: 1500,
+                summary: String::new(),
+                cancelled: false,
+            }),
+        },
+        t0,
+    );
+    root.apply_at(
+        &AgentEvent::TextDone {
+            phase: Some("commentary".into()),
+            full: "The four changes are in. All tests pass.".into(),
+        },
+        t0,
+    );
+
+    let assistant_blocks: Vec<&str> = root
+        .items
+        .iter()
+        .filter_map(|it| match &it.block {
+            Block::Assistant(text, _) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_blocks,
+        vec!["The four changes are in. All tests pass."],
+        "streamed prose must neither split nor duplicate on TextDone: {:?}",
+        labels(&root)
+    );
+    // Deferred subagent message and finish status must flush right after the prose finishes.
+    assert!(
+        root.items.iter().any(|it| matches!(&it.block, Block::Message { peer, outgoing: false, text } if peer == "agent-7" && text == "Task 2 complete.")),
+        "missing deferred subagent message: {:?}",
+        labels(&root)
+    );
+    assert!(
+        root.items.iter().any(|it| matches!(&it.block, Block::Status { text, failed: false, .. } if text == "agent-7 finished")),
+        "missing deferred subagent finish status: {:?}",
+        labels(&root)
+    );
 }

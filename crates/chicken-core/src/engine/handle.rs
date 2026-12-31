@@ -6,8 +6,7 @@ use crate::loops::LoopSnapshot;
 use crate::repl::CodeRepl;
 use crate::security::FenceMode;
 use crate::types::{
-    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionResponse, ReasoningEffort,
-    ReasoningSummaryMode, UserSource,
+    AgentEvent, AudioAttachment, HistoryItem, ImageAttachment, QuestionResponse, UserSource,
 };
 use crate::wire::{ModelClient, RequestConfig, WireEvent};
 use std::sync::atomic::Ordering;
@@ -94,6 +93,33 @@ impl EngineHandle {
         self.shared.pending_questions.lock().unwrap().clear();
     }
 
+    /// Interrupt the current turn, or record a sticky cancel if the turn hasn't entered
+    /// `run_turn_core` yet (used when Esc cancels a freshly spawned foreground subagent).
+    pub(super) fn cancel_sticky(&self) {
+        let mut input = self.shared.input.lock().unwrap();
+        if input.running {
+            self.shared.cancel_tx.send_replace(true);
+            self.repl.interrupt();
+        } else {
+            input.pending_cancel = true;
+        }
+        drop(input);
+        self.shared.pending_questions.lock().unwrap().clear();
+    }
+
+    /// Permanently prevent any new turn from starting on this engine and interrupt any in-flight
+    /// turn. Locking `input` synchronizes with `run_turn_media`'s start check.
+    pub(super) fn mark_closed_and_cancel(&self) {
+        let input = self.shared.input.lock().unwrap();
+        self.shared.closed.store(true, Ordering::SeqCst);
+        if input.running {
+            self.shared.cancel_tx.send_replace(true);
+            self.repl.interrupt();
+        }
+        drop(input);
+        self.shared.pending_questions.lock().unwrap().clear();
+    }
+
     /// Hard interrupt: also kill background jobs.
     pub async fn kill_background_jobs(&self) -> usize {
         self.broker.kill_all_jobs().await
@@ -121,16 +147,21 @@ impl EngineHandle {
     /// The subagent stays and can be messaged again.
     pub fn stop_agent(&self, activity_id: &str) -> bool {
         self.with_agent(activity_id, |a| {
-            if a.handle.is_running() {
+            let input = a.handle.shared.input.lock().unwrap();
+            if input.running {
                 a.stopped.store(true, Ordering::SeqCst);
-                a.handle.cancel();
+                a.handle.shared.cancel_tx.send_replace(true);
+                a.handle.repl.interrupt();
             }
+            drop(input);
+            a.handle.shared.pending_questions.lock().unwrap().clear();
         })
         .is_some()
     }
 
-    /// Stop a subagent for good: its running turn is cancelled and it can't be messaged again.
-    /// Its background jobs carry on and report to the parent.
+    /// Stop a subagent (and all of its nested descendants) for good: running turns are
+    /// cancelled, sessions are marked closed on disk (so `/resume` won't resurrect them), and
+    /// they can't be messaged again. Background jobs carry on and report to the parent.
     pub fn close_agent(&self, activity_id: &str) -> bool {
         let Some(owner) = self.agent_owner(activity_id) else {
             return false;
@@ -138,15 +169,69 @@ impl EngineHandle {
         let Some(a) = owner.agents.lock().unwrap().remove(activity_id) else {
             return false;
         };
+        // Mark `closed` BEFORE draining descendants so any in-flight grandchild spawn sees
+        // `closed == true` under the `agents` lock and aborts instead of creating an orphan.
+        a.handle.mark_closed_and_cancel();
+        a.handle.close_descendants_permanently();
+        crate::session::mark_session_closed(&owner.home, &a.handle.session_id());
         a.stopped.store(true, Ordering::SeqCst);
-        a.handle.cancel();
+        let _ = owner.events_tx.send(AgentEvent::SubagentClosed {
+            activity_id: activity_id.to_owned(),
+        });
         true
     }
 
-    /// Whether a subagent is in a turn right now (false when idle or unknown).
+    pub(super) fn close_descendants_permanently(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let children: Vec<(String, AgentEntry)> =
+            self.shared.agents.lock().unwrap().drain().collect();
+        for (aid, child) in children {
+            child.handle.mark_closed_and_cancel();
+            child.handle.close_descendants_permanently();
+            crate::session::mark_session_closed(&self.shared.home, &child.handle.session_id());
+            child.stopped.store(true, Ordering::SeqCst);
+            let _ = self
+                .shared
+                .events_tx
+                .send(AgentEvent::SubagentClosed { activity_id: aid });
+        }
+    }
+
+    /// Cleanly stop all live subagent actors on app exit or thread switch WITHOUT marking them
+    /// closed on disk, so `/resume` re-attaches them intact.
+    pub fn detach_agents(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let children: Vec<AgentEntry> = self
+            .shared
+            .agents
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, a)| a)
+            .collect();
+        for child in children {
+            child.handle.mark_closed_and_cancel();
+            child.handle.detach_agents();
+            child.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Live telemetry snapshot for parent `agents()` observability.
+    pub(super) fn live_stats(&self) -> (u64, u64, u64, Option<String>, std::time::Instant) {
+        let tokens = self.shared.context_tokens.load(Ordering::SeqCst);
+        let window = self.shared.model.lock().unwrap().context_window;
+        let steps = self.shared.steps.load(Ordering::SeqCst);
+        let doing = self.shared.current_activity.lock().unwrap().clone();
+        let last_at = *self.shared.last_activity_at.lock().unwrap();
+        (tokens, window, steps, doing, last_at)
+    }
+
+    /// Whether a subagent is in a turn (or waking up for one) right now.
     pub fn agent_running(&self, activity_id: &str) -> bool {
-        self.with_agent(activity_id, |a| a.handle.is_running())
-            .unwrap_or(false)
+        self.with_agent(activity_id, |a| {
+            a.active.load(Ordering::SeqCst) || a.handle.is_running()
+        })
+        .unwrap_or(false)
     }
 
     fn with_agent<T>(&self, id: &str, f: impl FnOnce(&mut AgentEntry) -> T) -> Option<T> {
@@ -289,8 +374,8 @@ impl EngineHandle {
     }
 
     /// Ask an ephemeral side question (`/btw`) against the thread's committed KV-cached history
-    /// without touching `engine.history`, `events.jsonl`, or any running turn. Runs with no tools
-    /// and low effort for a fast, concise reply; cancel via the returned `watch::Sender<bool>`.
+    /// without touching `engine.history`, `events.jsonl`, or any running turn. Uses `tool_choice:
+    /// "none"` with the thread's tools and current effort; cancel via the returned `watch::Sender<bool>`.
     pub fn ask_btw(
         &self,
         question: String,
@@ -301,22 +386,24 @@ impl EngineHandle {
         let model = self.model();
         let settings = self.settings();
         let session_id = self.session_id();
-        let mut history = self.shared.history_snapshot.lock().unwrap().clone();
+        let mut history = self.shared.snapshot_for_model(&model.slug);
         history.push(HistoryItem::notice(
             UserSource::Human,
             format!(
-                "[Quick side question (/btw) — not added to the main thread; no tools available. \
-Answer concisely and directly.]\n\n{}",
+                "[Side question (/btw): not added to the main thread; no tools available.]\n\n{}",
                 question.trim()
             ),
         ));
         let cfg = RequestConfig {
             model: model.slug.clone(),
-            effort: model.clamp_effort(ReasoningEffort::Low),
-            summary_mode: ReasoningSummaryMode::Off,
+            effort: settings.effort,
+            summary_mode: settings.summary_mode,
             fast_tier: settings.fast,
             session_id,
-            tools: Vec::new(),
+            // Pass the exact tool definitions with `tool_choice: "none"` so the KV cache prefix
+            // matches the main thread while disallowing tool calls.
+            tools: crate::profile::tool_definitions(self.shared.has_mcp),
+            tool_choice: Some("none".into()),
         };
         tokio::spawn(async move {
             let (wtx, mut wrx) = mpsc::unbounded_channel::<WireEvent>();

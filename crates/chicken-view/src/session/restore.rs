@@ -1,7 +1,7 @@
 //! Rebuilding a visible [`Session`] timeline from persisted `HistoryItem`s on `/resume`.
 use super::{
-    fence_divider, question_block, step_at, Block, QuestionEntry, QuestionOutcome, Session, Tone,
-    Voice,
+    AgentView, Block, QuestionEntry, QuestionOutcome, Session, Tone, Voice, fence_divider,
+    question_block, step_at,
 };
 use crate::activity::{self, StepKind};
 use crate::format::{clean, one_line};
@@ -26,6 +26,17 @@ fn restored_input(source: UserSource, text: &str) -> Option<Block> {
         UserSource::Context if text.starts_with("<agent>\n") => None,
         UserSource::Context if text == YOLO_ENABLED_NOTICE => Some(fence_divider(true)),
         UserSource::Context if text == YOLO_DISABLED_NOTICE => Some(fence_divider(false)),
+        UserSource::Context if text.starts_with(chicken_core::engine::USER_SHELL_TAG) => {
+            let (command, output, exit_code, interrupted) =
+                chicken_core::engine::parse_user_shell_item(text)?;
+            Some(Block::Shell {
+                command: clean(&command),
+                output,
+                exit_code,
+                running: false,
+                interrupted,
+            })
+        }
         UserSource::Context | UserSource::Legacy => {
             let Some(path) = previous_transcript(text) else {
                 return Some(Block::User(clean(text)));
@@ -130,11 +141,11 @@ impl Session {
                     let step = step_at(&mut self.items, at);
                     let (header, body) = output.split_once('\n').unwrap_or((output, ""));
                     if step.command.is_some() {
-                        // The engine prefixes foreground shell output with `exit N · 0.1s`.
+                        // The engine prefixes foreground shell output with `exit N · 0.1s` (and ` · #id`).
                         // A missing result or a background notification isn't a passing check.
-                        let (status, dur_str) = header
-                            .split_once(" · ")
-                            .map_or((header, None), |(s, d)| (s, Some(d)));
+                        let mut parts = header.split(" · ");
+                        let status = parts.next().unwrap_or(header);
+                        let dur_str = parts.next();
                         if let Some(ms) = dur_str.and_then(parse_restored_duration_ms) {
                             step.restored_run_ms = Some(ms);
                         }
@@ -173,6 +184,27 @@ impl Session {
         self.promote_final_answer();
         self.rev += 1;
         images
+    }
+
+    /// Seed the subagent dock/tree with non-closed subagents re-attached during `/resume`.
+    pub fn restore_subagents(&mut self, children: &[chicken_core::engine::RestoredSubagent]) {
+        for c in children {
+            let mut view = AgentView::new(&c.activity_id, &c.task);
+            view.session_id = Some(c.session_id.clone());
+            view.name = c.name.clone();
+            view.session.restore(&c.history);
+            if c.tokens > 0 {
+                view.session.usage = Some(chicken_core::types::TokenUsage {
+                    input_tokens: c.tokens,
+                    ..Default::default()
+                });
+            }
+            view.session.restore_subagents(&c.children);
+            self.agents.insert(c.activity_id.clone(), view);
+        }
+        if !children.is_empty() {
+            self.rev += 1;
+        }
     }
 }
 

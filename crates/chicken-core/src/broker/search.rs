@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    pub hidden: Option<bool>,
+    pub no_ignore: bool,
+    pub limit: Option<usize>,
+    pub max_line_chars: Option<usize>,
+}
+
 impl ToolBroker {
     fn search(
         &self,
@@ -39,10 +47,11 @@ impl ToolBroker {
         &self,
         pattern: &str,
         root: Option<&str>,
+        opts: SearchOptions,
         from_code_mode: bool,
     ) -> Result<Vec<String>> {
         let (activity, search) = self.search(pattern, root, from_code_mode);
-        let res = tokio::task::spawn_blocking(move || search.glob()).await?;
+        let res = tokio::task::spawn_blocking(move || search.glob(&opts)).await?;
         match &res {
             Ok(list) => activity.finish(
                 format!("Found {} files matching `{pattern}`", list.len()),
@@ -59,12 +68,12 @@ impl ToolBroker {
         pattern: &str,
         path: Option<&str>,
         glob_pat: Option<&str>,
-        limit: usize,
+        opts: SearchOptions,
         from_code_mode: bool,
     ) -> Result<Vec<Value>> {
         let (activity, search) = self.search(pattern, path, from_code_mode);
         let glob = glob_pat.map(str::to_owned);
-        let res = tokio::task::spawn_blocking(move || search.grep(glob.as_deref(), limit)).await?;
+        let res = tokio::task::spawn_blocking(move || search.grep(glob.as_deref(), &opts)).await?;
         match &res {
             Ok(hits) => activity.finish(
                 format!("Found {} matches for `{pattern}`", hits.len()),
@@ -100,6 +109,7 @@ impl Search {
         &self,
         glob: Option<&str>,
         hidden: bool,
+        no_ignore: bool,
         done: impl Fn() -> bool + Sync,
         visitor: impl Fn() -> F,
     ) -> Result<()>
@@ -115,8 +125,16 @@ impl Search {
         let cwd_canon = security::resolve_canonical(&self.cwd);
         let protected =
             security::ProtectedMatcher::for_root(&base, &self.chicken_home, self.fence);
-        WalkBuilder::new(&base)
-            .hidden(!hidden)
+        let mut builder = WalkBuilder::new(&base);
+        builder.hidden(!hidden);
+        if no_ignore {
+            builder
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false)
+                .ignore(false);
+        }
+        builder
             .build_parallel()
             .run(|| {
                 let (matcher, protected, done, base, cwd_canon) =
@@ -151,16 +169,18 @@ impl Search {
         Ok(())
     }
 
-    fn glob(&self) -> Result<Vec<String>> {
-        const MAX_HITS: usize = 5000;
+    fn glob(&self, opts: &SearchOptions) -> Result<Vec<String>> {
+        let max_hits = opts.limit.unwrap_or(5000).max(1);
         self.check_root()?;
-        let hidden = self.pattern.starts_with('.') || self.pattern.contains("/.");
+        let hidden = opts
+            .hidden
+            .unwrap_or_else(|| self.pattern.starts_with('.') || self.pattern.contains("/."));
         let found = std::sync::Mutex::new(Vec::new());
         let count = AtomicUsize::new(0);
-        let done = || count.load(Ordering::Relaxed) >= MAX_HITS;
-        self.walk(Some(&self.pattern), hidden, done, || {
+        let done = || count.load(Ordering::Relaxed) >= max_hits;
+        self.walk(Some(&self.pattern), hidden, opts.no_ignore, done, || {
             |_, rel| {
-                if count.fetch_add(1, Ordering::Relaxed) >= MAX_HITS {
+                if count.fetch_add(1, Ordering::Relaxed) >= max_hits {
                     return WalkState::Quit;
                 }
                 found.lock().unwrap().push(rel);
@@ -172,19 +192,22 @@ impl Search {
         Ok(out)
     }
 
-    fn grep(&self, glob: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+    fn grep(&self, glob: Option<&str>, opts: &SearchOptions) -> Result<Vec<Value>> {
         use grep_regex::RegexMatcher;
         use grep_searcher::sinks::UTF8;
         use grep_searcher::{BinaryDetection, SearcherBuilder};
 
         self.check_root()?;
+        let limit = opts.limit.unwrap_or(500).max(1);
+        let max_line = opts.max_line_chars.unwrap_or(300).max(40);
+        let hidden = opts.hidden.unwrap_or(false);
         let re = RegexBuilder::new(&self.pattern).build()?;
         let matcher = RegexMatcher::new(&self.pattern)?;
         let hits = std::sync::Mutex::new(Vec::new());
         let count = AtomicUsize::new(0);
         let quit = AtomicBool::new(false);
         let done = || quit.load(Ordering::Relaxed);
-        self.walk(glob, false, done, || {
+        self.walk(glob, hidden, opts.no_ignore, done, || {
             let (matcher, re, hits, quit, count) = (&matcher, &re, &hits, &quit, &count);
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(b'\x00'))
@@ -201,9 +224,9 @@ impl Search {
                         }
                         let trimmed = line.trim_end_matches(['\r', '\n']);
                         let snippet = if let Some(m) = re.find(trimmed) {
-                            snippet_around_match(trimmed, m.start(), m.end(), 300)
+                            snippet_around_match(trimmed, m.start(), m.end(), max_line)
                         } else {
-                            trimmed.chars().take(300).collect()
+                            trimmed.chars().take(max_line).collect()
                         };
                         file_hits.push(json!({ "file": rel, "line": line_num, "text": snippet }));
                         if count.fetch_add(1, Ordering::Relaxed) + 1 >= limit {

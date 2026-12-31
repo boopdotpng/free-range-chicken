@@ -119,7 +119,7 @@ class Terminal:
         self.until(b'Thirteen')  # scripted final response at ~30 words/s
         self.until(FRAME)
         self.phase('streaming prose', 1.4)
-        self.until(b'\x1b]9;4;0;\x07')  # progress hidden
+        self.until(b'\x1b]9;4;0\x07')  # progress hidden
 
     def stream_latency(self):
         proc = psutil.Process(self.pid)
@@ -134,7 +134,7 @@ class Terminal:
         while not done:
             self.read(deadline)
             received = time_ns()
-            done = b'\x1b]9;4;0;\x07' in self.pending
+            done = b'\x1b]9;4;0\x07' in self.pending
             while FRAME in self.pending:
                 frame, self.pending = self.pending.split(FRAME, 1)
                 frames.append((received, re.sub(rb'\x1b\[[0-9;:]*m', b'', frame)))

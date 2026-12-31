@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
                    Three of these sets plus one extra ball: what is the total cost? Reply with just the number.", vec![]),
     ];
     let model = CodexModel::new(reqwest::Client::new());
-    for effort in [ReasoningEffort::Max, ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+    for effort in ReasoningEffort::API_LEVELS {
         let cfg = support::config(effort);
         let (tx, text) = support::text_stream(false);
         let (_c, cancel) = watch::channel(false);

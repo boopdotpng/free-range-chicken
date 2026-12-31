@@ -33,6 +33,13 @@ impl App {
                     return Next::Send(raw);
                 }
             }
+            Action::RunShell(cmd) => {
+                self.pane().transcript.scroll = 0;
+                if self.active_agent.is_none() && !self.root().is_running() {
+                    return Next::Shell(cmd);
+                }
+                self.show_toast("Wait for the current turn to finish before running !");
+            }
             Action::RestoreSteers if self.active_agent.is_some() => {}
             Action::RestoreSteers => self.restore_steers(true),
             Action::EditDraft => {
@@ -95,7 +102,18 @@ impl App {
                     self.select_main();
                 }
             }
+            Action::FocusJobs => {
+                if !matches!(self.focus(), Focus::Composer | Focus::Dock | Focus::Jobs) {
+                    return Next::Stay;
+                }
+                self.dock.unfocus();
+                self.jobs_focused = !self.root_session.jobs.is_empty();
+            }
+            Action::UnfocusJobs => {
+                self.jobs_focused = false;
+            }
             Action::OpenJob(id) => {
+                self.jobs_focused = false;
                 let jobs = &self.root_session.jobs;
                 if !jobs.is_empty() {
                     let overlay = Box::new(JobLog::for_id(jobs, id.as_deref()));
@@ -103,6 +121,7 @@ impl App {
                 }
             }
             Action::KillJobs => {
+                self.jobs_focused = false;
                 self.set_overlay(None);
                 self.stop_jobs();
             }
@@ -116,6 +135,30 @@ impl App {
             | Action::OpenThread(_)) => return self.agent_action(a),
         }
         Next::Stay
+    }
+
+    /// Apply a coalesced scroll delta at terminal `row`, marking `dirty` only if anything moved
+    /// or a selection was cleared.
+    pub(super) fn scroll_delta(&mut self, row: u16, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let had_selection = self.selection.take().is_some();
+        let handled = match self.overlay.as_mut() {
+            Some(o) => o.scroll(delta),
+            None => self.questions.front_mut().is_some_and(|q| q.scroll_at(row, delta)),
+        };
+        let scrolled = if handled {
+            true
+        } else {
+            self.pane().transcript.scroll_by(delta)
+        };
+        if scrolled {
+            self.last_scroll = Some(Instant::now());
+            self.dirty = true;
+        } else if had_selection {
+            self.dirty = true;
+        }
     }
 
     pub(super) fn input(&mut self, event: Event) -> Next {
@@ -137,20 +180,12 @@ impl App {
             Event::Mouse(m) => {
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        self.selection = None;
                         let delta = if m.kind == MouseEventKind::ScrollUp {
                             WHEEL_ROWS
                         } else {
                             -WHEEL_ROWS
                         };
-                        let handled = match self.overlay.as_mut() {
-                            Some(o) => o.scroll(delta),
-                            None => self.questions.front_mut().is_some_and(|q| q.scroll_at(m.row, delta)),
-                        };
-                        if !handled {
-                            self.pane().transcript.scroll_by(delta);
-                        }
-                        self.dirty = true;
+                        self.scroll_delta(m.row, delta);
                         return Next::Stay;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -231,6 +266,12 @@ impl App {
                             }
                         }
                         if self.bottom_row == Some(m.row) {
+                            if let Some((x0, x1)) = self.pane_ref().footer.agents_cols
+                                && m.column >= x0
+                                && m.column < x1
+                            {
+                                return self.act(Action::FocusDock);
+                            }
                             if let Some((x0, x1)) = self.pane_ref().footer.hit_cols
                                 && m.column >= x0
                                 && m.column < x1
@@ -244,14 +285,21 @@ impl App {
                                 self.set_overlay(Some(Box::new(StatsPanel)));
                                 return Next::Stay;
                             }
-                            if self.pane().transcript.scroll > 0 {
+                            if let Some(cols) = &self.pane().status.jobs_cols
+                                && cols.contains(&m.column)
+                            {
+                                return self.act(Action::OpenJob(None));
+                            }
+                            if let Some(cols) = &self.pane().status.scroll_cols
+                                && cols.contains(&m.column)
+                                && self.pane().transcript.scroll > 0
+                            {
                                 self.pane().transcript.scroll = 0;
                                 return Next::Stay;
                             }
-                            if !self.root_session.jobs.is_empty() {
-                                return self.act(Action::OpenJob(None));
-                            }
-                            if !self.root_session.all_agents().is_empty() {
+                            if let Some(cols) = &self.pane().status.agents_cols
+                                && cols.contains(&m.column)
+                            {
                                 return self.act(Action::FocusDock);
                             }
                             return Next::Stay;
@@ -260,7 +308,7 @@ impl App {
                             let id = id.to_owned();
                             return self.agent_action(Action::OpenAgent(id));
                         }
-                        if let Some(id) = self.pane().transcript.job_at(m.row) {
+                        if let Some(id) = self.pane().transcript.job_at(m.column, m.row) {
                             let id = id.to_owned();
                             return self.act(Action::OpenJob(Some(id)));
                         }
@@ -276,6 +324,30 @@ impl App {
                             self.gallery.request(&path, None);
                             self.set_overlay(Some(Box::new(ExpandedImage { label, path })));
                             return Next::Stay;
+                        }
+                        if let Some(target) = self
+                            .pane()
+                            .transcript
+                            .link_at(m.column, m.row)
+                            .cloned()
+                        {
+                            let is_zed = matches!(
+                                &target,
+                                crate::links::OpenTarget::ZedLocal { .. }
+                            ) || matches!(
+                                &target,
+                                crate::links::OpenTarget::ExternalUrl(u) if u.starts_with("zed://")
+                            );
+                            std::thread::spawn(move || {
+                                let _ = crate::links::open(&target);
+                            });
+                            if is_zed {
+                                self.show_toast("Opening in Zed…");
+                            }
+                            return Next::Stay;
+                        }
+                        if self.pane().transcript.is_expand_row(m.row) {
+                            return self.act(Action::ToggleDetails);
                         }
                         return Next::Stay;
                     }
@@ -351,6 +423,7 @@ impl App {
         let outcome = self.route(&key);
         if was_empty
             && !self.pane_ref().composer.model.draft.text.is_empty()
+            && !self.pane_ref().composer.shell_mode
             && self.active_agent.is_none()
             && !self.root_session.is_running()
         {
@@ -383,7 +456,7 @@ impl App {
     /// Overlay first, then the focused composer.
     pub(super) fn route(&mut self, key: &KeyEvent) -> Outcome {
         let model = self.handle.model();
-        let Focused { mut cx, overlay, question, dock, menu, composer, .. } =
+        let Focused { mut cx, overlay, question, status, dock, menu, composer, .. } =
             self.components(Instant::now(), &model);
         cx.screen_height = cx.screen_height.max(1);
         if let Some(o) = overlay {
@@ -391,6 +464,9 @@ impl App {
         }
         if let Some(q) = question {
             return q.key(key, &cx);
+        }
+        if cx.jobs_focused {
+            return status.key(key, &cx);
         }
         if dock.focused {
             return dock.key(key, &cx);
@@ -434,8 +510,18 @@ impl App {
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => self.step_effort(1),
             KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => self.step_effort(-1),
-            KeyCode::PageUp => self.pane().transcript.scroll_by(PAGE),
-            KeyCode::PageDown => self.pane().transcript.scroll_by(-PAGE),
+            KeyCode::PageUp => {
+                let page = ((self.screen_height as i32) / 2).max(PAGE);
+                if self.pane().transcript.scroll_by(page) {
+                    self.last_scroll = Some(Instant::now());
+                }
+            }
+            KeyCode::PageDown => {
+                let page = ((self.screen_height as i32) / 2).max(PAGE);
+                if self.pane().transcript.scroll_by(-page) {
+                    self.last_scroll = Some(Instant::now());
+                }
+            }
             _ => {}
         }
         Next::Stay

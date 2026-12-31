@@ -67,6 +67,10 @@ pub struct Cx<'a> {
     pub details: bool,
     /// `--yolo` / `/yolo`: local sandbox and internet fence disabled.
     pub yolo: bool,
+    /// The focused composer is in `!` shell mode.
+    pub shell_mode: bool,
+    /// Keyboard focus is currently on the background commands bar below the composer.
+    pub jobs_focused: bool,
     /// Keyboard focus is currently in the subagent dock below the composer.
     pub dock_focused: bool,
     pub quit_armed: Option<char>,
@@ -84,8 +88,8 @@ pub struct Cx<'a> {
     pub mouse: bool,
     /// The main thread's session (subagents at every depth hang off it).
     pub root: &'a Session,
-    /// Session workspace diffstat `(added, removed)` for the footer (git-tracked or structured).
-    pub diffstat: Option<(usize, usize)>,
+    /// Working directory of this thread (used to resolve clickable relative file links).
+    pub cwd: &'a std::path::Path,
     /// The subagent the focused pane shows, if it is an agent view.
     pub agent: Option<&'a AgentView>,
 }
@@ -97,6 +101,8 @@ pub struct Link {
     pub y: u16,
     pub text: String,
     pub url: String,
+    pub fg: Option<ratatui::style::Color>,
+    pub underlined: bool,
 }
 
 /// A protocol image (Kitty/iTerm2) to place over a cell rectangle after the frame is drawn.
@@ -134,6 +140,8 @@ impl<'a> Canvas<'a> {
 pub enum Action {
     /// Enter in the composer: the raw draft (chip markers intact). Alt+Enter sets `later`.
     Submit { raw: String, later: bool },
+    /// Enter in `!` shell mode: run this shell command locally and add its output to history.
+    RunShell(String),
     /// Up on the first row: pull queued steers back into the draft.
     RestoreSteers,
     /// Ctrl+G: edit the draft in Vim.
@@ -149,6 +157,10 @@ pub enum Action {
     ToggleRecording,
     /// Ctrl+O on an audio chip: play it back.
     PlayAudio(PathBuf),
+    /// Down at bottom of composer (or Up from top of dock): focus the background commands bar.
+    FocusJobs,
+    /// Esc / Up from background commands bar: return keyboard focus to the composer.
+    UnfocusJobs,
     /// Ctrl+T (or `/agents`) or Down at bottom of composer: focus the subagent dock below the prompt.
     FocusDock,
     /// Esc / Up from top of dock: return keyboard focus to the composer.
@@ -236,6 +248,8 @@ pub(crate) fn with_test_cx<R>(session: &Session, run: impl FnOnce(&mut Cx) -> R)
         graphics: Graphics::Halfblocks,
         details: false,
         yolo: false,
+        shell_mode: false,
+        jobs_focused: false,
         dock_focused: false,
         quit_armed: None,
         quit_confirm: None,
@@ -246,7 +260,7 @@ pub(crate) fn with_test_cx<R>(session: &Session, run: impl FnOnce(&mut Cx) -> R)
         scrolled: false,
         mouse: true,
         root: session,
-        diffstat: None,
+        cwd: std::path::Path::new("/tmp"),
         agent: None,
     };
     run(&mut cx)

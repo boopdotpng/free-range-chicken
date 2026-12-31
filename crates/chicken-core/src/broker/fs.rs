@@ -1,17 +1,24 @@
 //! Filesystem tools: `read`, `write`, `edit` (patch), `show_image`, and path helpers.
 use super::{ToolBroker, truncate_preview};
 use crate::patch::{FileDelta, apply_patch_serialized, lock_paths, patch_paths};
+use crate::profile;
+use crate::runs::render_numbered_diff;
 use crate::security;
 use crate::types::{ActivityCategory, AgentEvent, ImageAttachment};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+
+/// Files at or below this line count always return full content on change instead of a diff.
+const DIFF_MIN_LINES: usize = 40;
+/// Only return an incremental diff if it is strictly smaller than this fraction of the full output.
+const DIFF_MAX_PERCENT: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct ReadResult {
@@ -20,12 +27,13 @@ pub struct ReadResult {
     pub was_duplicate: bool,
 }
 
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ReadCacheKey {
-    path: PathBuf,
+#[derive(Debug, Clone)]
+pub(super) struct ReadSnapshot {
+    sha256: [u8; 32],
+    lines: Vec<String>,
     start: usize,
     end: usize,
+    total: usize,
 }
 
 
@@ -49,7 +57,7 @@ impl ToolBroker {
         );
 
         let res = self
-            .read_file_inner(&abs, &display, start_line, end_line, raw, force)
+            .read_file_inner(&abs, &display, start_line, end_line, raw, force, from_code_mode)
             .await;
 
         match &res {
@@ -77,6 +85,7 @@ impl ToolBroker {
         end_line: Option<usize>,
         raw: bool,
         force: bool,
+        from_code_mode: bool,
     ) -> Result<ReadResult> {
         security::check_path(abs, &self.chicken_home, self.fence_mode())?;
         let meta = fs::metadata(abs).with_context(|| format!("cannot stat '{}'", display))?;
@@ -149,6 +158,8 @@ impl ToolBroker {
         let mut buf = String::new();
         let mut total = 0usize;
         let mut body = String::new();
+        let mut slice_lines: Vec<String> = Vec::new();
+        let mut hasher = Sha256::new();
         loop {
             buf.clear();
             let n = reader
@@ -163,8 +174,12 @@ impl ToolBroker {
                     body.push_str(&buf);
                 } else {
                     use std::fmt::Write;
+                    // Hash exact raw bytes (preserving CRLF vs LF and final-newline state)
+                    // before trimming for display so newline changes never report "unchanged".
+                    hasher.update(buf.as_bytes());
                     let trimmed = buf.strip_suffix('\n').unwrap_or(&buf);
                     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    slice_lines.push(trimmed.to_owned());
                     writeln!(body, "{total:>5}| {trimmed}").unwrap();
                 }
             }
@@ -177,38 +192,93 @@ impl ToolBroker {
             });
         }
         let e = want_end.min(total);
-        // Repeat reads are the model's call; they are only counted, for local diagnostics.
-        let was_duplicate = if force {
-            false
-        } else {
-            let path = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-            let key = ReadCacheKey {
-                path,
-                start: s,
-                end: e,
-            };
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            self.read_cache.lock().await.insert(key, mtime) == Some(mtime)
-        };
-        if was_duplicate {
-            self.duplicate_reads_this_turn
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        body.insert_str(
-            0,
-            &format!("=== {display} (lines {s}-{e} of {total}) ===\n"),
-        );
-        if e < total {
-            body.push_str(&format!(
-                "[{} more lines; read again with start_line {} to continue]\n",
+        let sha256: [u8; 32] = hasher.finalize().into();
+        let header = format!("=== {display} (lines {s}-{e} of {total}) ===\n");
+        let footer = if e < total {
+            format!(
+                "[{} more lines remaining; next line is {}]\n",
                 total - e,
                 e + 1
-            ));
+            )
+        } else {
+            String::new()
+        };
+        let full_len = header.len() + body.len() + footer.len();
+        let will_be_clipped = full_len > profile::TOOL_OUTPUT_MAX_BYTES;
+        let canon = security::resolve_canonical(abs);
+
+        // Never read or populate the direct-read cache from JS `code` calls: values read into
+        // JS variables don't enter model context unless explicitly returned/logged.
+        if !force && !from_code_mode {
+            let prev = self.read_cache.lock().await.get(&canon).cloned();
+            if let Some(prev) = prev {
+                if prev.start == s && prev.end == e && prev.total == total && prev.sha256 == sha256 {
+                    self.duplicate_reads_this_turn
+                        .fetch_add(1, Ordering::SeqCst);
+                    return Ok(ReadResult {
+                        text: format!(
+                            "=== {display} (lines {s}-{e} of {total}) — unchanged since earlier read (full: true returns full content) ===\n"
+                        ),
+                        image: None,
+                        was_duplicate: true,
+                    });
+                }
+                let same_window = prev.start == s
+                    && ((prev.end == prev.total && e == total) || prev.end == e);
+                if same_window && total > DIFF_MIN_LINES && !will_be_clipped {
+                    let (diff_body, added, removed) =
+                        render_numbered_diff(&prev.lines, &slice_lines, s, 3);
+                    if !diff_body.is_empty()
+                        && diff_body.len() * 100 < body.len() * DIFF_MAX_PERCENT
+                    {
+                        self.read_cache.lock().await.insert(
+                            canon,
+                            ReadSnapshot {
+                                sha256,
+                                lines: slice_lines,
+                                start: s,
+                                end: e,
+                                total,
+                            },
+                        );
+                        let mut text = format!(
+                            "=== {display} (lines {s}-{e} of {total} · diff since earlier read, +{added} -{removed}; full: true returns full content) ===\n{diff_body}"
+                        );
+                        text.push_str(&footer);
+                        return Ok(ReadResult {
+                            text,
+                            image: None,
+                            was_duplicate: false,
+                        });
+                    }
+                }
+            }
         }
+
+        if !from_code_mode {
+            if !will_be_clipped {
+                self.read_cache.lock().await.insert(
+                    canon,
+                    ReadSnapshot {
+                        sha256,
+                        lines: slice_lines,
+                        start: s,
+                        end: e,
+                        total,
+                    },
+                );
+            } else {
+                self.read_cache.lock().await.remove(&canon);
+            }
+        }
+        let mut text = String::with_capacity(full_len);
+        text.push_str(&header);
+        text.push_str(&body);
+        text.push_str(&footer);
         Ok(ReadResult {
-            text: body,
+            text,
             image: None,
-            was_duplicate,
+            was_duplicate: false,
         })
     }
 
@@ -241,6 +311,7 @@ impl ToolBroker {
         }
         let lines = content.lines().count();
         let value = json!({ "path": display, "bytes": content.len(), "lines": lines });
+        self.record_touched_path(&abs);
         self.invalidate_path_cache(&abs).await;
         self.stats.edits.fetch_add(1, Ordering::SeqCst);
         self.stats
@@ -286,7 +357,10 @@ impl ToolBroker {
                 for d in deltas {
                     for p in std::iter::once(&d.path).chain(&d.from) {
                         let abs = self.resolve_path(p);
-                        self.invalidate_path_cache(&abs).await;
+                        self.record_touched_path(&abs);
+                        if d.action == "deleted" || d.from.as_deref() == Some(p.as_str()) {
+                            self.invalidate_path_cache(&abs).await;
+                        }
                     }
                 }
                 let settled = if deltas.len() == 1 {
@@ -307,11 +381,10 @@ impl ToolBroker {
     }
 
     async fn invalidate_path_cache(&self, abs: &Path) {
-        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-        self.read_cache
-            .lock()
-            .await
-            .retain(|k, _| k.path != canon && k.path != abs);
+        let canon = security::resolve_canonical(abs);
+        let mut cache = self.read_cache.lock().await;
+        cache.remove(&canon);
+        cache.remove(abs);
     }
 
 

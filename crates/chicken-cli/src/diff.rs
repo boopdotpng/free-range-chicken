@@ -10,7 +10,6 @@ use similar::{DiffTag, TextDiff};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -68,6 +67,11 @@ impl DiffTracker {
         }
     }
 
+    /// Force an immediate workspace diff refresh (e.g., after a user `!` shell command).
+    pub fn refresh(&self) {
+        let _ = self.trigger.send(());
+    }
+
     /// Resolve the diffstat to display in the footer, falling back to structured edits
     /// outside a git repo or before the baseline completes.
     pub fn resolve(&self, fallback: Option<(usize, usize)>) -> Option<(usize, usize)> {
@@ -90,7 +94,6 @@ pub fn should_refresh(ev: &AgentEvent) -> bool {
             ActivityCategory::Edit
                 | ActivityCategory::Write
                 | ActivityCategory::Bash
-                | ActivityCategory::Code
                 | ActivityCategory::Agent
                 | ActivityCategory::Mcp
         ),
@@ -211,12 +214,33 @@ impl Baseline {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    // Always run diffstat `git` inside Chicken's standard credential fence so in-repo
+    // `.gitattributes` filters or repo config can never read protected credentials.
+    let home = chicken_core::auth::chicken_home();
+    let mut full_args = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.pager=cat",
+    ];
+    full_args.extend_from_slice(args);
+    let out = chicken_core::security::fenced_command(
+        "git",
+        &full_args,
+        chicken_core::security::FenceMode::Standard,
+        &home,
+    )
+    .current_dir(dir)
+    .stdin(std::process::Stdio::null())
+    .output()
+    .ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -320,6 +344,7 @@ fn diff_line_counts(old: &[u8], new: &[u8]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn run_git(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")

@@ -34,15 +34,46 @@ impl Engine {
         images: Vec<ImageAttachment>,
         audio: Vec<AudioAttachment>,
     ) -> Result<TurnReport> {
-        // Between model calls there may be no watchers. `send` would lose the reset.
-        self.shared.cancel_tx.send_replace(false);
-        self.shared.input.lock().unwrap().running = true;
+        self.run_turn_core(Some((text, images, audio))).await
+    }
+
+    /// Continue from a `ContextFull` pause without fabricating an extra user message in history.
+    pub async fn continue_past_ceiling(&mut self) -> Result<TurnReport> {
+        self.past_ceiling = PastCeiling::UntilCompaction;
+        self.run_turn_core(None).await
+    }
+
+    async fn run_turn_core(
+        &mut self,
+        user_input: Option<(&str, Vec<ImageAttachment>, Vec<AudioAttachment>)>,
+    ) -> Result<TurnReport> {
+        {
+            let mut input = self.shared.input.lock().unwrap();
+            if self.shared.closed.load(Ordering::SeqCst) || std::mem::take(&mut input.pending_cancel) {
+                return Ok(TurnReport {
+                    final_text: String::new(),
+                    cancelled: true,
+                    elapsed_ms: 0,
+                    summary: String::new(),
+                    context_full: false,
+                });
+            }
+            // Between model calls there may be no watchers. `send` would lose the reset.
+            self.shared.cancel_tx.send_replace(false);
+            input.running = true;
+        }
         let started = Instant::now();
-        let res = self.run_turn_inner(text, images, audio).await;
+        let res = self.run_turn_inner(user_input).await;
         if matches!(&res, Ok((_, false, false))) {
             self.maybe_compact(true).await;
         }
-        *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+        let snap_model = self
+            .applied_model
+            .clone()
+            .unwrap_or_else(|| self.shared.model.lock().unwrap().slug.clone());
+        *self.shared.history_snapshot.lock().unwrap() = (snap_model, self.history.clone());
+        *self.shared.current_activity.lock().unwrap() = None;
+        *self.shared.last_activity_at.lock().unwrap() = Instant::now();
         self.shared.input.lock().unwrap().running = false;
         if let Err(e) = &res {
             self.emit(AgentEvent::Error {
@@ -67,28 +98,28 @@ impl Engine {
 
     async fn run_turn_inner(
         &mut self,
-        text: &str,
-        images: Vec<ImageAttachment>,
-        audio: Vec<AudioAttachment>,
+        user_input: Option<(&str, Vec<ImageAttachment>, Vec<AudioAttachment>)>,
     ) -> Result<(String, bool, bool)> {
         self.broker.stats.reset();
         self.compactions_this_turn = 0;
-        let source = if std::mem::take(&mut self.next_turn_is_wake) {
-            UserSource::Wakeup
-        } else {
-            self.record_user_words(text).await;
-            UserSource::Human
-        };
-        let questions = std::mem::take(&mut self.next_turn_questions);
-        self.flush_pending_notices().await;
-        self.push(HistoryItem::User {
-            source,
-            text: text.to_string(),
-            images,
-            audio,
-            questions,
-        })
-        .await;
+        if let Some((text, images, audio)) = user_input {
+            let source = if std::mem::take(&mut self.next_turn_is_wake) {
+                UserSource::Wakeup
+            } else {
+                self.record_user_words(text).await;
+                UserSource::Human
+            };
+            let questions = std::mem::take(&mut self.next_turn_questions);
+            self.flush_pending_notices().await;
+            self.push(HistoryItem::User {
+                source,
+                text: text.to_string(),
+                images,
+                audio,
+                questions,
+            })
+            .await;
+        }
         self.emit(AgentEvent::TurnStarted {
             turn_id: self.model_calls + 1,
         });
@@ -96,6 +127,9 @@ impl Engine {
         loop {
             self.flush_pending_notices().await;
             self.maybe_compact(false).await;
+            if *self.shared.cancel_tx.borrow() {
+                return Ok((String::new(), true, false));
+            }
             let estimate = self.estimated_next_input();
             if estimate >= self.ceiling() && self.past_ceiling == PastCeiling::No {
                 self.emit(AgentEvent::ContextFull {
@@ -105,25 +139,29 @@ impl Engine {
                 return Ok((String::new(), false, true));
             }
 
-            self.sent_len = self.history.len();
+            let request_len = self.history.len();
             self.model_calls += 1;
             self.broker.begin_turn(self.model_calls);
-            *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+            let snap_model = self
+                .applied_model
+                .clone()
+                .unwrap_or_else(|| self.shared.model.lock().unwrap().slug.clone());
+            *self.shared.history_snapshot.lock().unwrap() = (snap_model, self.history.clone());
             let call_started = Instant::now();
 
-            let (out, results) = self.model_call_with_tools().await?;
+            let (out, results, meta) = self.model_call_with_tools().await?;
             let wall_ms = call_started.elapsed().as_millis() as u64;
             // The user may interrupt after the stream finished, while tools were running.
             let cancelled = out.cancelled || *self.shared.cancel_tx.borrow();
 
-            // Telemetry for every model call, including cancelled ones.
+            // Telemetry for every model call, including cancelled ones, attributed to the exact
+            // model/effort/fast tier sent on the wire.
             {
-                let s = *self.shared.settings.lock().unwrap();
                 let session = self.session.lock().await;
-                let model = self.shared.model.lock().unwrap().slug.clone();
                 let _ = session.record_turn_telemetry(
-                    &model,
-                    s.effort.as_wire(),
+                    &meta.model,
+                    meta.effort.as_wire(),
+                    meta.fast,
                     &out.usage,
                     self.broker.tool_calls_this_turn.load(Ordering::SeqCst),
                     self.broker.tool_errors_this_turn.load(Ordering::SeqCst),
@@ -133,9 +171,17 @@ impl Engine {
                 );
             }
             if !out.cancelled {
+                self.sent_len = request_len;
                 self.last_usage = out.usage.clone();
+                self.shared.context_tokens.store(
+                    out.usage.input_tokens + out.usage.output_tokens,
+                    Ordering::SeqCst,
+                );
+                *self.shared.last_activity_at.lock().unwrap() = Instant::now();
                 self.emit(AgentEvent::UsageUpdated {
                     usage: out.usage,
+                    model: Some(meta.model),
+                    fast: Some(meta.fast),
                     cache_drop_warning: out.cache_drop_warning,
                 });
             }
@@ -253,7 +299,10 @@ impl Engine {
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = cancel_rx.wait_for(|c| *c) => {
-                            return Ok((TurnOutput::cancelled(Vec::new()), Vec::new()));
+                            let s = *self.shared.settings.lock().unwrap();
+                            let model = self.shared.model.lock().unwrap().slug.clone();
+                            let meta = CallMeta { model, effort: s.effort, fast: s.fast };
+                            return Ok((TurnOutput::cancelled(Vec::new()), Vec::new(), meta));
                         }
                     }
                     // Deliver any queued steers or wakeups that arrived while the failed
@@ -267,7 +316,6 @@ impl Engine {
                     if !steers.is_empty() {
                         self.inject_steers(steers).await;
                     }
-                    self.sent_len = self.history.len();
                 }
                 Err(e) => return Err(e),
             }
@@ -276,6 +324,11 @@ impl Engine {
 
     async fn model_call_once(&mut self) -> (Result<ModelCall>, bool) {
         let cfg = self.request_config();
+        let meta = CallMeta {
+            model: cfg.model.clone(),
+            effort: cfg.effort,
+            fast: cfg.fast_tier,
+        };
         self.emit(AgentEvent::ModelRequestStarted {
             model_call: self.model_calls,
         });
@@ -381,6 +434,8 @@ impl Engine {
                         ));
                     }
                     let _ = worker.await;
+                    // Tools were reduced to 200-char notices, so don't claim the model saw full reads.
+                    self.broker.clear_read_cache().await;
                     self.push(HistoryItem::notice(
                         UserSource::Recovery,
                         format!(
@@ -437,7 +492,7 @@ impl Engine {
         if !out.cancelled {
             let _ = worker.await;
         }
-        (Ok((out, results)), streamed_anything)
+        (Ok((out, results, meta)), streamed_anything)
     }
 }
 
@@ -484,8 +539,15 @@ impl ToolResult {
     }
 }
 
-/// Stream output and tool results in call order (call ID, custom tool flag, result).
-type ModelCall = (TurnOutput, Vec<(String, bool, ToolResult)>);
+/// The exact request parameters sent on the wire for one model call.
+struct CallMeta {
+    model: String,
+    effort: crate::types::ReasoningEffort,
+    fast: bool,
+}
+
+/// Stream output, tool results in call order, and the wire parameters used.
+type ModelCall = (TurnOutput, Vec<(String, bool, ToolResult)>, CallMeta);
 
 struct PendingCall {
     call_id: String,
@@ -574,8 +636,9 @@ impl ToolExec {
                 let args = parse_args(&raw)?;
                 let path = args["path"].as_str().ok_or_else(|| anyhow!("read needs a `path`"))?;
                 let line = |key: &str| args[key].as_u64().map(|n| n as usize);
+                let full = args["full"].as_bool().unwrap_or(false);
                 let rr = self.broker.read_file(
-                    path, line("start_line"), line("end_line"), false, false, false,
+                    path, line("start_line"), line("end_line"), false, full, false,
                 ).await?;
                 return Ok(ToolResult {
                     output: rr.text,
@@ -594,7 +657,7 @@ impl ToolExec {
                 let path = r.transcript.display();
                 if background {
                     format!(
-                        "Started {} in the background. Its report arrives when it finishes. Transcript: {path}",
+                        "Started {} in the background. It communicates via message(\"parent\", ...). Transcript: {path}",
                         r.name
                     )
                 } else {
@@ -615,13 +678,24 @@ impl ToolExec {
             }
             "loop" => {
                 let req: LoopRequest = serde_json::from_value(parse_args(&raw)?)
-                    .unwrap_or_default();
+                    .map_err(|e| anyhow!("invalid loop arguments: {e}"))?;
                 let v = self.broker.loop_control(req).await?;
                 serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
             }
-            other => bail!(
-                "unknown tool '{other}'. Available tools: read, bash, edit, agent, message, ask, loop, mcp, code."
-            ),
+            other => {
+                let has_mcp = self
+                    .broker
+                    .engine
+                    .get()
+                    .and_then(|e| e.shared.upgrade())
+                    .is_some_and(|s| s.has_mcp);
+                let list = if has_mcp {
+                    "read, bash, edit, agent, message, ask, loop, mcp, code"
+                } else {
+                    "read, bash, edit, agent, message, ask, loop, code"
+                };
+                bail!("unknown tool '{other}'. Available tools: {list}.");
+            }
         };
         Ok(ToolResult::ok(output))
     }
@@ -631,19 +705,40 @@ impl ToolExec {
         let timeout = args["timeout_ms"].as_u64();
         let cwd = args["cwd"].as_str();
         let stdin_pipe = args["stdin"].as_bool().unwrap_or(false);
+        let raw = args["raw"].as_bool().unwrap_or(false);
         let r = self.broker.bash_run(command, cwd, timeout, stdin_pipe, false).await?;
-        let body = clip_shell_output(&r.stdout, &r.stderr, profile::BASH_OUTPUT_MAX_BYTES);
+        let (shown_out, shown_err) = if raw {
+            (std::borrow::Cow::Borrowed(r.stdout.as_str()), std::borrow::Cow::Borrowed(r.stderr.as_str()))
+        } else {
+            (
+                crate::runs::scrub_terminal_noise(&r.stdout),
+                crate::runs::scrub_terminal_noise(&r.stderr),
+            )
+        };
+        let body = clip_shell_output(&shown_out, &shown_err, profile::BASH_OUTPUT_MAX_BYTES);
         let seconds = r.duration_ms as f64 / 1000.0;
+        let id_suffix = if r.id > 0 { format!(" · #{}", r.id) } else { String::new() };
         let mut output = match (&r.job_id, r.exit) {
-            (Some(job), _) => format!(
-                "Still running after {seconds:.1}s, so it continues in the background as {job}. Its result will arrive when it exits (waking you even if your turn has ended).\n"
-            ),
-            (None, Some(code)) => format!("exit {code} · {seconds:.1}s\n"),
-            (None, None) => format!("killed by a signal · {seconds:.1}s\n"),
+            (Some(job), _) => {
+                let tag = if r.id > 0 { format!("{job} (#{})", r.id) } else { job.clone() };
+                format!("running in background as {tag} (after {seconds:.1}s); exit notification arrives on completion\n")
+            }
+            (None, Some(code)) => format!("exit {code} · {seconds:.1}s{id_suffix}\n"),
+            (None, None) => format!("killed by a signal · {seconds:.1}s{id_suffix}\n"),
         };
         output.push_str(if body.is_empty() { "(no output)" } else { &body });
-        if r.stdout.len() + r.stderr.len() > profile::BASH_OUTPUT_MAX_BYTES {
-            output.push_str(&format!("\n[full output: {}]", r.log));
+        if let Some(hint) = &r.fence_hint {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(hint);
+        }
+        if shown_out.len() + shown_err.len() > profile::BASH_OUTPUT_MAX_BYTES {
+            if r.id > 0 {
+                output.push_str(&format!("\n[full output: #{} · {}]", r.id, r.log));
+            } else {
+                output.push_str(&format!("\n[full output: {}]", r.log));
+            }
         }
         Ok(ToolResult {
             output,
@@ -661,7 +756,11 @@ impl ToolExec {
             return self.broker.mcp.describe_tool(server, tool).await.map(ToolResult::ok);
         }
         let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        let (out, images) = self.broker.mcp_call(server, tool, arguments, false).await?;
+        let timeout_ms = args["timeout_ms"].as_u64();
+        let (out, images) = self
+            .broker
+            .mcp_call(server, tool, arguments, timeout_ms, false)
+            .await?;
         // Preserve multi-block / structuredContent envelopes without concatenating JSON + notices.
         let output = if out.structured_content.is_some() || out.content.len() > 1 {
             let mut env = json!({ "content": out.content, "isError": out.is_error });

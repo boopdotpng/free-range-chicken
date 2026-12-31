@@ -43,8 +43,9 @@ pub struct FileDelta {
     /// Number of hunks applied to an updated/moved file.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hunks: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub syntax_warning: Option<String>,
+    /// True when one or more hunks matched via whitespace-tolerant fallback (`Trim`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuzzy: bool,
     /// Numbered lines of the file as read back from disk after the commit, around each hunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_snippet: Option<String>,
@@ -75,10 +76,10 @@ pub fn render_receipt(deltas: &[FileDelta]) -> String {
             let s = if d.hunks == 1 { "" } else { "s" };
             out.push_str(&format!(" · {} hunk{s}", d.hunks));
         }
-        out.push('\n');
-        if let Some(w) = &d.syntax_warning {
-            out.push_str(&format!("  syntax warning: {w}\n"));
+        if d.fuzzy {
+            out.push_str(" · whitespace-adjusted");
         }
+        out.push('\n');
         for l in d.updated_snippet.iter().flat_map(|s| s.lines()) {
             if lines < RECEIPT_MAX_LINES && bytes + l.len() < RECEIPT_MAX_BYTES {
                 out.push_str(l);
@@ -97,11 +98,10 @@ pub fn render_receipt(deltas: &[FileDelta]) -> String {
     out.trim_end().to_string()
 }
 
-/// A validation failure the model can act on. Rendered as `{msg}\nNo files changed. {hint}`.
+/// A factual validation failure. Rendered as `{msg}\nNo files changed.`.
 #[derive(Debug)]
 struct PatchError {
     msg: String,
-    hint: String,
 }
 
 impl fmt::Display for PatchError {
@@ -112,11 +112,8 @@ impl fmt::Display for PatchError {
 
 impl std::error::Error for PatchError {}
 
-fn perr(msg: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(PatchError {
-        msg: msg.into(),
-        hint: hint.into(),
-    })
+fn perr(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PatchError { msg: msg.into() })
 }
 
 #[derive(Debug, Clone)]
@@ -261,10 +258,7 @@ fn write_new(target: &Path, content: &str, undo: &mut Vec<Undo>) -> Result<fs::F
 }
 
 fn changed_while_writing(rel: &str) -> anyhow::Error {
-    perr(
-        format!("{rel} changed on disk while the patch was being written."),
-        "Something else modified it at the same moment; re-read the changed region and retry.",
-    )
+    perr(format!("{rel} changed on disk while the patch was being written."))
 }
 
 /// Replace `path` (following symlinks) with `content` via a temp file and rename, after
@@ -357,7 +351,7 @@ pub fn apply_patch_atomic(cwd: &Path, patch_text: &str) -> Result<Vec<FileDelta>
         bail!("{err:#}\nRollback incomplete: {}", failures.join("; "));
     }
     if let Some(pe) = err.downcast_ref::<PatchError>() {
-        bail!("{}\nNo files changed. {}", pe.msg, pe.hint);
+        bail!("{}\nNo files changed.", pe.msg);
     }
     bail!("{err:#}\nNo files changed.")
 }
@@ -399,10 +393,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
             PatchOp::Add { path, lines } => {
                 let abs = cwd.join(&path);
                 if exists(&abs) && !freed.remove(&abs) {
-                    return Err(perr(
-                        format!("Cannot add {path}: it already exists."),
-                        format!("Use *** Update File: {path} to change it."),
-                    ));
+                    return Err(perr(format!("Cannot add {path}: it already exists.")));
                 }
                 let content = if lines.is_empty() {
                     String::new()
@@ -436,10 +427,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 let original = fs::read_to_string(&abs)
                     .with_context(|| format!("cannot read file to update: '{path}'"))?;
                 if hunks.is_empty() && move_to.is_none() {
-                    return Err(perr(
-                        format!("*** Update File: {path} has no hunks."),
-                        "Add the -/+ lines for the change.",
-                    ));
+                    return Err(perr(format!("*** Update File: {path} has no hunks.")));
                 }
                 let applied = compute_update(&original, &hunks, &path)?;
                 let dest = match move_to {
@@ -447,10 +435,9 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                         let dabs = cwd.join(&d);
                         if dabs != abs {
                             if exists(&dabs) && !freed.remove(&dabs) {
-                                return Err(perr(
-                                    format!("Cannot move {path} to {d}: {d} already exists."),
-                                    "Pick a new destination, or delete it first in the same patch.",
-                                ));
+                                return Err(perr(format!(
+                                    "Cannot move {path} to {d}: {d} already exists."
+                                )));
                             }
                             freed.insert(abs.clone());
                             Some((dabs, d))
@@ -489,7 +476,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                     removed,
                     from: None,
                     hunks: 0,
-                    syntax_warning: None,
+                    fuzzy: false,
                     updated_snippet: None,
                 });
             }
@@ -502,13 +489,13 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 before_commit(&abs);
                 write_new(&abs, &content, undo).with_context(|| format!("cannot write '{rel}'"))?;
                 deltas.push(FileDelta {
-                    syntax_warning: fast_syntax_check(&abs, &content),
                     path: rel,
                     action: "added".into(),
                     added,
                     removed: 0,
                     from: None,
                     hunks: 0,
+                    fuzzy: false,
                     updated_snippet: None,
                 });
             }
@@ -530,20 +517,13 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                     match compute_update(&current, &hunks, &rel) {
                         Ok(a) => (current, a),
                         Err(e) => {
-                            let (msg, hint) = match e.downcast_ref::<PatchError>() {
-                                Some(pe) => (pe.msg.clone(), pe.hint.clone()),
-                                None => (format!("{e:#}"), String::new()),
+                            let msg = match e.downcast_ref::<PatchError>() {
+                                Some(pe) => pe.msg.clone(),
+                                None => format!("{e:#}"),
                             };
-                            return Err(perr(
-                                format!(
-                                    "{rel} changed on disk since the patch was read (another edit or command wrote to it), and the patch no longer applies:\n{msg}"
-                                ),
-                                if hint.is_empty() {
-                                    "Re-read the changed region and retry.".to_string()
-                                } else {
-                                    hint
-                                },
-                            ));
+                            return Err(perr(format!(
+                                "{rel} changed on disk since the patch was read (another edit or command wrote to it), and the patch no longer applies:\n{msg}"
+                            )));
                         }
                     }
                 };
@@ -571,7 +551,6 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                 let landed =
                     fs::read_to_string(&target).unwrap_or_else(|_| applied.content.clone());
                 deltas.push(FileDelta {
-                    syntax_warning: fast_syntax_check(&target, &landed),
                     updated_snippet: build_preview(&landed, &applied.regions),
                     path: target_rel,
                     action: action.into(),
@@ -579,6 +558,7 @@ fn apply(cwd: &Path, patch_text: &str, undo: &mut Vec<Undo>) -> Result<Vec<FileD
                     removed: applied.removed,
                     from,
                     hunks: hunks.len(),
+                    fuzzy: applied.fuzzy,
                 });
             }
         }
@@ -842,7 +822,7 @@ fn ambiguous_error(
     if hits.len() > shown.len() {
         msg.push_str(&format!("\n  … and {} more", hits.len() - shown.len()));
     }
-    perr(msg, "Add a @@ context line to pick one.")
+    perr(msg)
 }
 
 fn no_match_error(buf: &Buf, pat: &[&str], start: usize, no: usize, path: &str) -> anyhow::Error {
@@ -885,10 +865,7 @@ fn no_match_error(buf: &Buf, pat: &[&str], start: usize, no: usize, path: &str) 
         }
         None => msg.push_str("\nNo similar lines were found in the file."),
     }
-    perr(
-        msg,
-        "Fix the hunk's context and - lines to match the file exactly, then retry.",
-    )
+    perr(msg)
 }
 
 /// Find where a hunk's old lines sit. Explicit anchors (`@@` headers, `*** End of File`) are
@@ -929,13 +906,10 @@ fn locate(
             } else {
                 String::new()
             };
-            return Err(perr(
-                format!(
-                    "Context line \"@@ {hdr}\" for {} was not found{where_}.",
-                    hunk_label(no, path)
-                ),
-                "Use a line that exists in the file (e.g. the enclosing fn/class line), or drop the text after @@.",
-            ));
+            return Err(perr(format!(
+                "Context line \"@@ {hdr}\" for {} was not found{where_}.",
+                hunk_label(no, path)
+            )));
         };
         start = pos + 1;
         anchored = true;
@@ -984,10 +958,7 @@ fn locate(
             buf.numbered(n.saturating_sub(m.clamp(2, 6))..n, 6)
                 .trim_end()
         ));
-        return Err(perr(
-            msg,
-            "Remove *** End of File if the change is not at the end, or match the file's last lines.",
-        ));
+        return Err(perr(msg));
     }
 
     let last = n.checked_sub(pat.len());
@@ -1068,6 +1039,7 @@ struct Applied {
     content: String,
     added: usize,
     removed: usize,
+    fuzzy: bool,
     /// Changed line ranges (0-based, end-exclusive) in the new content, one per changing hunk.
     regions: Vec<(usize, usize)>,
 }
@@ -1087,6 +1059,7 @@ fn compute_update(original: &str, hunks: &[UpdateHunk], path: &str) -> Result<Ap
         lines,
     };
     let (mut added, mut removed) = (0, 0);
+    let mut fuzzy = false;
     let mut regions: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
 
@@ -1098,6 +1071,9 @@ fn compute_update(original: &str, hunks: &[UpdateHunk], path: &str) -> Result<Ap
             .map(|(_, l)| l.as_str())
             .collect();
         let (idx, level) = locate(&buf, &pat, hunk, cursor, h > 0, h + 1, path)?;
+        if level == Level::Trim {
+            fuzzy = true;
+        }
         let shift = match level {
             Level::Trim => indent_shift(&buf.lines[idx..idx + pat.len()], &pat),
             _ => None,
@@ -1159,6 +1135,7 @@ fn compute_update(original: &str, hunks: &[UpdateHunk], path: &str) -> Result<Ap
         content,
         added,
         removed,
+        fuzzy,
         regions,
     })
 }
@@ -1201,39 +1178,6 @@ fn build_preview(content: &str, regions: &[(usize, usize)]) -> Option<String> {
         }
     }
     Some(out.join("\n"))
-}
-
-/// Fast (<50ms) local syntax check on edited files so the model doesn't run nervous post-edit checks.
-fn fast_syntax_check(path: &Path, content: &str) -> Option<String> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    match ext {
-        "json" => serde_json::from_str::<serde_json::Value>(content)
-            .err()
-            .map(|e| format!("JSON syntax error: {e}")),
-        "toml" => toml::from_str::<toml::Value>(content)
-            .err()
-            .map(|e| format!("TOML syntax error: {e}")),
-        "py" => {
-            // Run in isolated mode (`-I -B`) so a repo cannot hijack `sys.path` via a local
-            // `ast.py` / `py_compile.py` or leave `__pycache__` artifacts behind.
-            let out = std::process::Command::new("python3")
-                .args([
-                    "-I",
-                    "-B",
-                    "-c",
-                    "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])",
-                ])
-                .arg(path)
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                Some(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1294,7 +1238,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Ambiguous hunk #1 in src/example.rs: 2 matches.\n  2 |     return false;  (in fn first)\n  6 |     return false;  (in fn second)\nNo files changed. Add a @@ context line to pick one."
+            "Ambiguous hunk #1 in src/example.rs: 2 matches.\n  2 |     return false;  (in fn first)\n  6 |     return false;  (in fn second)\nNo files changed."
         );
         assert_eq!(read(root.path(), "src/example.rs"), TWO_FNS);
     }
@@ -1380,7 +1324,7 @@ mod tests {
         let err = update(root.path(), "f.txt", "@@\n-beta\n+BETA\n*** End of File\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Hunk #1 in f.txt is marked *** End of File, but the file does not end with its lines (they appear at line 2).\nThe file ends with:\n  2 | beta\n  3 | gamma\nNo files changed. Remove *** End of File if the change is not at the end, or match the file's last lines."
+            "Hunk #1 in f.txt is marked *** End of File, but the file does not end with its lines (they appear at line 2).\nThe file ends with:\n  2 | beta\n  3 | gamma\nNo files changed."
         );
         assert_eq!(read(root.path(), "f.txt"), "alpha\nbeta\ngamma\n");
     }
@@ -1396,7 +1340,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Context line \"@@ fn third() {\" for hunk #1 in x.rs was not found.\nNo files changed. Use a line that exists in the file (e.g. the enclosing fn/class line), or drop the text after @@."
+            "Context line \"@@ fn third() {\" for hunk #1 in x.rs was not found.\nNo files changed."
         );
     }
 
@@ -1478,11 +1422,7 @@ mod tests {
             read(root.path(), "svc.py"),
             "class Svc:\n    def run(self):\n        if ready:\n            for i in range(3):\n                go(i)\n        done()\n"
         );
-        assert!(
-            deltas[0].syntax_warning.is_none(),
-            "{:?}",
-            deltas[0].syntax_warning
-        );
+        assert!(deltas[0].fuzzy);
     }
 
     #[test]
@@ -1558,7 +1498,7 @@ mod tests {
         let err = apply_body(dir, "*** Add File: taken.rs\n+y\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Cannot add taken.rs: it already exists.\nNo files changed. Use *** Update File: taken.rs to change it."
+            "Cannot add taken.rs: it already exists.\nNo files changed."
         );
         let err = update(dir, "moved/m.rs", "*** Move to: taken.rs\n").unwrap_err();
         assert!(
@@ -1597,7 +1537,7 @@ mod tests {
             msg.starts_with("s.txt changed on disk since the patch was read (another edit or command wrote to it), and the patch no longer applies:\nHunk #1 in s.txt did not match the file."),
             "{msg}"
         );
-        assert!(msg.ends_with("No files changed. Fix the hunk's context and - lines to match the file exactly, then retry."), "{msg}");
+        assert!(msg.ends_with("No files changed."), "{msg}");
         assert_eq!(read(root.path(), "s.txt"), "a\nXX\nc\nd\n");
         assert_eq!(read(root.path(), "other.txt"), "1\n");
     }
@@ -1697,7 +1637,6 @@ mod tests {
         let deltas = apply_patch_atomic(dir, ok_patch).unwrap();
         assert_eq!(deltas.len(), 2);
         assert_eq!(read(dir, "a.txt"), "one\nTWO\nthree\n");
-        assert!(deltas[1].syntax_warning.is_none());
 
         // Broken second file must roll back first file cleanly!
         let bad_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n one\n-TWO\n+SHOULD_NOT_WRITE\n three\n*** Update File: b.json\n@@\n-MISSING_LINE\n+x\n*** End Patch\n";

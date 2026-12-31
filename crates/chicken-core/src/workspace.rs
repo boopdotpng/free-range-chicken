@@ -39,11 +39,21 @@ pub fn discover_workspace_filtered(cwd: &Path, load_instructions: bool) -> Works
     }
 }
 
-pub fn git_status_short(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args([
+pub async fn git_status_short(
+    cwd: &Path,
+    chicken_home: &Path,
+    fence: crate::security::FenceMode,
+) -> Option<String> {
+    let mut cmd = crate::security::fenced_tokio_command(
+        "git",
+        &[
+            "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
             "-c",
             "core.sshCommand=false",
             "-c",
@@ -51,9 +61,18 @@ pub fn git_status_short(cwd: &Path) -> Option<String> {
             "status",
             "--short",
             "--branch",
-        ])
-        .current_dir(cwd)
-        .output()
+        ],
+        fence,
+        chicken_home,
+    );
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(1), cmd.output())
+        .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;

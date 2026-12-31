@@ -22,7 +22,6 @@ mod voice;
 
 pub use event_loop::chat;
 
-use crate::diff::DiffTracker;
 use crate::images::{self, Gallery, Loaded};
 use crate::mascot;
 use crate::term::{Progress, Term};
@@ -53,6 +52,11 @@ use tokio::sync::mpsc;
 use voice::Voice;
 /// Frame interval while something animates (spinners, the breathing dot).
 const TICK: Duration = Duration::from_millis(50);
+/// Minimum interval between scroll/drag redraws locally (~60 Hz) and over SSH (~30 Hz).
+const SCROLL_INTERVAL_LOCAL: Duration = Duration::from_millis(16);
+const SCROLL_INTERVAL_SSH: Duration = Duration::from_millis(33);
+/// Wait this long after scrolling stops before uploading full iTerm2/WezTerm inline PNGs.
+pub(super) const ITERM_SCROLL_DEBOUNCE: Duration = Duration::from_millis(160);
 const PAGE: i32 = 10;
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 const TOAST_WINDOW: Duration = Duration::from_secs(2);
@@ -95,6 +99,7 @@ impl Pane {
 pub(super) enum Focus {
     Overlay,
     Question,
+    Jobs,
     Dock,
     Composer,
 }
@@ -105,11 +110,15 @@ enum Next {
     Wake(Wakeup),
     /// An idle composer submitted this raw draft.
     Send(String),
+    /// User-initiated `!` shell command to run locally and record into history.
+    Shell(String),
     EditDraft,
     /// User-initiated `/compact` between turns.
     Compact,
     /// Context full: go on past the ceiling.
     PastCeiling,
+    /// Stop all running background shell commands (`/kill` while idle).
+    KillJobs,
     /// Start a fresh thread in place (`/new`).
     NewThread,
     /// Leave this thread for another thread's session ID (`/resume` or closed chick).
@@ -129,6 +138,7 @@ pub enum Exit {
 enum Start {
     User(String, Vec<ImageAttachment>, Vec<AudioAttachment>),
     Wake(Wakeup),
+    ContinuePastCeiling,
 }
 
 #[derive(Default)]
@@ -150,6 +160,8 @@ pub struct App {
     agent_panes: HashMap<String, Pane>,
     /// Persistent subagent dock underneath the prompt (`main` + every chick).
     dock: AgentDock,
+    /// Keyboard focus is currently on the background commands bar (`StatusLine`).
+    jobs_focused: bool,
     /// The first pending `ask` prompt replaces the composer until answered.
     questions: VecDeque<QuestionPrompt>,
     overlay: Option<Box<dyn Overlay>>,
@@ -165,6 +177,16 @@ pub struct App {
     intro: Instant,
     dirty: bool,
     last_draw: Instant,
+    /// True when running inside an SSH session (`SSH_CONNECTION` or `SSH_TTY`).
+    is_ssh: bool,
+    /// Paced scroll/drag redraw deadline: input batches keep coalescing until this instant.
+    frame_due: Option<Instant>,
+    /// Unprocessed terminal events left over when an input batch exited early (e.g. on Enter).
+    pending_input: VecDeque<crossterm::event::Event>,
+    /// Last time the user scrolled (used to debounce multi-MB iTerm2 PNG uploads).
+    last_scroll: Option<Instant>,
+    /// Previous frame's `(active_agent, transcript_rect, top_virtual_row)` for `DECSTBM` scroll diffs.
+    last_scroll_view: Option<(Option<String>, Rect, usize)>,
     /// Voice-note recording and playback (`app/voice.rs`).
     voice: Voice,
     /// The models `/model` offers: the cached catalog, replaced by the live one once fetched.
@@ -211,8 +233,6 @@ pub struct App {
     btw_cancel: Option<tokio::sync::watch::Sender<bool>>,
     /// Whether live macOS appearance polling should auto-switch light/dark theme.
     follow_os_theme: Arc<std::sync::atomic::AtomicBool>,
-    /// Async git-baselined workspace diffstat tracker (falls back to structured edits outside git).
-    diff: DiffTracker,
 }
 
 /// The mutable components for a frame or input event, disjoint from the session in `cx`.
@@ -248,6 +268,8 @@ impl App {
             Focus::Overlay
         } else if !self.questions.is_empty() {
             Focus::Question
+        } else if self.jobs_focused {
+            Focus::Jobs
         } else if self.dock.focused {
             Focus::Dock
         } else {
@@ -315,6 +337,29 @@ impl App {
         jobs + loops + chicks
     }
 
+    /// Describe specifically which background tasks block a thread switch or `/new`.
+    pub(super) fn background_block_hint(&self, action: &str) -> String {
+        let jobs = self.root_session.jobs.len();
+        let loops = self.root_session.loops.len();
+        let chicks = self
+            .root_session
+            .all_agents()
+            .iter()
+            .filter(|(_, a)| a.status() == chicken_view::AgentStatus::Running)
+            .count();
+        let mut hints = Vec::new();
+        if jobs > 0 {
+            hints.push(format!("{jobs} command{} (/kill)", if jobs == 1 { "" } else { "s" }));
+        }
+        if loops > 0 {
+            hints.push(format!("{loops} loop{} (/loop stop)", if loops == 1 { "" } else { "s" }));
+        }
+        if chicks > 0 {
+            hints.push(format!("{chicks} running agent{} (Ctrl+T)", if chicks == 1 { "" } else { "s" }));
+        }
+        format!("↳ Active background work: {} · stop before {action}", hints.join(", "))
+    }
+
     /// Ask to exit: immediate when no background tasks are running, else confirm y/n first.
     fn request_quit(&mut self) -> Next {
         if self.background_task_count() > 0 {
@@ -327,14 +372,13 @@ impl App {
         }
     }
 
-    /// Cleanly terminate running background commands, chicks, and loops when the user confirms exit.
+    /// Cleanly detach live subagents and stop background commands/loops on exit or thread switch
+    /// without marking subagents permanently closed on disk, so `/resume` restores them intact.
     async fn shutdown_background(&mut self) {
         self.cancel_btw();
         self.handle.cancel_loop(None);
         self.handle.kill_background_jobs().await;
-        for id in self.handle.agents() {
-            self.handle.close_agent(&id);
-        }
+        self.handle.detach_agents();
     }
 
     /// Replace or clear the active overlay, cancelling any in-flight `/btw` stream.
@@ -372,6 +416,8 @@ impl App {
             graphics: self.term.graphics(),
             details: self.details,
             yolo: self.handle.yolo(),
+            shell_mode: pane.composer.shell_mode,
+            jobs_focused: self.jobs_focused,
             dock_focused: self.dock.focused,
             quit_armed: None,
             quit_confirm: None,
@@ -382,7 +428,7 @@ impl App {
             scrolled: pane.transcript.scroll > 0,
             mouse: self.mouse,
             root,
-            diffstat: self.diff.resolve(root.session_diffstat()),
+            cwd: &self.cwd,
             agent,
         };
         Focused {
@@ -453,6 +499,15 @@ impl App {
         });
     }
 
+    /// Minimum interval between paced scroll/drag redraws.
+    pub(super) fn scroll_frame_interval(&self) -> Duration {
+        if self.is_ssh {
+            SCROLL_INTERVAL_SSH
+        } else {
+            SCROLL_INTERVAL_LOCAL
+        }
+    }
+
     /// When the loop must wake without input: the next animation frame, a held prose chunk or
     /// phase label, the intro mascot, the quit prompt expiring, a job's clock.
     fn deadline(&self) -> Option<Instant> {
@@ -465,12 +520,25 @@ impl App {
             || !root.jobs.is_empty()
             || self.btw_cancel.is_some();
         let cadence = if self.reduced_motion { Duration::from_secs(1) } else { TICK };
+        // Clamp draw-cleared deadlines to `frame_due` so an expired toast or iTerm settle timer
+        // never busy-spins while `draw()` is still paced for `frame_due`.
+        let clamp_due = |t: Instant| match self.frame_due {
+            Some(due) => t.max(due),
+            None => t,
+        };
+        let iterm_settle = self
+            .term
+            .has_deferred_iterm()
+            .then(|| self.last_scroll.map(|t| clamp_due(t + ITERM_SCROLL_DEBOUNCE)))
+            .flatten();
         [
+            self.frame_due,
+            iterm_settle,
             active.then(|| now + cadence),
             shown.deadline(),
             root.deadline(),
             self.quit_until.map(|(_, t)| t),
-            self.toast.as_ref().map(|(_, until)| *until),
+            self.toast.as_ref().map(|(_, until)| clamp_due(*until)),
             mascot::CUES
                 .get(self.main_pane.transcript.pose)
                 .map(|c| self.intro + *c),
@@ -489,6 +557,9 @@ impl App {
         if self.quit_until.is_some_and(|(_, t)| now >= t) {
             self.quit_until = None;
         }
+        if self.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.toast = None;
+        }
         while mascot::CUES
             .get(self.main_pane.transcript.pose)
             .is_some_and(|c| now >= self.intro + *c)
@@ -501,9 +572,7 @@ impl App {
 
     fn event(&mut self, ev: AgentEvent) {
         // The thread continues in a new session file: new attachments & title go beside it.
-        if let AgentEvent::HandoffTriggered { new_session_id, .. }
-        | AgentEvent::Compacted { new_session_id, .. } = &ev
-        {
+        if let AgentEvent::Compacted { new_session_id, .. } = &ev {
             self.attachments = session_attachments(new_session_id);
             if let Some(title) = &self.thread_title {
                 let _ = chicken_core::session::save_thread_title(&self.home, new_session_id, title);
@@ -534,6 +603,7 @@ impl App {
                     );
                 } else {
                     if self.questions.is_empty() {
+                        self.jobs_focused = false;
                         self.dock.focused = false;
                     }
                     self.questions.push_back(QuestionPrompt::new(id.clone(), questions.clone()));
@@ -549,8 +619,23 @@ impl App {
         // cadence. Don't draw it twice: a ready word has its own earlier deadline.
         let now = Instant::now();
         let prose = self.root().prose_rev();
-        self.diff.maybe_refresh(&ev);
         self.root().apply_at(&ev, now);
+        if self.jobs_focused && self.root_session.jobs.is_empty() {
+            self.jobs_focused = false;
+        }
+        // Prune stale panes/focus after any event so nested `Subagent { SubagentClosed }` is
+        // handled identically to top-level closes.
+        if !self.agent_panes.is_empty() {
+            self.agent_panes
+                .retain(|k, _| self.root_session.find_agent(k).is_some());
+        }
+        if self.active_agent.is_some() && self.focused_agent().is_none() {
+            self.select_main();
+        }
+        self.dock.prune(&self.root_session);
+        if self.dock.focused && self.root_session.all_agents().is_empty() {
+            self.dock.unfocus();
+        }
         self.dirty |= !matches!(ev, AgentEvent::TextDelta { .. })
             || self.root().prose_rev() != prose
             || now.duration_since(self.last_draw) >= TICK;
@@ -689,11 +774,6 @@ impl App {
     async fn command(&mut self, raw: &str) -> Option<Start> {
         let prompt = self.main_pane.composer.model.expand(raw);
         self.dirty = true;
-        if prompt.trim() == "/kill" {
-            let n = self.handle.kill_background_jobs().await;
-            self.note(format!("Stopped {n} background commands"), Tone::Accent);
-            return None;
-        }
         let media = self.prepare_attachments(raw)?;
         self.main_pane.transcript.scroll = 0;
         self.root_session.push_user(&prompt, media.shown);

@@ -26,6 +26,7 @@ async fn resume_keeps_wakeups_for_the_model_but_only_shows_the_human_copy() {
     let wake = Wakeup {
         jobs: vec![JobNotification {
             job_id: "job_13".into(),
+            run_id: None,
             command: "cargo test".into(),
             exit_code: Some(101),
             duration_ms: 9800,

@@ -25,6 +25,7 @@ pub fn config(effort: ReasoningEffort) -> RequestConfig {
         fast_tier: false,
         session_id: uuid::Uuid::now_v7().to_string(),
         tools: vec![],
+        tool_choice: None,
     }
 }
 

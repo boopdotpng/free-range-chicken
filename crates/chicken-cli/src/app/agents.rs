@@ -18,9 +18,10 @@ impl App {
         self.dirty = true;
         match action {
             Action::FocusDock => {
-                if !matches!(self.focus(), Focus::Composer | Focus::Dock) {
+                if !matches!(self.focus(), Focus::Composer | Focus::Dock | Focus::Jobs) {
                     return Next::Stay;
                 }
+                self.jobs_focused = false;
                 self.reconcile_agents();
                 if self.root_session.all_agents().is_empty() {
                     self.show_toast("No subagents yet");
@@ -30,6 +31,7 @@ impl App {
             }
             Action::UnfocusDock => self.dock.unfocus(),
             Action::SelectMain => {
+                self.jobs_focused = false;
                 self.dock.unfocus();
                 self.select_main();
             }
@@ -37,6 +39,7 @@ impl App {
                 self.handle.cancel();
             }
             Action::OpenAgent(id) => {
+                self.jobs_focused = false;
                 self.set_overlay(None);
                 self.dock.unfocus();
                 self.open_agent(id);
@@ -63,10 +66,8 @@ impl App {
                         Tone::Muted,
                     );
                 } else if self.background_task_count() > 0 {
-                    self.note(
-                        "↳ Background tasks are running · /kill first before switching threads",
-                        Tone::Muted,
-                    );
+                    let msg = self.background_block_hint("switching threads");
+                    self.note(msg, Tone::Muted);
                 } else {
                     return Next::OpenThread(session_id);
                 }

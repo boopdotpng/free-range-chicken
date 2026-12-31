@@ -247,6 +247,29 @@ pub struct ModelPricing {
     pub output_per_m: f64,
 }
 
+/// Cumulative token usage, completed request count, and per-request estimated API cost
+/// across a thread, its compactions, and its subagents.
+#[derive(Debug, Clone, Default)]
+pub struct SessionUsage {
+    pub usage: TokenUsage,
+    pub calls: u64,
+    pub cost_usd: f64,
+}
+
+impl SessionUsage {
+    pub fn record(&mut self, usage: &TokenUsage, model: &str, fast: bool) {
+        self.usage.add_usage(usage);
+        self.calls = self.calls.saturating_add(1);
+        self.cost_usd += estimate_api_cost(model, usage, fast);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.usage.add_usage(&other.usage);
+        self.calls = self.calls.saturating_add(other.calls);
+        self.cost_usd += other.cost_usd;
+    }
+}
+
 /// Best-effort API rate lookup by model slug for cost estimates.
 pub fn model_pricing(slug: &str) -> ModelPricing {
     let s = slug.to_ascii_lowercase();

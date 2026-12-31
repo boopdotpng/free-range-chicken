@@ -11,18 +11,45 @@ use anyhow::{Result, anyhow, bail};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
-/// Asks the model for a compaction of `history` (one request with a trigger item appended).
+/// Asks the model for a compaction of `history` (one request with a trigger item appended),
+/// recording its telemetry and emitting `CompactionUsage` so cumulative thread stats include it.
 async fn compact_history(
     model: Arc<dyn ModelClient>,
     cfg: RequestConfig,
     mut history: Vec<HistoryItem>,
+    cancel_rx: watch::Receiver<bool>,
+    session: Arc<Mutex<SessionStore>>,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<HistoryItem> {
     history.push(HistoryItem::CompactionTrigger);
     let (tx, _rx) = mpsc::unbounded_channel();
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let started = Instant::now();
     let out = model.stream_turn(&cfg, &history, tx, cancel_rx).await?;
+    let wall_ms = started.elapsed().as_millis() as u64;
+    {
+        let s = session.lock().await;
+        let _ = s.record_turn_telemetry(
+            &cfg.model,
+            cfg.effort.as_wire(),
+            cfg.fast_tier,
+            &out.usage,
+            0,
+            0,
+            0,
+            wall_ms,
+            out.cancelled,
+        );
+    }
+    if out.cancelled {
+        bail!("interrupted by user");
+    }
+    let _ = events_tx.send(AgentEvent::CompactionUsage {
+        usage: out.usage,
+        model: cfg.model,
+        fast: cfg.fast_tier,
+    });
     out.items
         .into_iter()
         .find(|i| matches!(i, HistoryItem::Compaction { .. }))
@@ -44,6 +71,10 @@ impl Engine {
     /// A manual compaction covers the entire history. Automatic swaps can keep a verbatim tail.
     async fn prepare_rollover(&mut self, require_full: bool) -> Result<CompactionRollover> {
         let waited = Instant::now();
+        let mut cancel_rx = self.shared.cancel_tx.subscribe();
+        if *cancel_rx.borrow() {
+            bail!("interrupted by user");
+        }
         let usable = |epoch, covered| {
             epoch == self.epoch && (!require_full || covered == self.history.len())
         };
@@ -51,9 +82,15 @@ impl Engine {
             Some(Compactor::Ready { epoch, covered, item }) if usable(epoch, covered) => {
                 Some((covered, item))
             }
-            Some(Compactor::Running { epoch, covered, task }) if usable(epoch, covered) => {
+            Some(Compactor::Running { epoch, covered, mut task }) if usable(epoch, covered) => {
                 self.emit(AgentEvent::CompactionStarted { background: false });
-                task.await.ok().and_then(Result::ok).map(|item| (covered, item))
+                tokio::select! {
+                    res = &mut task => res.ok().and_then(Result::ok).map(|item| (covered, item)),
+                    _ = cancel_rx.wait_for(|&c| c) => {
+                        task.abort();
+                        bail!("interrupted by user");
+                    }
+                }
             }
             Some(Compactor::Running { task, .. }) => {
                 task.abort();
@@ -65,10 +102,21 @@ impl Engine {
             Some(r) => r,
             None => {
                 self.emit(AgentEvent::CompactionStarted { background: false });
-                let item = compact_history(self.model.fork(), self.build_config(), self.history.clone()).await?;
+                let item = compact_history(
+                    self.model.fork(),
+                    self.build_config(),
+                    self.history.clone(),
+                    self.shared.cancel_tx.subscribe(),
+                    self.session.clone(),
+                    self.events_tx.clone(),
+                )
+                .await?;
                 (self.history.len(), item)
             }
         };
+        if *self.shared.cancel_tx.borrow() {
+            bail!("interrupted by user");
+        }
         Ok(CompactionRollover { item, covered, waited_ms: waited.elapsed().as_millis() as u64 })
     }
 
@@ -139,10 +187,18 @@ impl Engine {
         let model = self.model.fork();
         let cfg = self.build_config();
         let snapshot = self.history.clone();
+        let (_bg_cancel_tx, bg_cancel_rx) = watch::channel(false);
         self.compactor = Some(Compactor::Running {
             epoch: self.epoch,
             covered: snapshot.len(),
-            task: tokio::spawn(compact_history(model, cfg, snapshot)),
+            task: tokio::spawn(compact_history(
+                model,
+                cfg,
+                snapshot,
+                bg_cancel_rx,
+                self.session.clone(),
+                self.events_tx.clone(),
+            )),
         });
         self.emit(AgentEvent::CompactionStarted { background: true });
     }
@@ -151,10 +207,16 @@ impl Engine {
     /// verbatim user words across the session chain, and everything after the snapshot.
     async fn roll_over(&mut self, how: CompactionRollover) -> Result<()> {
         const MAX_CARRIED_USER_WORDS: usize = 24;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            bail!("engine closed during compaction");
+        }
         let tokens_before = self.estimated_next_input();
-        let (prev_transcript, prev_conversation, all_user_words, prev_origin) = {
+        let (prev_session_id, chain_id, runs_chain_id, prev_transcript, prev_conversation, all_user_words, prev_origin) = {
             let s = self.session.lock().await;
             (
+                s.session_id.clone(),
+                s.chain_id.clone(),
+                s.runs_chain_id.clone(),
                 s.transcript_path.clone(),
                 s.conversation_path.clone(),
                 s.user_words(),
@@ -178,7 +240,15 @@ impl Engine {
             let state = if a.active.load(Ordering::SeqCst) { "working" } else { "idle" };
             live.push(format!("subagent {} · {state}", a.name));
         }
-        let git = git_status_short(&self.cwd);
+        for l in self.shared.loops.list() {
+            let every = crate::loops::format_interval(l.interval_secs);
+            live.push(format!(
+                "loop {} (every {every}) · {}",
+                l.id,
+                crate::broker::truncate_one_line(&l.prompt, 80)
+            ));
+        }
+        let git = git_status_short(&self.cwd, &self.home, self.broker.fence_mode()).await;
 
         let new_session = SessionStore::open(
             &self.home,
@@ -186,7 +256,15 @@ impl Engine {
             &self.cwd,
             &self.shared.model.lock().unwrap().slug.clone(),
             self.parent.as_ref(),
+            Some(&chain_id),
+            Some(&runs_chain_id),
+            Some(&prev_session_id),
+            Some(tail.len()),
         )?;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            crate::session::mark_session_closed(&self.home, &new_session.session_id);
+            bail!("engine closed during compaction");
+        }
         let writer = new_session.claim_writer()?;
         let _ = new_session.note_previous_conversation(&prev_conversation);
         if let Some(o) = &origin {
@@ -210,6 +288,9 @@ impl Engine {
             recent: &recent,
             live: &live,
             git_status: git.as_deref(),
+            latest_run_id: self.broker.run_store.latest_id(),
+            repl_preserved: true,
+            yolo: self.broker.fence_mode() == crate::security::FenceMode::Yolo,
             prev_conversation: &prev_conversation,
             prev_transcript: &prev_transcript,
             overflow_dir: &new_session.session_dir.join("handoff"),
@@ -218,6 +299,7 @@ impl Engine {
         self._writer = writer;
         *self.session.lock().await = new_session;
         *self.shared.session_id.lock().unwrap() = new_id.clone();
+        self.broker.clear_read_cache().await;
         self.prompt_cache_key = None;
         self.last_usage = TokenUsage::default();
         self.sent_len = 0;
@@ -242,11 +324,24 @@ impl Engine {
         // The same work continues: JS state stays, so the verbatim tail still holds.
         self.push(how.item).await;
         self.push(HistoryItem::notice(UserSource::Context, facts)).await;
+        // Re-inject the subagent identity notice after compaction so it retains its
+        // `message("parent", ...)` instructions across compactions.
+        if let Some(pc) = self.broker.engine.get().and_then(|e| e.parent_channel.as_ref()) {
+            self.push(HistoryItem::notice(
+                UserSource::Context,
+                super::agent_identity_notice(&pc.from, &pc.parent_name),
+            ))
+            .await;
+        }
         for i in tail {
             self.push(i).await;
         }
-        *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+        let snap_model = self.shared.model.lock().unwrap().slug.clone();
+        *self.shared.history_snapshot.lock().unwrap() = (snap_model, self.history.clone());
         let tokens_after: u64 = self.history.iter().map(approx_tokens).sum();
+        self.shared
+            .context_tokens
+            .store(tokens_after, Ordering::SeqCst);
         self.emit(AgentEvent::Compacted {
             new_session_id: new_id,
             prev_transcript_path: prev_transcript.display().to_string(),

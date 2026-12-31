@@ -33,6 +33,9 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A socket that doesn't answer an idle warm-up ping within this is replaced.
 const PONG_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Idle time between requests (e.g. during a long tool or subagent run) before probing
+/// the reused WebSocket with a Ping so we don't hang 15s on a half-open connection.
+const WS_IDLE_PING_AFTER: Duration = Duration::from_secs(30);
 const WARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_MAX_AGE: Duration = Duration::from_secs(45 * 60); // rotate before 60m server hard-close
 
@@ -67,6 +70,9 @@ pub struct RequestConfig {
     pub fast_tier: bool,
     pub session_id: String,
     pub tools: Vec<Value>,
+    /// Override `tool_choice` (defaults to `"auto"` when `tools` is non-empty; e.g. `Some("none")`
+    /// for `/btw` to keep the KV-cached tool prefix while disallowing tool calls).
+    pub tool_choice: Option<String>,
 }
 
 /// Streaming events emitted by the wire layer during a single model call.
@@ -263,6 +269,7 @@ struct WsState {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     connected_at: Instant,
+    last_used: Instant,
     last_response_id: Option<String>,
     last_input_len: usize,
     last_static_fingerprint: String,
@@ -287,7 +294,11 @@ impl CodexModel {
         body["input"] = Value::Array(input_values);
         if !cfg.tools.is_empty() {
             body["tools"] = Value::Array(cfg.tools.clone());
-            body["tool_choice"] = "auto".into();
+            body["tool_choice"] = cfg
+                .tool_choice
+                .as_deref()
+                .unwrap_or("auto")
+                .into();
             body["parallel_tool_calls"] = true.into();
         }
         let mut reasoning = json!({"effort": cfg.effort.as_wire()});
@@ -369,9 +380,11 @@ impl CodexModel {
             .map_err(|_| "ws connect timeout".to_owned())?
             .map_err(|e| e.to_string())?;
         tracing::debug!("ws connected in {}ms", started.elapsed().as_millis());
+        let now = Instant::now();
         Ok(WsState {
             stream,
-            connected_at: Instant::now(),
+            connected_at: now,
+            last_used: now,
             last_response_id: None,
             last_input_len: 0,
             last_static_fingerprint: String::new(),
@@ -390,6 +403,7 @@ impl CodexModel {
         let mut ws = self.ws.lock().await;
         if let Some(st) = ws.as_mut() {
             if st.connected_at.elapsed() < WS_MAX_AGE && answers_ping(&mut st.stream).await {
+                st.last_used = Instant::now();
                 return;
             }
             *ws = None;
@@ -411,9 +425,25 @@ impl CodexModel {
     ) -> std::result::Result<TurnOutput, WsAttemptError> {
         let mut ws_guard = self.ws.lock().await;
 
-        // Proactively rotate socket before 60-minute server close.
+        // Proactively rotate socket before 60-minute server close, and probe sockets
+        // that sat idle across long tool/subagent runs before reusing them.
         if ws_guard.as_ref().is_some_and(|st| st.connected_at.elapsed() >= WS_MAX_AGE) {
             *ws_guard = None;
+        } else if let Some(st) = ws_guard.as_mut()
+            && st.last_used.elapsed() >= WS_IDLE_PING_AFTER
+        {
+            let alive = tokio::select! {
+                _ = wait_cancelled(cancel_rx.clone()) => {
+                    *ws_guard = None;
+                    return Err(WsAttemptError::Cancelled(Vec::new()));
+                }
+                ok = answers_ping(&mut st.stream) => ok,
+            };
+            if alive {
+                st.last_used = Instant::now();
+            } else {
+                *ws_guard = None;
+            }
         }
 
         if ws_guard.is_none() {
@@ -474,6 +504,7 @@ impl CodexModel {
         };
 
         let out = self.complete(acc).await;
+        state.last_used = Instant::now();
         state.last_response_id = out.response_id.clone();
         state.last_input_len = history.len() + out.items.len();
         state.last_static_fingerprint = fp;
@@ -683,7 +714,12 @@ where
                         pong_deadline = None;
                         let val: Value = match serde_json::from_str(&txt) {
                             Ok(v) => v,
-                            Err(_) => continue,
+                            Err(e) => {
+                                tracing::warn!("malformed WebSocket JSON frame: {e}");
+                                return Err(WsAttemptError::ApiError(anyhow!(
+                                    "malformed WebSocket JSON frame: {e}"
+                                )));
+                            }
                         };
                         if let Some(err) = extract_stream_error(&val) {
                             if !saw_any_event
@@ -1015,6 +1051,7 @@ pub async fn generate_thread_title(http: &reqwest::Client, prompt: &str) -> Resu
         fast_tier: false,
         session_id: uuid::Uuid::now_v7().to_string(),
         tools: Vec::new(),
+        tool_choice: None,
     };
     let message = |role: &str, text: &str| json!({
         "type": "message", "role": role,

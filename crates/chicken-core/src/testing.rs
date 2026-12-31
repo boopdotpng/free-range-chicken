@@ -94,7 +94,11 @@ impl ScriptedModel {
     /// Responses that each answer only the conversation whose first user message contains its
     /// key, in order per key. Unkeyed (`""`) responses answer anyone.
     pub fn routed(responses: Vec<(&str, Vec<Step>)>) -> Self {
-        let m = Self::new(Vec::new());
+        Self::routed_with_token_delay(responses, Duration::ZERO)
+    }
+
+    pub fn routed_with_token_delay(responses: Vec<(&str, Vec<Step>)>, delay: Duration) -> Self {
+        let m = Self::with_token_delay(Vec::new(), delay);
         *m.inner.responses.lock().unwrap() = responses
             .into_iter()
             .map(|(k, r)| ((!k.is_empty()).then(|| k.to_string()), r))

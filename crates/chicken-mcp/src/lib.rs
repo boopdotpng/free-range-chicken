@@ -206,29 +206,53 @@ pub fn sanitize_ident(s: &str) -> String {
 
 /// Strictly project-scoped discovery: walks up from `cwd` to git root (or home boundary).
 /// Reads `.mcp.json` (Claude Code format) and merges optional timeout hints from `.codex/config.toml`.
-/// Never leaks servers from unrelated directories.
-pub fn discover_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
+/// Returns `(configs, warnings)` so malformed `.mcp.json` files are surfaced rather than silently skipped.
+pub fn discover_mcp_configs_with_warnings(cwd: &Path) -> (Vec<McpServerConfig>, Vec<String>) {
     // Load from root down to cwd so closer directories override.
     let mut map = HashMap::new();
     let mut codex_timeouts = HashMap::new();
+    let mut warnings = Vec::new();
     for dir in project_ancestors(cwd) {
         if let Ok(raw) = std::fs::read_to_string(dir.join(".codex/config.toml"))
             && let Ok(val) = toml::from_str::<toml::Value>(&raw)
             && let Some(tbl) = val.get("mcp_servers").and_then(toml::Value::as_table)
         {
             for (k, v) in tbl {
-                if let Some(t) = v.get("tool_timeout_sec").and_then(toml::Value::as_integer) {
-                    codex_timeouts.insert(k.clone(), t.max(30) as u64);
+                if let Some(t) = v.get("tool_timeout_sec").and_then(toml::Value::as_integer)
+                    && t > 0
+                {
+                    codex_timeouts.insert(k.clone(), t as u64);
                 }
             }
         }
-        let Ok(raw) = std::fs::read_to_string(dir.join(".mcp.json")) else { continue };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
-        let Some(servers) = val["mcpServers"].as_object() else { continue };
+        let mcp_path = dir.join(".mcp.json");
+        let raw = match std::fs::read_to_string(&mcp_path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warnings.push(format!("{}: {e}", mcp_path.display()));
+                continue;
+            }
+        };
+        let val = match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("invalid JSON in {}: {e}", mcp_path.display()));
+                continue;
+            }
+        };
+        let Some(servers) = val["mcpServers"].as_object() else {
+            warnings.push(format!("{}: missing \"mcpServers\" object", mcp_path.display()));
+            continue;
+        };
         for (name, spec) in servers {
             let command = spec["command"].as_str().map(str::to_owned);
             let url = spec["url"].as_str().map(str::to_owned);
             if command.is_none() && url.is_none() {
+                warnings.push(format!(
+                    "{}: MCP server '{name}' missing both 'command' and 'url'",
+                    mcp_path.display()
+                ));
                 continue;
             }
             // Keep valid entries even if individual args, env vars or headers aren't strings.
@@ -252,7 +276,11 @@ pub fn discover_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
     }
     let mut out: Vec<_> = map.into_values().collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    (out, warnings)
+}
+
+pub fn discover_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
+    discover_mcp_configs_with_warnings(cwd).0
 }
 
 enum Transport {
@@ -405,17 +433,32 @@ impl StdioClient {
             };
             map.insert(id, tx);
         }
-        if let Err(e) = self
-            .send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await
-        {
-            if let Some(map) = self.pending.lock().await.as_mut() {
-                map.remove(&id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let send_res = tokio::time::timeout_at(
+            deadline,
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})),
+        )
+        .await;
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if let Some(map) = self.pending.lock().await.as_mut() {
+                    map.remove(&id);
+                }
+                return Err(e);
             }
-            return Err(e);
+            Err(_) => {
+                if let Some(map) = self.pending.lock().await.as_mut() {
+                    map.remove(&id);
+                }
+                return Err(anyhow!(McpError::new(
+                    McpErrorKind::Timeout,
+                    format!("MCP call '{method}' timed out sending after {}s", timeout.as_secs()),
+                )));
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!(McpError::new(
                 McpErrorKind::Transport,
@@ -425,13 +468,16 @@ impl StdioClient {
                 if let Some(map) = self.pending.lock().await.as_mut() {
                     map.remove(&id);
                 }
-                // Best-effort cancellation notification
-                let _ = self
-                    .notify(
+                // Best-effort cancellation notification, strictly bounded so a blocked stdio pipe
+                // never stalls past timeout.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    self.notify(
                         "notifications/cancelled",
                         json!({ "requestId": id, "reason": "timeout" }),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 Err(anyhow!(McpError::new(
                     McpErrorKind::Timeout,
                     format!("MCP call '{method}' timed out after {}s", timeout.as_secs()),
@@ -752,9 +798,7 @@ impl McpManager {
         if list.is_empty() {
             return String::new();
         }
-        let mut out = String::from(
-            "Connected MCP servers (inspect with `mcp.tools(server)` / `mcp.describe(server, tool)` in `code`, or call `mcp`):\n",
-        );
+        let mut out = String::from("Connected MCP servers:\n");
         for s in list {
             let names: Vec<&str> = s.tools.iter().map(|t| t.name.as_str()).collect();
             out.push_str(&format!(
@@ -838,7 +882,7 @@ impl McpManager {
             out.push_str(inst);
             out.push('\n');
         }
-        out.push_str("\n## Tools (pass `tool` with `describe: true` or `mcp.describe(server, tool)` for full schema)\n");
+        out.push_str("\n## Tools\n");
         for t in &srv.summary.tools {
             out.push_str(&format!("- {}: {}", t.name, t.summary()));
             if let Some(ann) = &t.annotations {

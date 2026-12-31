@@ -8,10 +8,60 @@
 use crate::images::{self, Gallery, Graphics};
 use crate::ui::{Canvas, Placement};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
-use ratatui::DefaultTerminal;
-use ratatui::layout::Rect;
+use crossterm::terminal::EndSynchronizedUpdate;
+use ratatui::backend::{Backend as _, CrosstermBackend};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const MAX_KITTY_CACHED: usize = 64;
+
+/// A full-width vertical region whose content shifted by `delta` rows (`> 0`: content moved
+/// down / scrolled toward older lines; `< 0`: content moved up / scrolled toward newer lines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollHint {
+    pub rect: Rect,
+    pub delta: i32,
+}
+
+/// In-memory writer backing `CrosstermBackend` so an entire synchronized frame (sync-begin,
+/// optional `DECSTBM` shift, cell diff, cursor, OSC 8 links, images, sync-end) goes out in one
+/// `write_all` + one `flush`.
+#[derive(Clone, Default)]
+struct FrameBuf(Arc<Mutex<Vec<u8>>>);
+
+impl FrameBuf {
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn push_str(&self, s: &str) {
+        self.0.lock().unwrap().extend_from_slice(s.as_bytes());
+    }
+
+    fn flush_to_stdout(&self) -> io::Result<()> {
+        let buf = self.0.lock().unwrap();
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&buf)?;
+        stdout.flush()
+    }
+}
+
+impl io::Write for FrameBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
@@ -32,11 +82,20 @@ pub enum Progress {
 }
 
 pub struct Term {
-    term: DefaultTerminal,
+    frame_buf: FrameBuf,
+    backend: CrosstermBackend<FrameBuf>,
+    prev_buf: Buffer,
+    curr_buf: Buffer,
+    hidden_cursor: bool,
+    prev_had_links: bool,
     graphics: Graphics,
     mouse: bool,
-    /// Protocol images currently on screen, with the screen size they were placed at.
+    /// Protocol images currently visible on screen, with the screen size they were placed at.
     placed: Vec<(Placement, Rect)>,
+    /// Kitty image IDs whose PNG bytes are still resident in terminal RAM (LRU order, oldest first).
+    kitty_uploaded: Vec<(u32, PathBuf)>,
+    /// True when an iTerm2/WezTerm protocol image upload was deferred while actively scrolling.
+    deferred_iterm: bool,
     last_title: String,
     last_progress: Progress,
     last_progress_sent: std::time::Instant,
@@ -110,14 +169,23 @@ impl Term {
         });
         let restore = Restore;
         enter_screen(mouse)?;
-        let term =
-            DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
+        let frame_buf = FrameBuf(Arc::new(Mutex::new(Vec::with_capacity(64 * 1024))));
+        let backend = CrosstermBackend::new(frame_buf.clone());
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = Rect::new(0, 0, cols, rows);
         Ok((
             Self {
-                term,
+                frame_buf,
+                backend,
+                prev_buf: Buffer::empty(area),
+                curr_buf: Buffer::empty(area),
+                hidden_cursor: false,
+                prev_had_links: false,
                 graphics: Graphics::detect(),
                 mouse,
                 placed: Vec::new(),
+                kitty_uploaded: Vec::new(),
+                deferred_iterm: false,
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
                 last_progress_sent: std::time::Instant::now(),
@@ -152,6 +220,10 @@ impl Term {
 
     pub fn graphics(&self) -> Graphics {
         self.graphics
+    }
+
+    pub fn has_deferred_iterm(&self) -> bool {
+        self.deferred_iterm
     }
 
     /// Update the terminal window/tab title (OSC 0) and native progress indicator (OSC 9;4),
@@ -200,88 +272,324 @@ impl Term {
         stdout.flush()
     }
 
-    pub fn draw(&mut self, gallery: &Gallery, paint: impl FnOnce(Rect, &mut Canvas)) -> io::Result<()> {
-        crossterm::execute!(io::stdout(), BeginSynchronizedUpdate)?;
-        let mut links = Vec::new();
-        let mut placements = Vec::new();
-        let mut area = Rect::default();
-        let result = self.term.draw(|frame| {
-            area = frame.area();
-            let mut canvas = Canvas::new(frame.buffer_mut());
-            paint(area, &mut canvas);
-            let cursor = canvas.cursor;
-            links = std::mem::take(&mut canvas.links);
-            placements = std::mem::take(&mut canvas.placements);
-            if let Some(c) = cursor {
-                frame.set_cursor_position(c);
+    pub fn draw(
+        &mut self,
+        gallery: &Gallery,
+        scrolling: bool,
+        paint: impl FnOnce(Rect, &mut Canvas) -> Option<ScrollHint>,
+    ) -> io::Result<()> {
+        let (cols, rows) = crossterm::terminal::size()?;
+        let area = Rect::new(0, 0, cols, rows);
+        let resized = area != self.curr_buf.area;
+        if resized {
+            self.prev_buf = Buffer::empty(area);
+            self.curr_buf = Buffer::empty(area);
+        } else {
+            self.curr_buf.reset();
+        }
+
+        let mut canvas = Canvas::new(&mut self.curr_buf);
+        let scroll_hint = paint(area, &mut canvas);
+        let cursor = canvas.cursor;
+        let links = std::mem::take(&mut canvas.links);
+        let placements = std::mem::take(&mut canvas.placements);
+
+        self.frame_buf.clear();
+        self.frame_buf.push_str("\x1b[?2026h");
+        if resized {
+            // `CSI 2J` may free unplaced graphics in Kitty/Ghostty; reset our upload cache and
+            // explicitly clear prior placements so visible images re-upload cleanly after resize.
+            if (!self.placed.is_empty() || !self.kitty_uploaded.is_empty())
+                && let Some(del) = images::protocol_delete_all(self.graphics)
+            {
+                self.frame_buf.push_str(&del);
             }
-        });
-        let mut out = String::new();
+            self.placed.clear();
+            self.kitty_uploaded.clear();
+            self.frame_buf.push_str("\x1b[0m\x1b[2J");
+        }
+
+        let mut want: Vec<_> = placements.into_iter().map(|p| (p, area)).collect();
+
+        // Hardware scroll-region optimization (`DECSTBM` + `IL`/`DL`): shift unchanged transcript
+        // rows on the terminal and in `prev_buf`, then let `diff_iter` paint only newly exposed
+        // (or changed) cells. Self-healing even if any cell inside the region also changed.
+        if !resized
+            && !self.prev_had_links
+            && links.is_empty()
+            && self.placed.is_empty()
+            && want.is_empty()
+            && let Some(hint) = scroll_hint
+            && can_scroll_region(area, hint)
+        {
+            self.frame_buf.push_str(&decstbm_shift_seq(hint.rect, hint.delta));
+            shift_buffer_rows(
+                &mut self.prev_buf,
+                hint.rect.top(),
+                hint.rect.bottom(),
+                hint.delta,
+            );
+        }
+
+        let updates: Vec<_> = self.prev_buf.diff_iter(&self.curr_buf).collect();
+        // iTerm2 inline images live in terminal cells, so any diff update touching a placed
+        // image rect (e.g. mouse drag selection / clear) overwrites pixels; force re-upload.
+        let iterm_touched = self.graphics == Graphics::Iterm
+            && !self.placed.is_empty()
+            && self.placed.iter().any(|(p, _)| {
+                updates
+                    .iter()
+                    .any(|(x, y, _)| p.rect.contains(Position { x: *x, y: *y }))
+            });
+        self.backend.draw(updates.into_iter())?;
+        if iterm_touched {
+            self.placed.clear();
+        }
+        match cursor {
+            None => {
+                if !self.hidden_cursor {
+                    self.backend.hide_cursor()?;
+                    self.hidden_cursor = true;
+                }
+            }
+            Some((x, y)) => {
+                self.backend.set_cursor_position(Position { x, y })?;
+                if self.hidden_cursor {
+                    self.backend.show_cursor()?;
+                    self.hidden_cursor = false;
+                }
+            }
+        }
+        std::mem::swap(&mut self.prev_buf, &mut self.curr_buf);
+
         // Links go out after every drawn frame: the diff may have rewritten their cells.
         for link in &links {
             let url = strip_ctrl(&link.url);
             let text = strip_ctrl(&link.text);
-            out.push_str(&format!(
-                "\x1b7\x1b[{};{}H\x1b[0m\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\\x1b8",
+            let mut sgr = String::from("\x1b[0");
+            if link.underlined {
+                sgr.push_str(";4");
+            }
+            if let Some(ratatui::style::Color::Rgb(r, g, b)) = link.fg {
+                sgr.push_str(&format!(";38;2;{r};{g};{b}"));
+            }
+            sgr.push('m');
+            self.frame_buf.push_str(&format!(
+                "\x1b7\x1b[{};{}H{sgr}\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\\x1b[0m\x1b8",
                 link.y + 1,
                 link.x + 1,
                 url,
                 text
             ));
         }
-        let mut want: Vec<_> = placements.into_iter().map(|p| (p, area)).collect();
-        if want != self.placed {
-            // Keep image data in Kitty RAM when the same (id, path) merely scrolled.
-            let kitty = self.graphics == Graphics::Kitty;
-            let uploaded = |list: &[(Placement, Rect)], p: &Placement| {
-                kitty && list.iter().any(|(other, _)| other.id == p.id && other.path == p.path)
-            };
-            for (old, _) in &self.placed {
-                if !uploaded(&want, old)
-                    && let Some(seq) = images::protocol_delete(self.graphics, old.id)
-                {
-                    out.push_str(&seq);
+        self.prev_had_links = !links.is_empty();
+
+        match self.graphics {
+            Graphics::Halfblocks => {
+                self.placed.clear();
+                self.deferred_iterm = false;
+            }
+            Graphics::Kitty => {
+                self.deferred_iterm = false;
+                if want != self.placed {
+                    let mut seq = String::new();
+                    // Hide placements that scrolled out (`d=i`) while keeping PNG bytes in terminal RAM.
+                    for (old, _) in &self.placed {
+                        let kept = want
+                            .iter()
+                            .any(|(w, _)| w.id == old.id && w.path == old.path);
+                        if !kept
+                            && let Some(s) = images::protocol_hide(Graphics::Kitty, old.id)
+                        {
+                            seq.push_str(&s);
+                        }
+                    }
+                    let mut retained = Vec::with_capacity(want.len());
+                    for entry in want {
+                        if self.placed.contains(&entry) {
+                            touch_kitty(&mut self.kitty_uploaded, entry.0.id, &entry.0.path);
+                            retained.push(entry);
+                            continue;
+                        }
+                        let (p, _) = &entry;
+                        let Rect { x, y, width, height } = p.rect;
+                        let already_uploaded = self
+                            .kitty_uploaded
+                            .iter()
+                            .any(|(id, path)| *id == p.id && *path == p.path);
+                        if already_uploaded {
+                            if let Some(s) = images::protocol_reposition(
+                                Graphics::Kitty,
+                                p.id,
+                                x,
+                                y,
+                                width,
+                                height,
+                            ) {
+                                seq.push_str(&s);
+                                touch_kitty(&mut self.kitty_uploaded, p.id, &p.path);
+                                retained.push(entry);
+                            }
+                            continue;
+                        }
+                        // If a different image reused this ID, free the stale upload first.
+                        if let Some(pos) = self.kitty_uploaded.iter().position(|(id, _)| *id == p.id) {
+                            self.kitty_uploaded.remove(pos);
+                            if let Some(s) = images::protocol_delete(Graphics::Kitty, p.id) {
+                                seq.push_str(&s);
+                            }
+                        }
+                        let Some(thumb) = gallery.thumb(&p.path) else { continue };
+                        let Some(s) = images::protocol_image(
+                            Graphics::Kitty,
+                            p.id,
+                            &thumb,
+                            x,
+                            y,
+                            width,
+                            height,
+                        ) else {
+                            continue;
+                        };
+                        seq.push_str(&s);
+                        self.kitty_uploaded.push((p.id, p.path.clone()));
+                        retained.push(entry);
+                    }
+                    // Evict oldest off-screen Kitty uploads past the RAM cap.
+                    while self.kitty_uploaded.len() > MAX_KITTY_CACHED {
+                        let evict = self.kitty_uploaded.iter().position(|(id, path)| {
+                            !retained.iter().any(|(p, _)| p.id == *id && p.path == *path)
+                        });
+                        let Some(idx) = evict else { break };
+                        let (evict_id, _) = self.kitty_uploaded.remove(idx);
+                        if let Some(s) = images::protocol_delete(Graphics::Kitty, evict_id) {
+                            seq.push_str(&s);
+                        }
+                    }
+                    self.placed = retained;
+                    self.frame_buf.push_str(&seq);
                 }
             }
-            want.retain(|entry| {
-                if kitty && self.placed.contains(entry) {
-                    return true;
+            Graphics::Iterm => {
+                if want != self.placed {
+                    if scrolling && !want.is_empty() {
+                        // Defer multi-MB base64 PNG uploads while actively scrolling; halfblocks
+                        // render smoothly underneath and the settle timer uploads once at rest.
+                        self.placed.clear();
+                        self.deferred_iterm = true;
+                    } else {
+                        self.deferred_iterm = false;
+                        let mut seq = String::new();
+                        want.retain(|(p, _)| {
+                            let Rect { x, y, width, height } = p.rect;
+                            let Some(thumb) = gallery.thumb(&p.path) else { return false };
+                            let Some(s) = images::protocol_image(
+                                Graphics::Iterm,
+                                p.id,
+                                &thumb,
+                                x,
+                                y,
+                                width,
+                                height,
+                            ) else {
+                                return false;
+                            };
+                            seq.push_str(&s);
+                            true
+                        });
+                        self.placed = want;
+                        self.frame_buf.push_str(&seq);
+                    }
+                } else if !scrolling {
+                    self.deferred_iterm = false;
                 }
-                let (p, _) = entry;
-                let Rect { x, y, width, height } = p.rect;
-                if uploaded(&self.placed, p)
-                    && let Some(seq) = images::protocol_reposition(self.graphics, p.id, x, y, width, height)
-                {
-                    out.push_str(&seq);
-                    return true;
-                }
-                let Some(thumb) = gallery.thumb(&p.path) else { return false };
-                let Some(seq) = images::protocol_image(self.graphics, p.id, &thumb, x, y, width, height)
-                    else { return false };
-                out.push_str(&seq);
-                true
-            });
-            self.placed = want;
+            }
         }
-        let mut stdout = io::stdout();
-        stdout.write_all(out.as_bytes())?;
-        crossterm::execute!(stdout, EndSynchronizedUpdate)?;
-        result.map(|_| ())
+
+        self.frame_buf.push_str("\x1b[?2026l");
+        self.frame_buf.flush_to_stdout()
     }
 
     /// Hand the terminal to another program (Vim) and take it back afterwards.
     pub async fn suspend<T>(&mut self, run: impl Future<Output = T>) -> io::Result<T> {
-        let had_images = !self.placed.is_empty();
+        let had_images = !self.placed.is_empty() || !self.kitty_uploaded.is_empty();
         self.placed.clear();
+        self.kitty_uploaded.clear();
+        self.deferred_iterm = false;
         self.last_progress = Progress::Hidden;
         leave_screen(had_images.then_some(self.graphics), false)?;
         let result = run.await;
         enter_screen(self.mouse)?;
-        // Start with an empty diff buffer. Terminal::clear asks the TTY for a cursor
-        // position, which can block over SSH or consume input meant for the composer.
-        self.term =
-            DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
+        // Start with an empty diff buffer so the first frame back repaints everything cleanly.
+        self.frame_buf.clear();
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = Rect::new(0, 0, cols, rows);
+        self.prev_buf = Buffer::empty(area);
+        self.curr_buf = Buffer::empty(area);
+        self.hidden_cursor = false;
+        self.prev_had_links = false;
         Ok(result)
+    }
+}
+
+fn touch_kitty(lru: &mut Vec<(u32, PathBuf)>, id: u32, path: &std::path::Path) {
+    if let Some(pos) = lru.iter().position(|(i, p)| *i == id && p == path) {
+        let entry = lru.remove(pos);
+        lru.push(entry);
+    }
+}
+
+fn can_scroll_region(area: Rect, hint: ScrollHint) -> bool {
+    let shift = hint.delta.unsigned_abs();
+    hint.delta != 0
+        && area.width > 0
+        && hint.rect.x == 0
+        && hint.rect.width == area.width
+        && hint.rect.height >= 4
+        && hint.rect.bottom() <= area.height
+        && shift < (hint.rect.height as u32 / 2).max(1)
+}
+
+/// VT102 `DECSTBM` + `IL`/`DL` sequence to shift a full-width horizontal band in-place.
+fn decstbm_shift_seq(rect: Rect, delta: i32) -> String {
+    let top = rect.top() + 1;
+    let bot = rect.bottom();
+    let n = delta.unsigned_abs();
+    let op = if delta > 0 { 'L' } else { 'M' };
+    format!("\x1b[0m\x1b[{top};{bot}r\x1b[{top};1H\x1b[{n}{op}\x1b[r")
+}
+
+/// Shift rows in `buf` within `top..bottom` by `delta` (`> 0` moves content down, `< 0` moves up),
+/// clearing newly revealed rows to `Cell::default()`, matching [`decstbm_shift_seq`].
+fn shift_buffer_rows(buf: &mut Buffer, top: u16, bottom: u16, delta: i32) {
+    let w = buf.area.width as usize;
+    if w == 0 || top >= bottom || delta == 0 {
+        return;
+    }
+    let h = (bottom - top) as usize;
+    let shift = delta.unsigned_abs() as usize;
+    if shift >= h {
+        return;
+    }
+    let start = top as usize * w;
+    let end = bottom as usize * w;
+    let slice = &mut buf.content[start..end];
+    let cells = shift * w;
+    if delta > 0 {
+        for i in (cells..slice.len()).rev() {
+            slice[i] = slice[i - cells].clone();
+        }
+        for c in &mut slice[..cells] {
+            c.reset();
+        }
+    } else {
+        for i in 0..(slice.len() - cells) {
+            slice[i] = slice[i + cells].clone();
+        }
+        let tail = slice.len() - cells;
+        for c in &mut slice[tail..] {
+            c.reset();
+        }
     }
 }
 
@@ -549,5 +857,56 @@ mod theme_tests {
             extract_selection_from_buffer(&buf, (8, 0), (6, 2)),
             "world\n  second line\n  third"
         );
+    }
+
+    #[test]
+    fn decstbm_scroll_shifts_prev_buffer_and_emits_vt102_sequences() {
+        let area = Rect::new(0, 0, 6, 6);
+        let region = Rect::new(0, 1, 6, 4);
+        assert!(can_scroll_region(area, ScrollHint { rect: region, delta: 1 }));
+        assert!(!can_scroll_region(area, ScrollHint { rect: region, delta: 2 }));
+        assert_eq!(
+            decstbm_shift_seq(region, 1),
+            "\x1b[0m\x1b[2;5r\x1b[2;1H\x1b[1L\x1b[r"
+        );
+        assert_eq!(
+            decstbm_shift_seq(region, -1),
+            "\x1b[0m\x1b[2;5r\x1b[2;1H\x1b[1M\x1b[r"
+        );
+
+        // Shift content down by 1 (scroll up toward older lines): row 1 cleared, rows 1..4 shift to 2..5.
+        let mut buf = Buffer::with_lines(["HDR   ", "row 1 ", "row 2 ", "row 3 ", "row 4 ", "FTR   "]);
+        shift_buffer_rows(&mut buf, region.top(), region.bottom(), 1);
+        assert_eq!(
+            buf,
+            Buffer::with_lines(["HDR   ", "      ", "row 1 ", "row 2 ", "row 3 ", "FTR   "])
+        );
+
+        // Shift content up by 1 (scroll down toward newer lines): row 4 cleared, rows 2..5 shift to 1..4.
+        let mut buf2 = Buffer::with_lines(["HDR   ", "row 1 ", "row 2 ", "row 3 ", "row 4 ", "FTR   "]);
+        shift_buffer_rows(&mut buf2, region.top(), region.bottom(), -1);
+        assert_eq!(
+            buf2,
+            Buffer::with_lines(["HDR   ", "row 2 ", "row 3 ", "row 4 ", "      ", "FTR   "])
+        );
+
+        // Zero-width terminal never attempts a scroll-region shift.
+        assert!(!can_scroll_region(
+            Rect::new(0, 0, 0, 6),
+            ScrollHint { rect: Rect::new(0, 1, 0, 4), delta: 1 }
+        ));
+
+        // Wide CJK cells + styled background rows shift intact without corrupting skip cells.
+        let mut wide = Buffer::empty(Rect::new(0, 0, 6, 4));
+        let bg = ratatui::style::Style::new().bg(ratatui::style::Color::Rgb(20, 20, 20));
+        wide.set_string(0, 1, "你好ab", bg);
+        wide.set_string(0, 2, "世界cd", bg);
+        shift_buffer_rows(&mut wide, 0, 4, 1);
+        assert_eq!(wide[(0, 2)].symbol(), "你");
+        assert_eq!(wide[(2, 2)].symbol(), "好");
+        assert_eq!(wide[(4, 2)].symbol(), "a");
+        assert_eq!(wide[(0, 2)].bg, ratatui::style::Color::Rgb(20, 20, 20));
+        assert_eq!(wide[(0, 0)].symbol(), " ");
+        assert_eq!(wide[(0, 0)].bg, ratatui::style::Color::Reset);
     }
 }

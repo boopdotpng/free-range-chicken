@@ -13,7 +13,12 @@ use uuid::Uuid;
 
 pub struct SessionStore {
     pub session_id: String,
+    /// Root session ID of THIS engine's own compaction chain (`P1` for `P1 -> P2`, `C1` for `C1 -> C2`).
+    pub chain_id: String,
+    /// Root session ID of the top-level thread tree, shared by `runs.sqlite` across parent & subagents.
+    pub runs_chain_id: String,
     pub session_dir: PathBuf,
+    pub runs_db_path: PathBuf,
     pub events_path: PathBuf,
     pub transcript_path: PathBuf,
     /// The conversation without tool traffic: user messages, model prose, and one line per
@@ -27,12 +32,17 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         home: &Path,
         resume: Option<&str>,
         cwd: &Path,
         model: &str,
         parent: Option<&ParentLink>,
+        chain_id: Option<&str>,
+        runs_chain_id: Option<&str>,
+        prev_session: Option<&str>,
+        carried: Option<usize>,
     ) -> Result<Self> {
         let session_id = match resume {
             Some(id) => Uuid::parse_str(id).context("invalid session id")?,
@@ -45,7 +55,7 @@ impl SessionStore {
             resume.is_none() || events_path.is_file(),
             "session {session_id} not found"
         );
-        if resume.is_some() {
+        let (resolved_chain_id, resolved_runs_chain_id) = if resume.is_some() {
             let (meta, _) = read_header(&events_path)?;
             ensure!(
                 meta.session_id == session_id,
@@ -56,7 +66,25 @@ impl SessionStore {
                 "this thread belongs to {}; run chicken resume there",
                 meta.cwd.display()
             );
-        }
+            let own = meta.chain_id.unwrap_or_else(|| session_id.clone());
+            let runs = meta
+                .runs_chain_id
+                .or_else(|| runs_chain_id.map(str::to_owned))
+                .unwrap_or_else(|| own.clone());
+            (own, runs)
+        } else {
+            let own = chain_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| session_id.clone());
+            let runs = runs_chain_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| own.clone());
+            (own, runs)
+        };
+        let runs_db_path = home
+            .join("sessions")
+            .join(&resolved_runs_chain_id)
+            .join("runs.sqlite");
         let logs_dir = session_dir.join("logs");
         let attachments_dir = session_dir.join("attachments");
         fs::create_dir_all(&logs_dir)?;
@@ -82,10 +110,16 @@ impl SessionStore {
                 &json!({
                     "type": "session_meta",
                     "session_id": session_id,
+                    "chain_id": resolved_chain_id,
+                    "runs_chain_id": resolved_runs_chain_id,
+                    "prev_session": prev_session,
+                    "carried": carried,
                     "cwd": cwd.display().to_string(),
                     "model": model,
                     "subagent": parent.is_some(),
                     "parent_session": parent.map(|p| &p.session_id),
+                    "parent_chain": parent.map(|p| &p.parent_chain),
+                    "agent_name": parent.map(|p| &p.name),
                     "title": parent.map(|p| &p.title),
                     "timestamp": Utc::now().to_rfc3339()
                 })
@@ -94,7 +128,10 @@ impl SessionStore {
 
         Ok(Self {
             session_id,
+            chain_id: resolved_chain_id,
+            runs_chain_id: resolved_runs_chain_id,
             session_dir,
+            runs_db_path,
             events_path,
             transcript_path,
             conversation_path,
@@ -262,8 +299,14 @@ impl SessionStore {
                 .map(|w| w.text)
                 .collect::<std::collections::HashSet<_>>()
         });
-        let raw = fs::read_to_string(&self.events_path)?;
-        for (index, line) in raw.lines().enumerate() {
+        let raw = fs::read(&self.events_path)?;
+        let lines = split_byte_lines(&raw);
+        let last_idx = lines.len().saturating_sub(1);
+        let mut truncated_at: Option<usize> = None;
+        for (index, (line_start, slice)) in lines.iter().enumerate() {
+            if slice.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
             let location = || {
                 format!(
                     "invalid history at {}:{}",
@@ -271,7 +314,18 @@ impl SessionStore {
                     index + 1
                 )
             };
-            let mut val: serde_json::Value = serde_json::from_str(line).with_context(location)?;
+            let mut val: serde_json::Value = match serde_json::from_slice(slice) {
+                Ok(v) => v,
+                // Power loss / SIGKILL can leave a partial final line (even mid-UTF-8 char);
+                // recover everything before it and truncate the corrupted tail on disk so
+                // subsequent appends never glue onto it.
+                Err(e) if index == last_idx && index > 0 => {
+                    tracing::warn!("ignoring truncated trailing history line ({}): {e}", location());
+                    truncated_at = Some(*line_start);
+                    break;
+                }
+                Err(e) => return Err(e).with_context(location),
+            };
             if val["type"] == "history" {
                 let mut item = serde_json::from_value(val["item"].take()).with_context(location)?;
                 if let HistoryItem::User { source, text, audio, .. } = &mut item {
@@ -285,6 +339,20 @@ impl SessionStore {
                 }
                 out.push(item);
             }
+        }
+        if let Some(pos) = truncated_at {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&self.events_path) {
+                let _ = f.set_len(pos as u64);
+                let _ = f.flush();
+            }
+        } else if !raw.is_empty() && !raw.ends_with(b"\n") {
+            if let Ok(mut f) = append_file(&self.events_path) {
+                let _ = f.write_all(b"\n");
+            }
+        }
+        let repaired_outputs = repair_unpaired_tool_calls(&mut out);
+        for item in &repaired_outputs {
+            let _ = self.append_history(item);
         }
         Ok(out)
     }
@@ -334,6 +402,7 @@ impl SessionStore {
         &self,
         model: &str,
         effort: &str,
+        fast: bool,
         usage: &TokenUsage,
         tool_calls: u64,
         tool_errors: u64,
@@ -344,16 +413,17 @@ impl SessionStore {
         let conn = self.telemetry.lock().unwrap();
         let mut insert = conn.prepare_cached(
             "INSERT INTO turn_telemetry (
-                session_id, ts, model, effort,
+                session_id, ts, model, effort, fast,
                 input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
                 tool_calls, tool_errors, duplicate_reads, wall_ms, aborted
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         insert.execute(params![
             self.session_id,
             Utc::now().to_rfc3339(),
             model,
             effort,
+            if fast { 1i64 } else { 0i64 },
             usage.input_tokens as i64,
             usage.cached_input_tokens as i64,
             usage.output_tokens as i64,
@@ -375,10 +445,14 @@ impl SessionStore {
     }
 }
 
-/// Recorded in a subagent's thread header so its parent can list it after a restart.
+/// Recorded in a subagent's thread header so its parent can list and restore it after a restart.
 #[derive(Debug, Clone)]
 pub struct ParentLink {
     pub session_id: String,
+    /// Root session ID of the parent's compaction chain, so children survive parent compaction.
+    pub parent_chain: String,
+    /// Wire name under the parent, e.g. `agent-1`.
+    pub name: String,
     /// The task the subagent was given, as its thread title.
     pub title: String,
 }
@@ -386,13 +460,403 @@ pub struct ParentLink {
 #[derive(serde::Deserialize)]
 struct Header {
     session_id: String,
+    #[serde(default)]
+    chain_id: Option<String>,
+    #[serde(default)]
+    runs_chain_id: Option<String>,
+    #[serde(default)]
+    prev_session: Option<String>,
+    #[serde(default)]
+    carried: Option<usize>,
     cwd: PathBuf,
     #[serde(default)]
     subagent: bool,
     #[serde(default)]
     parent_session: Option<String>,
     #[serde(default)]
+    parent_chain: Option<String>,
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
     title: Option<String>,
+}
+
+/// Mark a subagent session as explicitly closed so it is not resurrected on `/resume`.
+pub fn mark_session_closed(home: &Path, session_id: &str) {
+    let dir = home.join("sessions").join(session_id);
+    if dir.is_dir() {
+        let _ = fs::write(dir.join("closed"), b"");
+    }
+}
+
+pub fn is_session_closed(home: &Path, session_id: &str) -> bool {
+    home.join("sessions").join(session_id).join("closed").exists()
+}
+
+/// Metadata for a subagent thread eligible to be re-attached on `/resume`.
+#[derive(Debug, Clone)]
+pub struct ChildThread {
+    pub id: String,
+    pub name: Option<String>,
+    pub title: String,
+    pub modified: SystemTime,
+}
+
+/// Pair any `ToolCall` that never got a `ToolOutput` (e.g. crash / `SIGKILL` mid-tool) so the
+/// Responses API accepts replay on `/resume`. Returns any synthetic outputs added.
+fn repair_unpaired_tool_calls(history: &mut Vec<HistoryItem>) -> Vec<HistoryItem> {
+    let answered: std::collections::HashSet<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            HistoryItem::ToolOutput { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut repaired = Vec::with_capacity(history.len());
+    let mut synthesized = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let flush = |pending: &mut Vec<(String, bool)>,
+                 dst: &mut Vec<HistoryItem>,
+                 synth: &mut Vec<HistoryItem>| {
+        for (call_id, is_custom) in pending.drain(..) {
+            let item = HistoryItem::ToolOutput {
+                call_id,
+                is_custom,
+                output: "[interrupted: harness stopped before this tool finished]".into(),
+                images: Vec::new(),
+            };
+            synth.push(item.clone());
+            dst.push(item);
+        }
+    };
+    for item in history.drain(..) {
+        match &item {
+            HistoryItem::ToolCall { call_id, is_custom, .. } => {
+                if !answered.contains(call_id) {
+                    pending.push((call_id.clone(), *is_custom));
+                }
+                repaired.push(item);
+            }
+            HistoryItem::ToolOutput { .. } => {
+                repaired.push(item);
+            }
+            _ => {
+                flush(&mut pending, &mut repaired, &mut synthesized);
+                repaired.push(item);
+            }
+        }
+    }
+    flush(&mut pending, &mut repaired, &mut synthesized);
+    *history = repaired;
+    synthesized
+}
+
+/// Split raw bytes on `\n` (trimming trailing `\r`), returning `(byte_offset, line_bytes)`.
+fn split_byte_lines(raw: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        let end = match raw[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                pos += rel + 1;
+                start + rel
+            }
+            None => {
+                pos = raw.len();
+                raw.len()
+            }
+        };
+        let mut slice = &raw[start..end];
+        if slice.ends_with(b"\r") {
+            slice = &slice[..slice.len() - 1];
+        }
+        out.push((start, slice));
+    }
+    out
+}
+
+/// Load the full display history across a compaction chain (oldest segment first) for UI
+/// scrollback on `/resume`. Model replay still uses only the current session's `load_history()`.
+pub fn load_chain_history(home: &Path, session_id: &str) -> Result<Vec<HistoryItem>> {
+    const MAX_SEGMENTS: usize = 64;
+    let mut segments: Vec<(bool, Option<usize>, Vec<HistoryItem>)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cur = Some(session_id.to_owned());
+
+    while let Some(id) = cur.take() {
+        if segments.len() >= MAX_SEGMENTS || !seen.insert(id.clone()) {
+            break;
+        }
+        let dir = home.join("sessions").join(&id);
+        let events_path = dir.join("events.jsonl");
+        let Ok((meta, _)) = read_header(&events_path) else {
+            break;
+        };
+        let Ok(items) = load_history_from_dir(&dir) else {
+            break;
+        };
+        // Find predecessor: explicit `prev_session` header, else (for non-subagents only, so a
+        // forked subagent never follows its parent's inherited COMPACTION_HEADER) extract from
+        // the COMPACTION_HEADER transcript link.
+        let prev = meta.prev_session.or_else(|| {
+            if meta.subagent {
+                return None;
+            }
+            items.iter().find_map(|item| match item {
+                HistoryItem::User { text, .. } => {
+                    let path = crate::handoff::previous_transcript(text)?;
+                    let parent_dir = Path::new(path).parent()?;
+                    let prev_id = parent_dir.file_name()?.to_str()?;
+                    Uuid::parse_str(prev_id).ok().map(|u| u.to_string())
+                }
+                _ => None,
+            })
+        });
+        segments.push((meta.subagent, meta.carried, items));
+        cur = prev;
+    }
+
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    segments.reverse();
+
+    let mut combined: Vec<HistoryItem> = Vec::new();
+    let mut seen_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_outputs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, (is_subagent, carried, mut seg)) in segments.into_iter().enumerate() {
+        if idx == 0 {
+            // For forked subagents (including nested grandchildren), strip inherited ancestor
+            // history before THIS agent's own `<agent>\n...` marker so the pane starts with its
+            // own task, matching live view behavior.
+            if is_subagent
+                && let Some(pos) = seg.iter().rposition(|i| {
+                    matches!(i, HistoryItem::User { source: UserSource::Context, text, .. } if text.starts_with("<agent>\n"))
+                })
+            {
+                seg.drain(..pos);
+            }
+            for item in &seg {
+                match item {
+                    HistoryItem::ToolCall { call_id, .. } => {
+                        seen_calls.insert(call_id.clone());
+                    }
+                    HistoryItem::ToolOutput { call_id, .. } => {
+                        seen_outputs.insert(call_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            combined.extend(seg);
+            continue;
+        }
+        // In follow-up compacted segments, skip repeated Developer prompt and re-injected
+        // `<agent>` identity notice, and skip the exact `carried` rollover tail items recorded
+        // in `session_meta` (never dropping real repeated user/assistant messages afterwards).
+        let mut past_compaction_facts = false;
+        let mut skip_carried: usize = 0;
+
+        for item in seg {
+            match &item {
+                HistoryItem::Developer { .. } => continue,
+                HistoryItem::Compaction { .. } => {
+                    combined.push(item);
+                    continue;
+                }
+                HistoryItem::User {
+                    source: UserSource::Context,
+                    text,
+                    ..
+                } if !past_compaction_facts
+                    && crate::handoff::previous_transcript(text).is_some() =>
+                {
+                    past_compaction_facts = true;
+                    skip_carried = carried.unwrap_or(0);
+                    combined.push(item);
+                    continue;
+                }
+                HistoryItem::User {
+                    source: UserSource::Context,
+                    text,
+                    ..
+                } if text.starts_with("<agent>\n") => continue,
+                _ => {}
+            }
+            if skip_carried > 0 {
+                skip_carried -= 1;
+                match &item {
+                    HistoryItem::ToolCall { call_id, .. } => {
+                        seen_calls.insert(call_id.clone());
+                    }
+                    HistoryItem::ToolOutput { call_id, .. } => {
+                        seen_outputs.insert(call_id.clone());
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match &item {
+                HistoryItem::ToolCall { call_id, .. } if !seen_calls.insert(call_id.clone()) => {
+                    continue;
+                }
+                HistoryItem::ToolOutput { call_id, .. }
+                    if !seen_outputs.insert(call_id.clone()) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            combined.push(item);
+        }
+    }
+    Ok(combined)
+}
+
+fn has_intact_history(events_path: &Path, meta: &Header) -> bool {
+    let Ok(raw) = fs::read(events_path) else {
+        return false;
+    };
+    let has_prev = meta.prev_session.is_some();
+    // A compacted rollover writes Developer + Compaction + facts + optional `<agent>` notice +
+    // `carried` tail items. Requiring all of them prevents a mid-rollover crash from hiding the
+    // intact predecessor or shifting `skip_carried` into new user messages.
+    let needed = 3 + meta.carried.unwrap_or(0) + usize::from(meta.subagent);
+    let mut history_count = 0usize;
+    let mut saw_compaction = false;
+    for (_, slice) in split_byte_lines(&raw).into_iter().skip(1) {
+        if slice.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice) else {
+            continue;
+        };
+        if val["type"] == "history" {
+            history_count += 1;
+            if val["item"]["kind"] == "compaction" {
+                saw_compaction = true;
+            }
+            if !has_prev {
+                return true;
+            }
+            if saw_compaction && history_count >= needed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_history_from_dir(session_dir: &Path) -> Result<Vec<HistoryItem>> {
+    let events_path = session_dir.join("events.jsonl");
+    let human_words = std::cell::LazyCell::new(|| {
+        read_words(&session_dir.join("user_words.jsonl"))
+            .into_iter()
+            .map(|w| w.text)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let mut out = Vec::new();
+    let raw = fs::read(&events_path)?;
+    let lines = split_byte_lines(&raw);
+    let last_idx = lines.len().saturating_sub(1);
+    for (index, (_, slice)) in lines.into_iter().enumerate() {
+        if slice.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let location = || format!("invalid history at {}:{}", events_path.display(), index + 1);
+        let mut val: serde_json::Value = match serde_json::from_slice(slice) {
+            Ok(v) => v,
+            Err(e) if index == last_idx && index > 0 => {
+                tracing::warn!("ignoring truncated trailing history line ({}): {e}", location());
+                break;
+            }
+            Err(e) => return Err(e).with_context(location),
+        };
+        if val["type"] == "history" {
+            let mut item = serde_json::from_value(val["item"].take()).with_context(location)?;
+            if let HistoryItem::User { source, text, .. } = &mut item
+                && *source == UserSource::Legacy
+                && text.starts_with('[')
+                && human_words.contains(text)
+            {
+                *source = UserSource::Human;
+            }
+            out.push(item);
+        }
+    }
+    let _ = repair_unpaired_tool_calls(&mut out);
+    Ok(out)
+}
+
+/// Non-closed subagent threads belonging to `parent_session_id` / `parent_chain_id`, deduplicated
+/// by `agent_name` (keeping each agent's newest intact compacted session), oldest first, plus
+/// the highest `agent-N` number ever used under this parent (including closed ones) so new
+/// subagents never collide with previously closed names.
+pub fn live_child_threads(
+    home: &Path,
+    parent_session_id: &str,
+    parent_chain_id: &str,
+) -> Result<(Vec<ChildThread>, u64)> {
+    let mut latest_by_key: std::collections::HashMap<String, (Header, SystemTime)> =
+        std::collections::HashMap::new();
+    let mut closed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut max_agent_num = 0u64;
+    for (meta, modified) in scan_session_headers(home) {
+        if !meta.subagent || meta.session_id == parent_session_id {
+            continue;
+        }
+        let belongs = meta.parent_session.as_deref() == Some(parent_session_id)
+            || meta.parent_chain.as_deref() == Some(parent_chain_id);
+        if !belongs {
+            continue;
+        }
+        // Skip legacy subagent sessions written before durable subagent naming (`agent_name`).
+        let Some(agent_name) = meta.agent_name.clone() else {
+            continue;
+        };
+        if let Some(n) = agent_name
+            .strip_prefix("agent-")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_agent_num = max_agent_num.max(n);
+        }
+        // Record closed markers across ALL segments (even before intact-history filtering) so
+        // closing a subagent mid-compaction cannot be undone by an untombstoned rollover segment.
+        if is_session_closed(home, &meta.session_id) {
+            closed_keys.insert(agent_name.clone());
+        }
+        let events_path = home.join("sessions").join(&meta.session_id).join("events.jsonl");
+        // Ignore incomplete sessions from a crash mid-compaction so we fall back to the intact predecessor.
+        if !has_intact_history(&events_path, &meta) {
+            continue;
+        }
+        match latest_by_key.get(&agent_name) {
+            // UUIDv7 IDs are monotonic in creation time; prefer newer session_id (then mtime).
+            Some((prev, prev_mod))
+                if (meta.session_id.as_str(), modified) <= (prev.session_id.as_str(), *prev_mod) =>
+            {
+                continue;
+            }
+            _ => {
+                latest_by_key.insert(agent_name, (meta, modified));
+            }
+        }
+    }
+    let mut out: Vec<ChildThread> = latest_by_key
+        .into_iter()
+        .filter(|(key, (meta, _))| {
+            !closed_keys.contains(key) && !is_session_closed(home, &meta.session_id)
+        })
+        .map(|(_, (meta, modified))| ChildThread {
+            id: meta.session_id,
+            name: meta.agent_name,
+            title: meta.title.unwrap_or_default(),
+            modified,
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok((out, max_agent_num))
 }
 
 fn scan_session_headers(home: &Path) -> Vec<(Header, SystemTime)> {
@@ -417,6 +881,7 @@ pub fn child_threads(home: &Path, parent_id: &str) -> Result<Vec<ThreadSummary>>
         .map(|(meta, modified)| ThreadSummary {
             id: meta.session_id,
             title: meta.title.unwrap_or_default(),
+            cwd: meta.cwd,
             modified,
         })
         .collect();
@@ -434,9 +899,11 @@ fn read_header(path: &Path) -> Result<(Header, BufReader<fs::File>)> {
     ))
 }
 
+#[derive(Debug, Clone)]
 pub struct ThreadSummary {
     pub id: String,
     pub title: String,
+    pub cwd: PathBuf,
     pub modified: SystemTime,
 }
 
@@ -526,28 +993,49 @@ pub fn load_thread_stash(home: &Path, session_id: &str) -> Vec<StashedPrompt> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// Cumulative token usage and call count recorded in `telemetry.sqlite` for `session_id`
-/// (including any child subagent sessions). Used to seed `/usage` on `/resume`.
-pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
+/// Cumulative token usage, request count, and per-request estimated API cost recorded in
+/// `telemetry.sqlite` for `session_id` (across compaction chains and all child subagents,
+/// including their compactions). Used to seed `/stats` on `/resume`.
+pub fn load_session_usage(home: &Path, session_id: &str) -> crate::usage::SessionUsage {
     let db = home.join("telemetry.sqlite");
     if !db.is_file() {
-        return (TokenUsage::default(), 0);
+        return crate::usage::SessionUsage::default();
     }
     let Ok(conn) = Connection::open(&db) else {
-        return (TokenUsage::default(), 0);
+        return crate::usage::SessionUsage::default();
     };
-    // Scan session headers once and build parent -> children adjacency instead of O(N²) disk scans.
+    let has_fast = telemetry_has_fast_column(&conn);
+    // Scan session headers once and traverse both compaction predecessors and child subagents.
     let mut children_by_parent: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    let mut prev_by_session: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (meta, _) in scan_session_headers(home) {
+        if let Some(prev) = meta.prev_session {
+            prev_by_session.insert(meta.session_id.clone(), prev);
+        }
         if let Some(parent) = meta.parent_session {
-            children_by_parent.entry(parent).or_default().push(meta.session_id);
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(meta.session_id.clone());
+        }
+        if let Some(parent_chain) = meta.parent_chain {
+            children_by_parent
+                .entry(parent_chain)
+                .or_default()
+                .push(meta.session_id);
         }
     }
     let mut queue = std::collections::VecDeque::from([session_id.to_owned()]);
     let mut seen = std::collections::HashSet::from([session_id.to_owned()]);
     let mut ids = Vec::new();
     while let Some(id) = queue.pop_front() {
+        if let Some(prev) = prev_by_session.get(&id)
+            && seen.insert(prev.clone())
+        {
+            queue.push_back(prev.clone());
+        }
         if let Some(children) = children_by_parent.get(&id) {
             for child in children {
                 if seen.insert(child.clone()) {
@@ -557,51 +1045,100 @@ pub fn load_session_usage(home: &Path, session_id: &str) -> (TokenUsage, u64) {
         }
         ids.push(id);
     }
-    let mut total = TokenUsage::default();
-    let mut calls = 0u64;
+    let sql = if has_fast {
+        "SELECT
+            model,
+            fast,
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(cached_input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(reasoning_tokens), 0),
+            COUNT(*)
+         FROM turn_telemetry
+         WHERE session_id = ?1
+           AND (aborted = 0 OR input_tokens > 0 OR output_tokens > 0)
+         GROUP BY model, fast"
+    } else {
+        "SELECT
+            model,
+            0,
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(cached_input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(reasoning_tokens), 0),
+            COUNT(*)
+         FROM turn_telemetry
+         WHERE session_id = ?1
+           AND (aborted = 0 OR input_tokens > 0 OR output_tokens > 0)
+         GROUP BY model"
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return crate::usage::SessionUsage::default();
+    };
+    let mut summary = crate::usage::SessionUsage::default();
     for id in ids {
-        let Ok((inp, cached, out, reason, n)) = conn.query_row(
-            "SELECT
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(cached_input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(reasoning_tokens), 0),
-                COUNT(*)
-             FROM turn_telemetry
-             WHERE session_id = ?1",
-            params![id],
-            |r| <(i64, i64, i64, i64, i64)>::try_from(r),
-        ) else {
+        let Ok(rows) = stmt.query_map(params![id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        }) else {
             continue;
         };
-        total.add_usage(&TokenUsage {
-            input_tokens: inp.max(0) as u64,
-            cached_input_tokens: cached.max(0) as u64,
-            output_tokens: out.max(0) as u64,
-            reasoning_output_tokens: reason.max(0) as u64,
-            ..Default::default()
-        });
-        calls = calls.saturating_add(n.max(0) as u64);
+        for row in rows.flatten() {
+            let (model, fast, inp, cached, out, reason, n) = row;
+            let group_usage = TokenUsage {
+                input_tokens: inp.max(0) as u64,
+                cached_input_tokens: cached.max(0) as u64,
+                output_tokens: out.max(0) as u64,
+                reasoning_output_tokens: reason.max(0) as u64,
+                ..Default::default()
+            };
+            summary.usage.add_usage(&group_usage);
+            summary.calls = summary.calls.saturating_add(n.max(0) as u64);
+            summary.cost_usd +=
+                crate::usage::estimate_api_cost(&model, &group_usage, fast != 0);
+        }
     }
-    (total, calls)
+    summary
 }
 
-fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
+fn summarize(path: &Path, filter_cwd: Option<&Path>) -> Result<Option<ThreadSummary>> {
     let (meta, reader) = read_header(&path.join("events.jsonl"))?;
     if meta.subagent
-        || meta.cwd != cwd
+        || filter_cwd.is_some_and(|cwd| meta.cwd != cwd)
         || path.file_name() != Some(meta.session_id.as_ref())
         || Uuid::parse_str(&meta.session_id).is_err()
     {
         return Ok(None);
     }
     let modified = reader.get_ref().metadata()?.modified()?;
-    let saved_title = read_title(path);
-    // Stop at the opening user message. Tool outputs can dwarf the rest of a thread.
+    let saved_title = read_title(path).or_else(|| {
+        read_words(&path.join("origin.json"))
+            .into_iter()
+            .next()
+            .map(|w| w.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(320).collect())
+    });
+    // Stop at the opening non-context user message. Tool outputs can dwarf the rest of a thread.
+    let mut saw_any_user = false;
     for line in reader.lines() {
-        let event: serde_json::Value = serde_json::from_str(&line?)?;
+        let Ok(line) = line else { break };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
         let item = &event["item"];
         if item["kind"] != "user" {
+            continue;
+        }
+        saw_any_user = true;
+        if item["source"].as_str() == Some("context") {
             continue;
         }
         let text = item["text"].as_str().unwrap_or_default();
@@ -618,23 +1155,60 @@ fn summarize(path: &Path, cwd: &Path) -> Result<Option<ThreadSummary>> {
         return Ok(Some(ThreadSummary {
             id: meta.session_id,
             title,
+            cwd: meta.cwd,
+            modified,
+        }));
+    }
+    if saw_any_user
+        && let Some(title) = saved_title
+    {
+        return Ok(Some(ThreadSummary {
+            id: meta.session_id,
+            title,
+            cwd: meta.cwd,
             modified,
         }));
     }
     Ok(None)
 }
 
-pub fn recent_threads(home: &Path, cwd: &Path) -> Result<Vec<ThreadSummary>> {
+/// Saved working directory for a thread ID, if its `events.jsonl` header is readable.
+pub fn thread_cwd(home: &Path, id: &str) -> Option<PathBuf> {
+    let (meta, _) = read_header(&home.join("sessions").join(id).join("events.jsonl")).ok()?;
+    Some(meta.cwd)
+}
+
+fn recent_threads_filtered(home: &Path, filter_cwd: Option<&Path>) -> Result<Vec<ThreadSummary>> {
     let dir = home.join("sessions");
     if !dir.try_exists()? {
         return Ok(vec![]);
     }
+    // Hide pre-compaction segments that have been superseded by an intact successor so `/resume`
+    // always opens the latest segment of a compacted thread.
+    let superseded: std::collections::HashSet<String> = scan_session_headers(home)
+        .into_iter()
+        .filter_map(|(meta, _)| {
+            let prev = meta.prev_session.clone()?;
+            let events_path = dir.join(&meta.session_id).join("events.jsonl");
+            has_intact_history(&events_path, &meta).then_some(prev)
+        })
+        .collect();
     let mut threads: Vec<_> = fs::read_dir(dir)?
         .flatten()
-        .filter_map(|e| summarize(&e.path(), cwd).ok().flatten())
+        .filter_map(|e| summarize(&e.path(), filter_cwd).ok().flatten())
+        .filter(|t| !superseded.contains(&t.id))
         .collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.modified));
     Ok(threads)
+}
+
+pub fn recent_threads(home: &Path, cwd: &Path) -> Result<Vec<ThreadSummary>> {
+    recent_threads_filtered(home, Some(cwd))
+}
+
+/// Recent top-level threads across all directories, newest first.
+pub fn all_threads(home: &Path) -> Result<Vec<ThreadSummary>> {
+    recent_threads_filtered(home, None)
 }
 
 fn read_words(path: &Path) -> Vec<crate::handoff::UserWords> {
@@ -686,6 +1260,20 @@ fn write_json_line(file: &mut fs::File, record: &impl serde::Serialize) -> Resul
     Ok(())
 }
 
+fn telemetry_has_fast_column(conn: &Connection) -> bool {
+    conn.prepare("PRAGMA table_info(turn_telemetry)")
+        .ok()
+        .and_then(|mut stmt| {
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .ok()?
+                .flatten()
+                .collect();
+            Some(cols.iter().any(|c| c == "fast"))
+        })
+        .unwrap_or(false)
+}
+
 fn init_telemetry_db(path: &Path) -> Result<Connection> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
@@ -698,6 +1286,7 @@ fn init_telemetry_db(path: &Path) -> Result<Connection> {
             ts TEXT NOT NULL,
             model TEXT NOT NULL,
             effort TEXT NOT NULL,
+            fast INTEGER NOT NULL DEFAULT 0,
             input_tokens INTEGER NOT NULL,
             cached_input_tokens INTEGER NOT NULL,
             output_tokens INTEGER NOT NULL,
@@ -709,6 +1298,12 @@ fn init_telemetry_db(path: &Path) -> Result<Connection> {
             aborted INTEGER NOT NULL
         );",
     )?;
+    if !telemetry_has_fast_column(&conn) {
+        conn.execute(
+            "ALTER TABLE turn_telemetry ADD COLUMN fast INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(conn)
 }
 
@@ -720,19 +1315,62 @@ mod tests {
     fn telemetry_is_visible_to_other_readers_between_calls() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let store = SessionStore::open(home, None, home, "m", None).unwrap();
+        let store = SessionStore::open(home, None, home, "m", None, None, None, None, None).unwrap();
         let usage = TokenUsage { input_tokens: 5, ..Default::default() };
         for n in 1..=3 {
-            store.record_turn_telemetry("m", "high", &usage, 1, 0, 0, 10, false).unwrap();
-            let (total, calls) = load_session_usage(home, &store.session_id);
-            assert_eq!((total.input_tokens, calls), (5 * n, n));
+            store.record_turn_telemetry("m", "high", false, &usage, 1, 0, 0, 10, false).unwrap();
+            let summary = load_session_usage(home, &store.session_id);
+            assert_eq!((summary.usage.input_tokens, summary.calls), (5 * n, n));
         }
+    }
+
+    #[test]
+    fn load_session_usage_prices_each_model_and_fast_tier_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let parent = SessionStore::open(home, None, home, "gpt-6.3-astra", None, None, None, None, None).unwrap();
+        let child = SessionStore::open(
+            home,
+            None,
+            home,
+            "gpt-5-mini",
+            Some(&ParentLink {
+                session_id: parent.session_id.clone(),
+                parent_chain: parent.chain_id.clone(),
+                name: "agent-1".into(),
+                title: "sub".into(),
+            }),
+            None,
+            Some(&parent.runs_chain_id),
+            None,
+            None,
+        )
+        .unwrap();
+        // 1M fresh input on astra (normal): $2.50
+        let astra_usage = TokenUsage { input_tokens: 1_000_000, ..Default::default() };
+        parent
+            .record_turn_telemetry("gpt-6.3-astra", "high", false, &astra_usage, 0, 0, 0, 10, false)
+            .unwrap();
+        // 1M fresh input on mini (fast 2x): $0.50
+        let mini_usage = TokenUsage { input_tokens: 1_000_000, ..Default::default() };
+        child
+            .record_turn_telemetry("gpt-5-mini", "low", true, &mini_usage, 0, 0, 0, 10, false)
+            .unwrap();
+        // Cancelled 0-token attempt shouldn't inflate calls.
+        parent
+            .record_turn_telemetry("gpt-6.3-astra", "high", false, &TokenUsage::default(), 0, 0, 0, 5, true)
+            .unwrap();
+
+        let summary = load_session_usage(home, &parent.session_id);
+        assert_eq!(summary.usage.input_tokens, 2_000_000);
+        assert_eq!(summary.calls, 2);
+        assert!((summary.cost_usd - 3.00).abs() < 1e-6, "got {}", summary.cost_usd);
     }
 
     #[test]
     fn legacy_pasted_notices_are_human_when_recorded_as_user_words() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(home.path(), None, home.path(), "m", None).unwrap();
+        let store = SessionStore::open(home.path(), None, home.path(), "m", None, None, None, None, None).unwrap();
         let text = "[Background job job_1 (test) exited 0 after 1.0s. Full log: /s/logs/job_1.log]";
         let item = HistoryItem::notice(UserSource::Legacy, text.into());
         store.append_history(&item).unwrap();
@@ -749,7 +1387,7 @@ mod tests {
     fn audio_persists_as_file_and_replays_bytes() {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("proj");
-        let store = SessionStore::open(home.path(), None, &cwd, "m", None).unwrap();
+        let store = SessionStore::open(home.path(), None, &cwd, "m", None, None, None, None, None).unwrap();
         let wav = b"RIFF....WAVEfmt fake".to_vec();
         let item = HistoryItem::User {
             source: UserSource::Human,
@@ -801,7 +1439,7 @@ mod tests {
     fn stash_round_trips_and_cleans_up_when_empty() {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("proj");
-        let store = SessionStore::open(home.path(), None, &cwd, "m", None).unwrap();
+        let store = SessionStore::open(home.path(), None, &cwd, "m", None, None, None, None, None).unwrap();
         assert!(load_thread_stash(home.path(), &store.session_id).is_empty());
 
         let items = vec![

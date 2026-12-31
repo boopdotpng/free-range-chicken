@@ -23,7 +23,7 @@ pub(crate) struct EngineCtx {
     pub(super) model: Arc<dyn ModelClient>,
     pub(super) http: reqwest::Client,
     pub(super) depth: u32,
-    pub(super) self_name: String,
+    pub(crate) self_name: String,
     pub(super) parent_channel: Option<ParentChannel>,
     pub(super) trust_workspace: bool,
 }
@@ -31,6 +31,21 @@ pub(crate) struct EngineCtx {
 impl EngineCtx {
     fn shared(&self) -> Result<Arc<Shared>> {
         self.shared.upgrade().ok_or_else(|| anyhow!("engine is gone"))
+    }
+
+    pub(crate) fn note_activity_started(&self, desc: String) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.steps.fetch_add(1, Ordering::SeqCst);
+            *shared.current_activity.lock().unwrap() = Some(desc);
+            *shared.last_activity_at.lock().unwrap() = std::time::Instant::now();
+        }
+    }
+
+    pub(crate) fn note_activity_finished(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            *shared.current_activity.lock().unwrap() = None;
+            *shared.last_activity_at.lock().unwrap() = std::time::Instant::now();
+        }
     }
 }
 
@@ -74,6 +89,7 @@ impl ToolBroker {
         activity_id: String,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SubagentReport>> + Send + 'a>> {
         Box::pin(async move {
+        let gen0 = self.cancel_gen();
         let ctx = self.engine_ctx("subagent")?;
         if ctx.depth >= profile::MAX_SUBAGENT_DEPTH {
             bail!(
@@ -85,28 +101,45 @@ impl ToolBroker {
             .shared
             .upgrade()
             .ok_or_else(|| anyhow!("parent engine is gone"))?;
+        if shared.closed.load(Ordering::SeqCst) {
+            bail!("parent engine is closed");
+        }
+        if !background && self.cancel_gen() != gen0 {
+            bail!("interrupted by user");
+        }
         let settings = *shared.settings.lock().unwrap();
         let fork = fork.unwrap_or(true);
 
+        let model_info = shared.model.lock().unwrap().clone();
         let mut opts = EngineOptions::new(self.cwd.clone(), ctx.model.fork());
         opts.home = self.chicken_home.clone();
-        opts.effort = effort
-            .as_deref()
-            .and_then(ReasoningEffort::from_str_loose)
-            .unwrap_or(settings.effort);
+        opts.effort = model_info.clamp_effort(
+            effort
+                .as_deref()
+                .and_then(ReasoningEffort::from_str_loose)
+                .unwrap_or(settings.effort),
+        );
         opts.summary_mode = ReasoningSummaryMode::Off;
         opts.fast = settings.fast;
-        opts.model_info = shared.model.lock().unwrap().clone();
+        let target_slug = model_info.slug.clone();
+        opts.model_info = model_info;
         opts.mcp = Some(self.mcp.clone());
         opts.http = ctx.http.clone();
+        let (parent_own_chain, runs_chain_id) = {
+            let s = self.session.lock().await;
+            (s.chain_id.clone(), s.runs_chain_id.clone())
+        };
         opts.depth = ctx.depth + 1;
         opts.job_table = Some(self.job_table.clone());
+        opts.run_store = Some(self.run_store.clone());
+        opts.touched_paths = Some(self.touched_paths.clone());
+        opts.runs_chain_id = Some(runs_chain_id);
         opts.fence = *self.fence.lock().unwrap();
         opts.shared_fence = Some(self.fence.clone());
         opts.trust_workspace = ctx.trust_workspace;
         let name = format!("agent-{}", shared.agent_seq.fetch_add(1, Ordering::SeqCst));
         if fork {
-            opts.initial_history = Some(shared.history_snapshot.lock().unwrap().clone());
+            opts.initial_history = Some(shared.snapshot_for_model(&target_slug));
             opts.prompt_cache_key = Some(shared.session_id.lock().unwrap().clone());
         }
 
@@ -118,17 +151,60 @@ impl ToolBroker {
             inbox_seq: shared.inbox_seq.clone(),
             agent_inbox_seq: agent_inbox_seq.clone(),
             wake_notify: shared.wake_notify.clone(),
+            first_state: Arc::new(std::sync::Mutex::new((!background, Vec::new()))),
         };
         opts.parent = Some(ParentLink {
             session_id: shared.session_id.lock().unwrap().clone(),
+            parent_chain: parent_own_chain,
+            name: name.clone(),
             title: prompt.clone(),
         });
         opts.parent_channel = Some(parent_channel.clone());
         let (child, child_handle, mut events) = Engine::new(opts).await?;
+        let child_sid = child.session_id().await;
+        if !background && self.cancel_gen() != gen0 {
+            crate::session::mark_session_closed(&shared.home, &child_sid);
+            child_handle.mark_closed_and_cancel();
+            bail!("interrupted by user");
+        }
         let transcript = child.transcript_path().await;
+        let transcript_cell = Arc::new(std::sync::Mutex::new(transcript.clone()));
+
+        let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
+        let active = Arc::new(AtomicBool::new(true));
+        let pending_mail = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_by_parent = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(std::sync::Mutex::new(None));
+        {
+            let mut agents = shared.agents.lock().unwrap();
+            // Prevent inserting an orphan if this parent was closed/detached while `Engine::new`
+            // was still running.
+            if shared.closed.load(Ordering::SeqCst) {
+                crate::session::mark_session_closed(&shared.home, &child_sid);
+                child_handle.mark_closed_and_cancel();
+                bail!("parent engine is closed");
+            }
+            agents.insert(
+                activity_id.clone(),
+                AgentEntry {
+                    name: name.clone(),
+                    task: prompt.clone(),
+                    transcript: transcript_cell.clone(),
+                    handle: child_handle.clone(),
+                    mailbox,
+                    active: active.clone(),
+                    pending_mail: pending_mail.clone(),
+                    inbox_seq: agent_inbox_seq,
+                    stopped: stopped.clone(),
+                    stopped_by_parent: stopped_by_parent.clone(),
+                    last_error: last_error.clone(),
+                },
+            );
+        }
         let _ = self.events_tx.send(AgentEvent::SubagentSpawned {
             activity_id: activity_id.clone(),
-            session_id: child.session_id().await,
+            session_id: child_sid,
             prompt: prompt.clone(),
             name: name.clone(),
         });
@@ -145,36 +221,21 @@ impl ToolBroker {
                 }
             }
         });
-
-        let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
-        let active = Arc::new(AtomicBool::new(true));
-        let pending_mail = Arc::new(AtomicUsize::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
-        shared.agents.lock().unwrap().insert(
-            activity_id,
-            AgentEntry {
-                name: name.clone(),
-                handle: child_handle.clone(),
-                mailbox,
-                active: active.clone(),
-                pending_mail: pending_mail.clone(),
-                inbox_seq: agent_inbox_seq,
-                stopped: stopped.clone(),
-            },
-        );
         let (first_tx, first_rx) = oneshot::channel();
         tokio::spawn(run_agent(AgentActor {
             child,
             name: name.clone(),
-            transcript: transcript.clone(),
+            transcript: transcript_cell,
             first: (!background).then_some(first_tx),
             mailbox: mailbox_rx,
             active,
             pending_mail,
             stopped,
+            stopped_by_parent,
+            last_error,
             parent_channel,
             parent_jobs: self.job_done_tx.clone(),
-            task: prompt,
+            initial_task: Some(prompt),
         }));
         drop(shared);
 
@@ -185,13 +246,12 @@ impl ToolBroker {
                 transcript,
             });
         }
-        let gen0 = self.cancel_gen();
         tokio::pin!(first_rx);
         let first = tokio::select! {
             r = &mut first_rx => r,
             _ = self.cancelled_since(gen0) => {
-                // Let the child stop its own stream, processes and JS, and close its history.
-                child_handle.cancel();
+                // Sticky cancel stops the child even if its first turn hasn't started yet.
+                child_handle.cancel_sticky();
                 first_rx.await
             }
         };
@@ -218,10 +278,7 @@ impl ToolBroker {
                     bail!("there is no parent: this is the top-level agent");
                 };
                 parent
-                    .send(InboxItem::Message {
-                        from: parent.from.clone(),
-                        text: text.clone(),
-                    })
+                    .deliver_message(text.clone())
                     .map_err(|_| anyhow!("the parent is gone"))?;
             } else {
                 let shared = ctx.shared()?;
@@ -243,6 +300,119 @@ impl ToolBroker {
         }
         .await;
         activity.report(format!("Messaged {to}"), res)
+    }
+
+    /// Inspect or manage direct subagents (`list`, `stop`, `close`/`kill`).
+    pub async fn agents_control(
+        &self,
+        action: &str,
+        name: Option<&str>,
+        from_code_mode: bool,
+    ) -> Result<Value> {
+        let action = if action.is_empty() { "list" } else { action };
+        let activity = self.emit_start(
+            ActivityCategory::Agent,
+            format!("agents:{action}"),
+            name.map(str::to_owned),
+            from_code_mode,
+        );
+        let res: Result<Value> = async {
+            let shared = self.engine_ctx("agents")?.shared()?;
+            match action {
+                "list" => {
+                    let mut entries: Vec<_> = {
+                        let agents = shared.agents.lock().unwrap();
+                        agents
+                            .values()
+                            .map(|a| {
+                                let running = a.active.load(Ordering::SeqCst);
+                                let err = a.last_error.lock().unwrap().clone();
+                                let status = if running {
+                                    "running"
+                                } else if err.is_some() {
+                                    "failed"
+                                } else {
+                                    "idle"
+                                };
+                                let (tokens, window, steps, doing, last_at) = a.handle.live_stats();
+                                let transcript =
+                                    a.transcript.lock().unwrap().display().to_string();
+                                let mut obj = json!({
+                                    "name": a.name,
+                                    "status": status,
+                                    "task": truncate_one_line(&a.task, 160),
+                                    "tokens": tokens,
+                                    "context_window": window,
+                                    "steps": steps,
+                                    "elapsed_ms": last_at.elapsed().as_millis() as u64,
+                                    "transcript": transcript,
+                                });
+                                if let Some(d) = doing {
+                                    obj["doing"] = Value::String(d);
+                                }
+                                if let Some(e) = err {
+                                    obj["error"] = Value::String(e);
+                                }
+                                (a.name.clone(), obj)
+                            })
+                            .collect()
+                    };
+                    entries.sort_by(|a, b| {
+                        fn key(name: &str) -> (u8, u64, &str) {
+                            name.strip_prefix("agent-")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .map(|n| (0u8, n, name))
+                                .unwrap_or((1u8, 0, name))
+                        }
+                        key(&a.0).cmp(&key(&b.0))
+                    });
+                    Ok(Value::Array(entries.into_iter().map(|(_, v)| v).collect()))
+                }
+                "stop" => {
+                    let target = name.ok_or_else(|| anyhow!("agent name required"))?;
+                    let agents = shared.agents.lock().unwrap();
+                    let Some(a) = agents.values().find(|a| a.name == target) else {
+                        bail!("no subagent named {target:?}");
+                    };
+                    let input = a.handle.shared.input.lock().unwrap();
+                    let was_running = input.running;
+                    if was_running {
+                        a.stopped_by_parent.store(true, Ordering::SeqCst);
+                        a.stopped.store(true, Ordering::SeqCst);
+                        a.handle.shared.cancel_tx.send_replace(true);
+                        a.handle.repl.interrupt();
+                    }
+                    drop(input);
+                    a.handle.shared.pending_questions.lock().unwrap().clear();
+                    Ok(json!({ "ok": true, "stopped": target, "was_running": was_running }))
+                }
+                "close" | "kill" | "delete" | "remove" => {
+                    let target = name.ok_or_else(|| anyhow!("agent name required"))?;
+                    let removed = {
+                        let mut agents = shared.agents.lock().unwrap();
+                        let key = agents
+                            .iter()
+                            .find(|(_, a)| a.name == target)
+                            .map(|(k, _)| k.clone());
+                        key.and_then(|k| agents.remove(&k).map(|a| (k, a)))
+                    };
+                    let Some((activity_id, a)) = removed else {
+                        bail!("no subagent named {target:?}");
+                    };
+                    a.handle.mark_closed_and_cancel();
+                    a.handle.close_descendants_permanently();
+                    crate::session::mark_session_closed(&shared.home, &a.handle.session_id());
+                    a.stopped.store(true, Ordering::SeqCst);
+                    let _ = self.events_tx.send(AgentEvent::SubagentClosed { activity_id });
+                    Ok(json!({ "ok": true, "closed": target }))
+                }
+                other => bail!(
+                    "unknown agents action {other:?} (expected list|stop|close)"
+                ),
+            }
+        }
+        .await;
+        activity.report(format!("agents {action}"), res)
     }
 
     pub async fn wait_for(
@@ -384,12 +554,10 @@ impl ToolBroker {
         let ctx = self.engine_ctx("question")?;
         let shared = ctx.shared()?;
         if ctx.depth > 0 {
-            bail!("subagents cannot ask the user directly; report your question to the parent instead");
+            bail!("ask is only available on the top-level thread");
         }
         if !shared.has_question_ui.load(Ordering::SeqCst) {
-            bail!(
-                "no interactive user is attached to answer questions right now; proceed with your best judgment or ask in your final message"
-            );
+            bail!("no interactive user is attached to answer questions");
         }
         let seq = shared.question_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("q_{seq}");
@@ -415,7 +583,12 @@ impl ToolBroker {
                     Ok(resp) => (resp, true),
                     Err(_) => (unanswered(false), false),
                 },
-                _ = tokio::time::sleep(timeout) => {
+                _ = async {
+                    match timeout {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
                     let Some(shared) = weak_shared.upgrade() else { return };
                     if shared.pending_questions.lock().unwrap().remove(&watch_id).is_none() {
                         return;
@@ -459,9 +632,6 @@ impl ToolBroker {
     pub async fn loop_control(&self, req: LoopRequest) -> Result<Value> {
         let ctx = self.engine_ctx("loop")?;
         let shared = ctx.shared()?;
-        if ctx.depth > 0 {
-            bail!("loops belong to the main thread; ask the parent to schedule recurring wakeups");
-        }
         let action = req.action.trim().to_ascii_lowercase();
         let action = match action.as_str() {
             "" if req.interval.is_some() || req.prompt.is_some() => "add",

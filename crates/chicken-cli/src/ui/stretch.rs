@@ -22,7 +22,7 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
     let mut edits = HashSet::new();
     let mut reads = HashSet::new();
     let (mut added, mut removed) = (0, 0);
-    let (mut commands, mut searches, mut agents, mut other) = (0, 0, 0, 0);
+    let (mut commands, mut searches, mut agents, mut other, mut failed_steps) = (0, 0, 0, 0, 0);
     for item in before.iter().rev() {
         let st = match &item.block {
             Block::User(_) | Block::Assistant(_, Voice::Answer) => break,
@@ -30,6 +30,9 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
             _ => continue,
         };
         for step in &st.steps {
+            if step.failed() && step.reason() != Some("interrupted") {
+                failed_steps += 1;
+            }
             let paths = if step.paths.is_empty() {
                 &step.targets
             } else {
@@ -113,6 +116,12 @@ pub fn focus_summary(before: &[Item], width: usize) -> Option<Line<'static>> {
                 spans.push(Span::styled(format!(" −{removed}"), failed()));
             }
         }
+    }
+    if failed_steps > 0 {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", muted()));
+        }
+        spans.push(Span::styled(format!("{failed_steps} failed"), failed()));
     }
     (spans.len() > 1).then(|| Line::from(wrap::truncate(spans, width)))
 }

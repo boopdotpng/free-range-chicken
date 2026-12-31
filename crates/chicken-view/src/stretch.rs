@@ -54,6 +54,8 @@ pub struct Step {
     pub error_hint: Option<String>,
     /// Live target peeked from streaming arguments before tool execution begins.
     pub preview_target: Option<String>,
+    /// Line count for multiline commands/scripts while streaming.
+    pub streaming_lines: usize,
     /// Short readable hint for a QuickJS `code` block with no nested file ops.
     pub code_hint: Option<String>,
 }
@@ -82,6 +84,7 @@ impl Step {
             image_path: None,
             error_hint: None,
             preview_target: None,
+            streaming_lines: 0,
             code_hint: None,
         }
     }
@@ -224,6 +227,11 @@ impl Stretch {
     /// The step being written or run, if any.
     pub fn current(&self) -> Option<&Step> {
         self.steps.iter().rev().find(|s| s.live())
+    }
+
+    /// All currently in-flight steps (`Writing` or `Running`) in chronological order.
+    pub fn live_steps(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(|s| s.live())
     }
 
     /// Map colliding basenames across all `Read`/`Edit` paths in this stretch.

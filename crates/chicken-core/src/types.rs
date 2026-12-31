@@ -13,10 +13,6 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
-    /// Codex: "maximum reasoning with automatic task delegation". Not every model has it.
-    Ultra,
-    /// Codex: "keep working on long-running tasks". Not every model has it.
-    Persistent,
 }
 
 impl ReasoningEffort {
@@ -36,8 +32,6 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
-            Self::Ultra => "ultra",
-            Self::Persistent => "persistent",
         }
     }
 
@@ -48,8 +42,6 @@ impl ReasoningEffort {
             "high" | "h" => Some(Self::High),
             "xhigh" | "xh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
-            "ultra" => Some(Self::Ultra),
-            "persistent" => Some(Self::Persistent),
             _ => None,
         }
     }
@@ -60,16 +52,13 @@ impl ReasoningEffort {
             Self::Medium => Self::High,
             Self::High => Self::Xhigh,
             Self::Xhigh => Self::Max,
-            Self::Max | Self::Ultra | Self::Persistent => Self::Low,
+            Self::Max => Self::Low,
         }
     }
 
-    /// Whether the Responses API accepts this as `reasoning.effort`. Verified live 2026-12-29:
-    /// `ultra` and `persistent` are rejected (`invalid_enum_value`; supported: none, minimal,
-    /// low, medium, high, xhigh, max). In Codex they are harness modes (multi-agent delegation;
-    /// a long "persistent mode" prompt with deadlines), which chicken does not imitate.
+    /// All variants of [`ReasoningEffort`] are valid Responses API levels.
     pub fn is_api_level(&self) -> bool {
-        !matches!(self, Self::Ultra | Self::Persistent)
+        true
     }
 
     /// The next level among those a model supports, wrapping around.
@@ -465,7 +454,13 @@ impl HistoryItem {
                 images,
             } => {
                 let out_val = if images.is_empty() {
-                    Value::String(output.clone())
+                    // Empty custom/function tool outputs (`""`) consistently drop the
+                    // previous turn's KV cache entry on the Responses API.
+                    if output.is_empty() {
+                        Value::String("(empty output)".to_owned())
+                    } else {
+                        Value::String(output.clone())
+                    }
                 } else {
                     let mut parts = vec![serde_json::json!({ "type": "input_text", "text": output })];
                     parts.extend(images.iter().map(ImageAttachment::to_content_part));
@@ -623,6 +618,10 @@ pub enum AgentEvent {
         /// How models address it with `message`, e.g. `agent-1`.
         name: String,
     },
+    /// A subagent was explicitly closed (by the parent model or user) and can no longer be messaged.
+    SubagentClosed {
+        activity_id: String,
+    },
     /// These settings were sent with a model request. A change made with
     /// `EngineHandle::update_settings` is pending until this arrives.
     SettingsApplied {
@@ -638,7 +637,18 @@ pub enum AgentEvent {
     },
     UsageUpdated {
         usage: TokenUsage,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        fast: Option<bool>,
         cache_drop_warning: Option<String>,
+    },
+    /// Token usage from a compaction request (foreground or background). Counted in cumulative
+    /// thread totals and cost without altering the live context meter or response speed.
+    CompactionUsage {
+        usage: TokenUsage,
+        model: String,
+        fast: bool,
     },
     /// A compaction request went out: in the background (the model keeps working), or in the
     /// foreground (the next request waits for it).
@@ -670,10 +680,6 @@ pub enum AgentEvent {
     ContextFull {
         estimated_tokens: u64,
         ceiling: u64,
-    },
-    HandoffTriggered {
-        new_session_id: String,
-        prev_transcript_path: String,
     },
     /// The model asked the user one or more structured multiple-choice questions.
     QuestionRequested {
@@ -853,9 +859,7 @@ pub enum ActivityCategory {
     Bash,
     Mcp,
     Agent,
-    Code,
     Jobs,
-    Handoff,
 }
 
 #[cfg(test)]
@@ -907,5 +911,23 @@ mod audio_tests {
         };
         assert_eq!(a.duration_label(), "1:12");
         assert_eq!(a.to_content_part()["type"], "input_text");
+    }
+
+    #[test]
+    fn empty_tool_output_never_serializes_blank_string() {
+        let item = HistoryItem::ToolOutput {
+            call_id: "call_1".into(),
+            is_custom: true,
+            output: String::new(),
+            images: vec![],
+        };
+        assert_eq!(
+            item.to_wire_value(),
+            serde_json::json!({
+                "type": "custom_tool_call_output",
+                "call_id": "call_1",
+                "output": "(empty output)",
+            })
+        );
     }
 }

@@ -1,9 +1,10 @@
 //! Shell execution (`bash`), pipe capture, and stderr-weighted output clipping.
 use super::jobs::{LiveJob, PipeBuffer, kill_process_group};
 use super::{JobNotification, ToolBroker, truncate_one_line};
+use crate::runs::{capture_snapshot, scrub_terminal_noise};
 use crate::security::{self, FenceMode};
 use crate::types::{ActivityCategory, AgentEvent};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::process::Stdio;
@@ -16,6 +17,8 @@ use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BashResult {
+    #[serde(default)]
+    pub id: u64,
     pub exit: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
@@ -25,6 +28,8 @@ pub struct BashResult {
     pub log: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fence_hint: Option<String>,
 }
 
 
@@ -54,11 +59,24 @@ impl ToolBroker {
             from_code_mode,
         );
 
-        let started = activity.started;
         self.stats.commands.fetch_add(1, Ordering::SeqCst);
         let shell = crate::profile::resolve_shell();
         let mode = self.fence_mode();
-        let mut cmd = build_shell_command(&shell, command, mode, &self.chicken_home)?;
+        let snapshot = capture_snapshot(
+            &dir,
+            &self.touched_paths_snapshot(),
+            &self.chicken_home,
+            mode,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let mut cmd = build_shell_command(
+            &shell,
+            command,
+            mode,
+            &self.chicken_home,
+            &self.events_tx,
+        )?;
         cmd.current_dir(&dir)
             // Own process group so interrupt/kill takes down the whole tree, not just the shell.
             .process_group(0)
@@ -81,15 +99,20 @@ impl ToolBroker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child: Child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                activity.finish(
-                    format!("Bash spawn failed: {short_cmd}"),
-                    e.to_string(),
-                    false,
-                );
-                return Err(e.into());
+        // Enter `engine_rt` so the child process's SIGCHLD waiter and piped stdio `AsyncFd`s are
+        // bound to the shared engine reactor rather than a subagent's private QuickJS runtime.
+        let mut child: Child = {
+            let _rt_guard = self.engine_rt.enter();
+            match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    activity.finish(
+                        format!("Bash spawn failed: {short_cmd}"),
+                        e.to_string(),
+                        false,
+                    );
+                    return Err(e.into());
+                }
             }
         };
 
@@ -98,8 +121,16 @@ impl ToolBroker {
         let live_log: Arc<std::sync::Mutex<Option<fs::File>>> =
             Arc::new(std::sync::Mutex::new(None));
 
-        let (stdout_buf, out_task) = capture(child.stdout.take().unwrap(), live_log.clone());
-        let (stderr_buf, err_task) = capture(child.stderr.take().unwrap(), live_log.clone());
+        let (stdout_buf, out_task) = capture(
+            &self.engine_rt,
+            child.stdout.take().unwrap(),
+            live_log.clone(),
+        );
+        let (stderr_buf, err_task) = capture(
+            &self.engine_rt,
+            child.stderr.take().unwrap(),
+            live_log.clone(),
+        );
 
         let wait_res = tokio::select! {
             r = tokio::time::timeout(grace, child.wait()) => r,
@@ -118,7 +149,7 @@ impl ToolBroker {
 
         match wait_res {
             Ok(Ok(status)) => {
-                let (out_str, mut err_str) = drain_pipes(out_task, err_task, &stdout_buf, &stderr_buf, 500).await;
+                let (out_str, err_str) = drain_pipes(out_task, err_task, &stdout_buf, &stderr_buf, 500).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
                 let exit = status.code();
                 #[cfg(unix)]
@@ -126,18 +157,35 @@ impl ToolBroker {
                 #[cfg(not(unix))]
                 let signal: Option<i32> = None;
                 let ok = exit == Some(0);
-                if !ok
-                    && let Some(hint) =
-                        security::bash_fence_hint(command, &err_str, &self.chicken_home, mode)
-                {
-                    if !err_str.is_empty() && !err_str.ends_with('\n') {
-                        err_str.push('\n');
-                    }
-                    err_str.push_str(hint);
-                    err_str.push('\n');
-                }
+                // Keep raw `err_str` untouched for `runs.sqlite` and `BashResult.stderr`; surface
+                // any credential-fence note separately in `fence_hint`.
+                let fence_hint = (!ok)
+                    .then(|| security::bash_fence_hint(command, &err_str, &self.chicken_home, mode))
+                    .flatten()
+                    .map(str::to_owned);
                 let combined = format_bash_log(command, exit, signal, duration_ms, &out_str, &err_str);
-                let log_path = self.session.lock().await.save_log("bash", &combined);
+                let (log_path, session_id) = {
+                    let s = self.session.lock().await;
+                    (s.save_log("bash", &combined), s.session_id.clone())
+                };
+                let run_id = self
+                    .run_store
+                    .record_completed(
+                        &session_id,
+                        self.agent_name(),
+                        &dir,
+                        command,
+                        exit,
+                        signal,
+                        duration_ms,
+                        &out_str,
+                        &err_str,
+                        &snapshot,
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("failed recording run in runs.sqlite: {e}");
+                        0
+                    });
                 let settled = if ok {
                     format!("Ran `{short_cmd}`")
                 } else if let Some(sig) = signal {
@@ -145,8 +193,11 @@ impl ToolBroker {
                 } else {
                     format!("`{short_cmd}` exited {}", exit.unwrap_or(-1))
                 };
-                activity.finish(settled, clip_shell_output(&out_str, &err_str, 1200), ok);
+                let clean_out = scrub_terminal_noise(&out_str);
+                let clean_err = scrub_terminal_noise(&err_str);
+                activity.finish(settled, clip_shell_output(&clean_out, &clean_err, 1200), ok);
                 Ok(BashResult {
+                    id: run_id,
                     exit,
                     signal,
                     stdout: out_str,
@@ -154,6 +205,7 @@ impl ToolBroker {
                     duration_ms,
                     log: log_path.display().to_string(),
                     job_id: None,
+                    fence_hint,
                 })
             }
             Ok(Err(e)) => {
@@ -168,12 +220,31 @@ impl ToolBroker {
                 // Exceeded grace window: auto-promote to a reactive background job!
                 let seq = self.job_table.seq.fetch_add(1, Ordering::SeqCst);
                 let job_id = format!("job_{seq}");
-                let log_path = self
-                    .session
-                    .lock()
-                    .await
-                    .logs_dir
-                    .join(format!("{job_id}.log"));
+                let (log_path, session_id) = {
+                    let s = self.session.lock().await;
+                    (
+                        s.logs_dir.join(format!("{job_id}-{}.log", uuid::Uuid::now_v7())),
+                        s.session_id.clone(),
+                    )
+                };
+                let partial_out = pipe_text(&stdout_buf).await;
+                let partial_err = pipe_text(&stderr_buf).await;
+                let run_id = self
+                    .run_store
+                    .record_background_start(
+                        &session_id,
+                        self.agent_name(),
+                        &dir,
+                        command,
+                        &partial_out,
+                        &partial_err,
+                        &snapshot,
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("failed recording background run in runs.sqlite: {e}");
+                        0
+                    });
+                let run_id_opt = (run_id > 0).then_some(run_id);
                 // Seed the live log file immediately with whatever has already streamed so
                 // clicking the background job in the TUI shows live output right away.
                 if let Ok(mut f) = fs::File::create(&log_path) {
@@ -189,6 +260,7 @@ impl ToolBroker {
 
                 let job = Arc::new(LiveJob {
                     id: job_id.clone(),
+                    run_id: run_id_opt,
                     command: command.to_string(),
                     started,
                     log_path: log_path.clone(),
@@ -196,6 +268,7 @@ impl ToolBroker {
                     stdout_buf: stdout_buf.clone(),
                     stderr_buf: stderr_buf.clone(),
                     done: std::sync::Mutex::new(None),
+                    done_notify: Arc::new(tokio::sync::Notify::new()),
                     kill_tx: Mutex::new(Some(kill_tx)),
                     owner: std::sync::Mutex::new(self.job_done_tx.clone()),
                 });
@@ -208,25 +281,43 @@ impl ToolBroker {
 
                 let ev_tx = self.events_tx.clone();
                 let job_notify = self.job_table.notify.clone();
+                let run_store = self.run_store.clone();
 
-                tokio::spawn(async move {
-                    let exit_code = tokio::select! {
+                self.engine_rt.spawn(async move {
+                    let (exit_code, signal) = tokio::select! {
                         _ = &mut kill_rx => {
                             kill_process_group(pgid);
                             let _ = child.wait().await;
-                            None
+                            (None, Some(libc::SIGKILL))
                         }
-                        st = child.wait() => st.ok().and_then(|s| s.code()),
+                        st = child.wait() => match st {
+                            Ok(s) => {
+                                #[cfg(unix)]
+                                let sig = std::os::unix::process::ExitStatusExt::signal(&s);
+                                #[cfg(not(unix))]
+                                let sig: Option<i32> = None;
+                                (s.code(), sig)
+                            }
+                            Err(_) => (None, None),
+                        },
                     };
                     let (o, e) = drain_pipes(out_task, err_task, &job.stdout_buf, &job.stderr_buf, 500).await;
                     // Close the live streaming handle before writing the final structured log.
                     *live_log.lock().unwrap() = None;
                     let dur = started.elapsed().as_millis() as u64;
-                    let full = format_bash_log(&job.command, exit_code, None, dur, &o, &e);
+                    let full = format_bash_log(&job.command, exit_code, signal, dur, &o, &e);
                     let _ = fs::write(&job.log_path, &full);
+                    if let Some(rid) = job.run_id
+                        && let Err(err) = run_store.finish_background(rid, exit_code, signal, dur, &o, &e)
+                    {
+                        tracing::warn!("failed updating background run #{rid} in runs.sqlite: {err}");
+                    }
                     *job.done.lock().unwrap() = Some((exit_code, dur));
+                    job.done_notify.notify_waiters();
                     job_notify.notify_waiters();
-                    let tail = clip_shell_output(&o, &e, 3000);
+                    let clean_o = scrub_terminal_noise(&o);
+                    let clean_e = scrub_terminal_noise(&e);
+                    let tail = clip_shell_output(&clean_o, &clean_e, 3000);
                     let _ = ev_tx.send(AgentEvent::BackgroundJobCompleted {
                         job_id: job.id.clone(),
                         command: job.command.clone(),
@@ -235,6 +326,7 @@ impl ToolBroker {
                     });
                     let _ = job.owner.lock().unwrap().send(JobNotification {
                         job_id: job.id.clone(),
+                        run_id: job.run_id,
                         command: job.command.clone(),
                         exit_code,
                         duration_ms: dur,
@@ -243,15 +335,16 @@ impl ToolBroker {
                     });
                 });
 
-                let partial_out = pipe_text(&stdout_buf).await;
-                let partial_err = pipe_text(&stderr_buf).await;
                 let duration_ms = started.elapsed().as_millis() as u64;
+                let clean_out = scrub_terminal_noise(&partial_out);
+                let clean_err = scrub_terminal_noise(&partial_err);
                 activity.finish(
                     format!("Backgrounded `{short_cmd}` → {job_id}"),
-                    clip_shell_output(&partial_out, &partial_err, 600),
+                    clip_shell_output(&clean_out, &clean_err, 600),
                     true,
                 );
                 Ok(BashResult {
+                    id: run_id,
                     exit: None,
                     signal: None,
                     stdout: partial_out,
@@ -259,6 +352,7 @@ impl ToolBroker {
                     duration_ms,
                     log: log_path.display().to_string(),
                     job_id: Some(job_id),
+                    fence_hint: None,
                 })
             }
         }
@@ -274,13 +368,15 @@ fn build_shell_command(
     command: &str,
     mode: FenceMode,
     chicken_home: &std::path::Path,
+    events_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<Command> {
+    let _ = events_tx;
     let already_fenced = std::env::var_os("CHICKEN_SANDBOX_ACTIVE").is_some();
     if mode == FenceMode::Standard && !already_fenced {
         #[cfg(target_os = "macos")]
         {
             let user_home = dirs::home_dir()
-                .ok_or_else(|| anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
+                .ok_or_else(|| anyhow::anyhow!("cannot determine home directory for Seatbelt sandbox"))?;
             let profile = security::seatbelt_profile(&user_home, chicken_home);
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.args(["-p", &profile, shell, "-c", command]);
@@ -297,6 +393,15 @@ fn build_shell_command(
                 c.args(["--", shell, "-c", command]);
                 c.env("CHICKEN_SANDBOX_ACTIVE", "1");
                 return Ok(c);
+            }
+            static WARNED_NO_BWRAP: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_NO_BWRAP.swap(true, Ordering::Relaxed) {
+                let msg = "bwrap not found; shell commands are running without the Linux credential fence (install bubblewrap or use --yolo)";
+                tracing::warn!("{msg}");
+                let _ = events_tx.send(AgentEvent::Error {
+                    message: msg.to_owned(),
+                });
             }
         }
     }
@@ -331,15 +436,16 @@ fn format_bash_log(
     )
 }
 
-/// Drain a child pipe into its own buffer and optional live log file.
+/// Drain a child pipe into its own buffer and optional live log file on the main engine runtime.
 fn capture(
+    rt: &tokio::runtime::Handle,
     mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     log: Arc<std::sync::Mutex<Option<fs::File>>>,
 ) -> (PipeBuffer, tokio::task::JoinHandle<()>) {
     use std::io::Write;
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let buf = bytes.clone();
-    let task = tokio::spawn(async move {
+    let task = rt.spawn(async move {
         let mut chunk = [0u8; 8192];
         while let Ok(n) = pipe.read(&mut chunk).await {
             if n == 0 {

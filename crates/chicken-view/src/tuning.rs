@@ -1,11 +1,18 @@
 //! Display thresholds and glyphs shared across frontends.
-use crate::activity::StepKind;
 use std::time::Duration;
 
-/// A phase label stays at least this long, so sub-second reasoning doesn't flicker.
-pub const PHASE_HOLD: Duration = Duration::from_millis(300);
-/// Bytes within this long count as streaming: the frontier's light sweep runs only then.
+/// Bytes within this long count as streaming: the sun pulses and live edit shimmer runs.
 pub const STREAMING_WINDOW: Duration = Duration::from_millis(400);
+/// Silence before showing a dim `waiting on <model> · Ns` notice.
+/// Set above routine high-effort hidden reasoning bursts so normal thinking isn't mislabeled.
+pub const STALL_AFTER: Duration = Duration::from_secs(25);
+/// Foreground command runtime before showing a dim elapsed seconds suffix.
+pub const COMMAND_ELAPSED_AFTER: Duration = Duration::from_secs(5);
+/// Minimum open duration for a reasoning item before showing a reasoning indicator
+/// (keeps Astra silent while still surfacing real reasoning models switched via `/model`).
+pub const REASONING_AFTER: Duration = Duration::from_secs(2);
+/// Minimum dwell time for rapid nested `code` operations in the live frontier.
+pub const NOW_HOLD: Duration = Duration::from_millis(600);
 /// Consecutive failed steps before the stretch is flagged as in trouble.
 pub const TROUBLE_STREAK: usize = 3;
 
@@ -53,21 +60,6 @@ pub fn chick_name(wire_name: &str) -> String {
         }
     } else {
         wire_name.to_owned()
-    }
-}
-
-/// Present participle for live lines, e.g. a subagent's current step.
-pub fn doing(kind: StepKind) -> &'static str {
-    match kind {
-        StepKind::Read => "reading",
-        StepKind::Search => "searching",
-        StepKind::Run => "running",
-        StepKind::Edit => "editing",
-        StepKind::Agent => "delegating",
-        StepKind::Message => "messaging",
-        StepKind::Mcp => "calling",
-        StepKind::Wait => "waiting",
-        StepKind::Other => "working",
     }
 }
 

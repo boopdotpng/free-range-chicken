@@ -26,6 +26,7 @@ pub const OP_MIC: &[u8; 4] = b"MIC\0";
 pub const OP_MIC_LEGACY: &[u8; 4] = b"CHKN";
 pub const OP_CLIP: &[u8; 4] = b"CLIP";
 pub const OP_THEME: &[u8; 4] = b"THME";
+pub const OP_OPEN: &[u8; 4] = b"OPEN";
 
 /// Cap clipboard image transfers at 32 MiB.
 const MAX_CLIP_BYTES: usize = 32 * 1024 * 1024;
@@ -243,7 +244,82 @@ pub fn handle_connection(mut stream: BridgeStream) {
         OP_MIC | OP_MIC_LEGACY => audio::serve_mic_stream(stream),
         OP_CLIP => serve_clipboard_stream(stream),
         OP_THEME => serve_theme_stream(stream),
+        OP_OPEN => serve_open_stream(stream),
         _ => {}
+    }
+}
+
+/// Strictly allow only `zed://`, `https://`, and `http://` URLs over the bridge.
+fn is_safe_bridge_url(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= 4096
+        && !url.chars().any(char::is_control)
+        && (url.starts_with("zed://") || url.starts_with("https://") || url.starts_with("http://"))
+}
+
+fn serve_open_stream(mut stream: BridgeStream) {
+    let Ok(len_bytes) = stream.read_array::<4>() else {
+        return;
+    };
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len == 0 || len > 4096 {
+        stream.send_error("invalid url length");
+        return;
+    }
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).is_err() {
+        return;
+    }
+    let Ok(url) = std::str::from_utf8(&buf) else {
+        stream.send_error("invalid utf-8 url");
+        return;
+    };
+    if !is_safe_bridge_url(url) {
+        stream.send_error("disallowed url scheme");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let ok = Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok();
+    #[cfg(not(target_os = "macos"))]
+    let ok = Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok();
+    if ok {
+        let _ = stream.write_all(&[0u8]);
+        let _ = stream.flush();
+    } else {
+        stream.send_error("open failed");
+    }
+}
+
+/// Ask the local host behind `chicken ssh` to open a `zed://` or `https://` URL.
+pub fn open_url(url: &str) -> Result<()> {
+    if !is_safe_bridge_url(url) {
+        bail!("disallowed url");
+    }
+    let ep = discover_endpoint().ok_or_else(|| anyhow!("no chicken bridge configured"))?;
+    let mut stream = BridgeStream::connect(&ep)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let bytes = url.as_bytes();
+    stream.write_all(OP_OPEN)?;
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    let status = stream.read_array::<1>()?;
+    if status[0] == 0 {
+        Ok(())
+    } else {
+        bail!("{}", stream.read_error("bridge open failed"))
     }
 }
 
@@ -349,6 +425,8 @@ pub fn run_ssh(args: &[String]) -> Result<ExitCode> {
         images::Graphics::Iterm => "export CHICKEN_SSH_GRAPHICS='iterm'\n",
         images::Graphics::Halfblocks => "",
     };
+    let safe_host = dest.replace('\'', "'\\''");
+    let host_export = format!("export CHICKEN_SSH_HOST='{safe_host}'\n");
 
     // Update a stable per-user symlink on the remote host so even reattached `tmux` panes can
     // discover the newest live bridge socket without refreshing their environment.
@@ -360,6 +438,7 @@ pub fn run_ssh(args: &[String]) -> Result<ExitCode> {
     cmd.arg(format!(
         "export CHICKEN_BRIDGE='{remote_sock}'\n\
 {gfx_export}\
+{host_export}\
 ln -sfn '{remote_sock}' \"/tmp/chicken-bridge-$USER.sock\" 2>/dev/null || true\n\
 {user_cmd}\n\
 _rc=$?; rm -f '{remote_sock}'; exit $_rc"

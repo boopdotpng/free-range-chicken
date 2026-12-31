@@ -65,6 +65,8 @@ palette! {
     settled: (196, 191, 182), (72, 67, 60);
     /// Comb red: failures, diff deletions, error streaks.
     failed: (214, 107, 85), (192, 56, 42);
+    /// Shell mode (`!`) composer border, prompt sigil, and badge.
+    shell: (236, 108, 168), (194, 42, 114);
     /// Low and high ends of the live title's light sweep.
     honey: (237, 166, 87), (176, 94, 14);
     sunlight: (255, 248, 204), (238, 166, 32);

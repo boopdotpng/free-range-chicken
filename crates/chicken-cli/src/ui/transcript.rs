@@ -96,13 +96,20 @@ pub struct TranscriptView {
     /// (screen row, activity ID) of subagent lines drawn last frame, for clicks.
     hits: Vec<(u16, String)>,
     /// (screen row, job ID) of background job lines drawn last frame, for log peek clicks.
-    job_hits: Vec<(u16, String)>,
+    /// Clickable background job rows: `(row, col_start, col_end, job_id)`.
+    job_hits: Vec<(u16, u16, u16, String)>,
     /// (screen rect, label, path, is_inline_frame) of images drawn last frame.
     image_hits: Vec<(Rect, String, PathBuf, bool)>,
+    /// Screen rows of the live frontier and settled focus summaries (click to toggle details).
+    expand_rows: Vec<u16>,
+    /// Clickable link hitboxes `(row, col_start, col_end, target)` drawn last frame.
+    link_hits: Vec<(u16, u16, u16, crate::links::OpenTarget)>,
     /// Inline transcript images currently expanded in-place (click to toggle, Claude Code style).
     expanded_images: HashSet<PathBuf>,
     /// Incremented whenever `expanded_images` changes so image blocks re-layout.
     img_gen: u64,
+    /// `(screen_rect, top_virtual_row)` rendered last frame, for `DECSTBM` scroll-region diffs.
+    pub last_viewport: Option<(Rect, usize)>,
 }
 
 impl TranscriptView {
@@ -125,8 +132,11 @@ impl TranscriptView {
             hits: Vec::new(),
             job_hits: Vec::new(),
             image_hits: Vec::new(),
+            expand_rows: Vec::new(),
+            link_hits: Vec::new(),
             expanded_images: HashSet::new(),
             img_gen: 0,
+            last_viewport: None,
         }
     }
 
@@ -161,6 +171,19 @@ impl TranscriptView {
             .map(|(_, label, path, _)| (label.as_str(), path.as_path()))
     }
 
+    /// Whether `row` is a live frontier or settled focus summary line (click to toggle details).
+    pub fn is_expand_row(&self, row: u16) -> bool {
+        self.expand_rows.contains(&row)
+    }
+
+    /// Clickable hyperlink target at `(col, row)`, if any.
+    pub fn link_at(&self, col: u16, row: u16) -> Option<&crate::links::OpenTarget> {
+        self.link_hits
+            .iter()
+            .find(|(r, c0, c1, _)| *r == row && col >= *c0 && col < *c1)
+            .map(|(_, _, _, target)| target)
+    }
+
     /// The subagent whose line is on this screen row, if any.
     pub fn agent_at(&self, row: u16) -> Option<&str> {
         self.hits
@@ -169,19 +192,21 @@ impl TranscriptView {
             .map(|(_, id)| id.as_str())
     }
 
-    /// The background job whose line is on this screen row, if any.
-    pub fn job_at(&self, row: u16) -> Option<&str> {
+    /// The background job whose rendered text covers `(col, row)`, if any.
+    pub fn job_at(&self, col: u16, row: u16) -> Option<&str> {
         self.job_hits
             .iter()
-            .find(|(y, _)| *y == row)
-            .map(|(_, id)| id.as_str())
+            .find(|(y, c0, c1, _)| *y == row && col >= *c0 && col < *c1)
+            .map(|(_, _, _, id)| id.as_str())
     }
 
-    pub fn scroll_by(&mut self, rows: i32) {
+    pub fn scroll_by(&mut self, rows: i32) -> bool {
+        let before = self.scroll;
         self.scroll = self
             .scroll
             .saturating_add_signed(rows as isize)
             .min(self.max_scroll);
+        self.scroll != before
     }
 
     /// Total rows to scroll over, given `real` rows of content. While a turn is running, a live
@@ -337,7 +362,7 @@ impl TranscriptView {
             }
             Line::from(vec![
                 Span::styled("chicken", accent()).bold(),
-                Span::styled(" v0.1", dim()),
+                Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), dim()),
             ])
             .render(
                 Rect::new(x, y, area.width.saturating_sub(x - area.x), 1),
@@ -352,25 +377,44 @@ impl TranscriptView {
         let pose = self.banner_pose(cx);
         mascot::draw_row(canvas.buf, x, y, line, pose, self.breed);
         let text_x = x + mascot::COLS as u16 + 2;
-        if area.right().saturating_sub(text_x) < 12 {
+        let right_edge = area.right().saturating_sub(BANNER_MARGIN);
+        let avail = right_edge.saturating_sub(text_x) as usize;
+        if avail < 12 {
             return;
         }
-        let label = match line {
-            1 => Line::from(vec![
-                Span::styled("chicken", ink()).bold(),
-                Span::styled(" v0.1", dim()),
-            ]),
-            2 => Line::from(Span::styled(
-                format!("{} · {}", cx.model.display_name, cx.settings.effort.as_wire()),
-                muted(),
-            )),
-            3 => Line::from(Span::styled(cwd.clone(), dim())),
+        let (left, right) = match line {
+            1 => (
+                Line::from(vec![
+                    Span::styled("chicken", ink()).bold(),
+                    Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), dim()),
+                ]),
+                Some(Line::from(Span::styled(
+                    format!("{} · {}", cx.model.display_name, cx.settings.effort.as_wire()),
+                    muted(),
+                ))),
+            ),
+            3 => (
+                Line::from(super::wrap::truncate(
+                    vec![Span::styled(
+                        "“Treat the models like free-range chickens.”",
+                        ratatui::style::Style::new()
+                            .fg(dim())
+                            .add_modifier(ratatui::style::Modifier::ITALIC),
+                    )],
+                    avail,
+                )),
+                Some(Line::from(Span::styled(cwd.clone(), dim()))),
+            ),
             _ => return,
         };
-        label.render(
-            Rect::new(text_x, y, area.right().saturating_sub(text_x), 1),
-            canvas.buf,
-        );
+        let left_end = text_x.saturating_add(left.width() as u16);
+        left.render(Rect::new(text_x, y, avail as u16, 1), canvas.buf);
+        if let Some(right) = right {
+            let rw = right.width() as u16;
+            if right_edge >= left_end.saturating_add(4 + rw) {
+                right.render(Rect::new(right_edge - rw, y, rw, 1), canvas.buf);
+            }
+        }
     }
 }
 
@@ -389,6 +433,8 @@ impl Component for TranscriptView {
         self.hits.clear();
         self.job_hits.clear();
         self.image_hits.clear();
+        self.expand_rows.clear();
+        self.link_hits.clear();
         let height = area.height as usize;
         let banner = self.banner_rows(area);
         // Keep the living frontier pinned at the very bottom for the entire turn (never jumping
@@ -404,6 +450,7 @@ impl Component for TranscriptView {
             live::frontier(
                 cx.session,
                 open_stretch,
+                &cx.model.display_name,
                 cx.details,
                 width,
                 cx.now,
@@ -430,6 +477,7 @@ impl Component for TranscriptView {
         self.max_scroll = rows.saturating_sub(height);
         self.scroll = self.scroll.min(self.max_scroll);
         let top = rows.saturating_sub(height + self.scroll);
+        self.last_viewport = Some((area, top));
         // Walk the virtual rows from the top of the screen.
         let mut v = 0usize;
         let mut y = area.y;
@@ -478,6 +526,7 @@ impl Component for TranscriptView {
             }
             if let Some(summary) = &cached.summary {
                 if let Some(sy) = put(&mut v, &mut y) {
+                    self.expand_rows.push(sy);
                     summary.render(
                         Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                         canvas.buf,
@@ -497,7 +546,11 @@ impl Component for TranscriptView {
                     self.hits.push((sy, id.clone()));
                 }
                 if let Some((_, id)) = cached.laid.jobs.iter().find(|(r, _)| *r == li) {
-                    self.job_hits.push((sy, id.clone()));
+                    let x0 = area.x + TRANSCRIPT_MARGIN;
+                    let w = (line.width() as u16).min(width as u16);
+                    if w > 0 {
+                        self.job_hits.push((sy, x0, x0 + w, id.clone()));
+                    }
                 }
                 if let Some((_, label, path)) =
                     cached.laid.image_rows.iter().find(|(r, _, _)| *r == li)
@@ -534,16 +587,21 @@ impl Component for TranscriptView {
                     prose_rows.push(rect);
                     end_shown = li + 1 == cached.laid.lines.len();
                 }
-                if let Some((row, col, text, url)) = &cached.laid.link
-                    && *row == li
-                    && col + unicode_width::UnicodeWidthStr::width(text.as_str()) < width
-                {
-                    canvas.links.push(Link {
-                        x: area.x + TRANSCRIPT_MARGIN + *col as u16,
-                        y: sy,
-                        text: text.clone(),
-                        url: url.clone(),
-                    });
+                for lnk in &cached.laid.links {
+                    let link_w = unicode_width::UnicodeWidthStr::width(lnk.text.as_str());
+                    if lnk.row == li && lnk.col + link_w <= width {
+                        let x0 = area.x + TRANSCRIPT_MARGIN + lnk.col as u16;
+                        let x1 = x0 + link_w as u16;
+                        self.link_hits.push((sy, x0, x1, lnk.target.clone()));
+                        canvas.links.push(Link {
+                            x: x0,
+                            y: sy,
+                            text: lnk.text.clone(),
+                            url: lnk.osc_url.clone(),
+                            fg: lnk.fg,
+                            underlined: lnk.underlined,
+                        });
+                    }
                 }
             }
             // New words land at the end of the block; with that scrolled away, nothing fades.
@@ -586,6 +644,7 @@ impl Component for TranscriptView {
             }
             for line in frontier_lines {
                 if let Some(sy) = put(&mut v, &mut y) {
+                    self.expand_rows.push(sy);
                     line.render(
                         Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
                         canvas.buf,
@@ -599,11 +658,13 @@ impl Component for TranscriptView {
             if let Some(sy) = put(&mut v, &mut y) {
                 let name = chicken_view::format::one_line(&command_line(&job.command), 40);
                 let extra = cx.session.jobs.len().saturating_sub(1);
-                self.job_hits.push((sy, job.id.clone()));
-                live::waiting_job(&name, job.since, extra, cx.now, cx.reduced_motion).render(
-                    Rect::new(area.x + TRANSCRIPT_MARGIN, sy, width as u16, 1),
-                    canvas.buf,
-                );
+                let line = live::waiting_job(&name, job.since, extra, cx.now, cx.reduced_motion);
+                let x0 = area.x + TRANSCRIPT_MARGIN;
+                let w = (line.width() as u16).min(width as u16);
+                if w > 0 {
+                    self.job_hits.push((sy, x0, x0 + w, job.id.clone()));
+                }
+                line.render(Rect::new(x0, sy, width as u16, 1), canvas.buf);
             }
         }
     }
@@ -616,7 +677,6 @@ mod tests {
     fn with_context(session: &chicken_view::Session, area: Rect, run: impl FnOnce(&mut Cx)) {
         crate::ui::with_test_cx(session, |cx| {
             cx.screen_height = area.height;
-            cx.diffstat = session.session_diffstat();
             run(cx);
         });
     }
@@ -738,5 +798,39 @@ mod tests {
         t.folded = true;
         let rows = t.steady(95, 5, true);
         assert_eq!(top(rows, &t), before);
+    }
+
+    #[test]
+    fn job_click_hit_box_only_covers_rendered_text() {
+        use chicken_core::types::AgentEvent;
+        use ratatui::buffer::Buffer;
+        use std::time::Instant;
+
+        let now = Instant::now();
+        let mut session = chicken_view::Session::new();
+        session.apply_at(
+            &AgentEvent::BackgroundJobStarted {
+                job_id: "job_1".into(),
+                command: "sleep 30".into(),
+                log_path: "/tmp/job_1.log".into(),
+            },
+            now,
+        );
+        let area = Rect::new(2, 0, 100, 10);
+        let mut buf = Buffer::empty(area);
+        let mut view = TranscriptView::new(None);
+        with_context(&session, area, |cx| {
+            cx.now = now;
+            view.render(area, &mut Canvas::new(&mut buf), cx);
+        });
+        assert_eq!(view.job_hits.len(), 1);
+        let (row, x0, x1, _) = &view.job_hits[0];
+        assert_eq!(*x0, area.x + TRANSCRIPT_MARGIN);
+        assert!(*x1 < area.x + 40, "hit box should end after label text, got {x0}..{x1}");
+        assert_eq!(view.job_at(*x0 - 1, *row), None);
+        assert_eq!(view.job_at(*x0, *row), Some("job_1"));
+        assert_eq!(view.job_at(*x1 - 1, *row), Some("job_1"));
+        assert_eq!(view.job_at(*x1, *row), None);
+        assert_eq!(view.job_at(area.x + 80, *row), None);
     }
 }

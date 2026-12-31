@@ -13,7 +13,9 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 const REPL_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const REPL_OUTPUT_CLIP_BYTES: usize = 32 * 1024;
-const INTERRUPTED: &str = "__CHICKEN_ERR__:interrupted by user";
+const OK_PREFIX: &str = "O:";
+const ERR_PREFIX: &str = "E:";
+const INTERRUPTED: &str = "E:interrupted by user";
 
 #[derive(Debug, Clone)]
 pub struct ReplOutcome {
@@ -135,6 +137,17 @@ fn nonempty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
+fn parse_run_id(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let id: u64 = trimmed
+        .parse()
+        .map_err(|_| anyhow!("invalid run id {raw:?} (expected positive integer)"))?;
+    if id == 0 {
+        return Err(anyhow!("invalid run id 0 (run IDs start at 1)"));
+    }
+    Ok(id)
+}
+
 struct JsEnv {
     _runtime: AsyncRuntime,
     context: AsyncContext,
@@ -183,7 +196,10 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                                 return Ok::<String, rquickjs::Error>(INTERRUPTED.into());
                             }
                             let result: Result<String> = async $body.await;
-                            Ok(result.unwrap_or_else(|e| format!("__CHICKEN_ERR__:{e}")))
+                            Ok(match result {
+                                Ok(v) => format!("{OK_PREFIX}{v}"),
+                                Err(e) => format!("{ERR_PREFIX}{e}"),
+                            })
                         }
                     });
                     globals.set(concat!("__chicken_", $name), Function::new(ctx.clone(), call)?)?;
@@ -221,10 +237,24 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             bind!("edit", |env, patch| {
                 Ok(encode(env.broker.edit_patch(&patch, true).await?, "[]"))
             });
-            bind!("glob", |env, pattern, root| {
+            bind!("glob", |env, pattern, opts_raw| {
+                let opts_val = parse_json(&opts_raw);
+                let (root, search_opts) = if opts_val.is_object() {
+                    (
+                        opts_val["root"].as_str(),
+                        crate::broker::SearchOptions {
+                            hidden: opts_val["hidden"].as_bool(),
+                            no_ignore: opts_val["no_ignore"].as_bool().unwrap_or(false),
+                            limit: opts_val["limit"].as_u64().map(|n| n as usize),
+                            max_line_chars: None,
+                        },
+                    )
+                } else {
+                    (nonempty(&opts_raw), crate::broker::SearchOptions::default())
+                };
                 let files = env
                     .broker
-                    .glob_files(&pattern, nonempty(&root), true)
+                    .glob_files(&pattern, root, search_opts, true)
                     .await?;
                 Ok(encode(files, "[]"))
             });
@@ -232,10 +262,15 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                 let opts = parse_json(&opts);
                 let path = opts["path"].as_str();
                 let glob = opts["glob"].as_str();
-                let limit = opts["limit"].as_u64().unwrap_or(500) as usize;
+                let search_opts = crate::broker::SearchOptions {
+                    hidden: opts["hidden"].as_bool(),
+                    no_ignore: opts["no_ignore"].as_bool().unwrap_or(false),
+                    limit: opts["limit"].as_u64().map(|n| n as usize),
+                    max_line_chars: opts["max_line_chars"].as_u64().map(|n| n as usize),
+                };
                 let hits = env
                     .broker
-                    .grep_files(&pattern, path, glob, limit, true)
+                    .grep_files(&pattern, path, glob, search_opts, true)
                     .await?;
                 Ok(encode(hits, "[]"))
             });
@@ -246,6 +281,53 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                 let stdin = opts["stdin"].as_bool().unwrap_or(false);
                 let result = env.broker.bash_run(&cmd, cwd, timeout, stdin, true).await?;
                 Ok(encode(result, "{}"))
+            });
+            bind!("runs", |env, filter| {
+                let filter: crate::runs::RunFilter = serde_json::from_value(parse_json(&filter))
+                    .map_err(|e| anyhow!("invalid runs() filter: {e}"))?;
+                let rows = env.broker.run_store.list_runs(&filter)?;
+                Ok(encode(rows, "[]"))
+            });
+            bind!("output", |env, id, opts| {
+                let id = parse_run_id(&id)?;
+                let opts: crate::runs::OutputOptions = serde_json::from_value(parse_json(&opts))
+                    .map_err(|e| anyhow!("invalid output() options: {e}"))?;
+                env.broker.run_store.get_output(id, &opts)
+            });
+            bind!("diff", |env, id_a, id_b, opts| {
+                let a = parse_run_id(&id_a)?;
+                let b = parse_run_id(&id_b)?;
+                let opts: crate::runs::DiffOptions = serde_json::from_value(parse_json(&opts))
+                    .map_err(|e| anyhow!("invalid diff() options: {e}"))?;
+                env.broker
+                    .run_store
+                    .diff(
+                        a,
+                        b,
+                        &opts,
+                        &env.broker.cwd,
+                        &env.broker.chicken_home,
+                        env.broker.fence_mode(),
+                    )
+                    .await
+            });
+            bind!("snapshot", |env, id, path| {
+                let id = parse_run_id(&id)?;
+                if path.is_empty() {
+                    let sum = env.broker.run_store.snapshot_summary(id)?;
+                    Ok(encode(sum, "{}"))
+                } else {
+                    env.broker
+                        .run_store
+                        .snapshot_file(
+                            id,
+                            &path,
+                            &env.broker.cwd,
+                            &env.broker.chicken_home,
+                            env.broker.fence_mode(),
+                        )
+                        .await
+                }
             });
             bind!("jobs", |env, action, id, input| {
                 let result = env
@@ -264,6 +346,13 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                     .run_subagent(prompt, fork, effort, background, true)
                     .await?;
                 Ok(if r.text.is_empty() { r.name } else { r.text })
+            });
+            bind!("agents", |env, action, name| {
+                let result = env
+                    .broker
+                    .agents_control(&action, nonempty(&name), true)
+                    .await?;
+                Ok(result.to_string())
             });
             bind!("message", |env, to, text| {
                 env.broker.send_message(&to, text, true).await
@@ -285,8 +374,8 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
                 Ok(serde_json::json!({ "id": id, "status": "asked" }).to_string())
             });
             bind!("loop", |env, req| {
-                let req: crate::broker::LoopRequest =
-                    serde_json::from_value(parse_json(&req)).unwrap_or_default();
+                let req: crate::broker::LoopRequest = serde_json::from_value(parse_json(&req))
+                    .map_err(|e| anyhow!("invalid loop() arguments: {e}"))?;
                 Ok(env.broker.loop_control(req).await?.to_string())
             });
             bind!("show", |env, path| {
@@ -321,7 +410,7 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
             // MCP errors use a structured envelope instead of __unwrap's string prefix.
             bind!("mcp_call", |env, server, tool, args| {
                 let args = parse_json(&args);
-                let envelope = match env.broker.mcp_call(&server, &tool, args, true).await {
+                let envelope = match env.broker.mcp_call(&server, &tool, args, None, true).await {
                     Ok((out, imgs)) => {
                         if !imgs.is_empty() {
                             env.images.lock().await.extend(imgs);
@@ -395,8 +484,9 @@ async fn init_js_env(broker: Arc<ToolBroker>) -> Result<JsEnv> {
 
 const JS_PRELUDE: &str = r#"
 function __unwrap(s) {
-  if (typeof s === "string" && s.startsWith("__CHICKEN_ERR__:")) {
-    throw new Error(s.slice("__CHICKEN_ERR__:".length));
+  if (typeof s === "string") {
+    if (s.startsWith("E:")) throw new Error(s.slice(2));
+    if (s.startsWith("O:")) return s.slice(2);
   }
   return s;
 }
@@ -415,11 +505,16 @@ globalThis.console = {
 globalThis.read = async (path, opts) => __unwrap(await __chicken_read(String(path), JSON.stringify(opts || {})));
 globalThis.write = async (path, content) => JSON.parse(__unwrap(await __chicken_write(String(path), String(content))));
 globalThis.edit = async (patch) => JSON.parse(__unwrap(await __chicken_edit(String(patch))));
-globalThis.glob = async (pattern, root) => JSON.parse(__unwrap(await __chicken_glob(String(pattern), root ? String(root) : "")));
+globalThis.glob = async (pattern, rootOrOpts) => {
+  const arg = rootOrOpts && typeof rootOrOpts === "object"
+    ? JSON.stringify(rootOrOpts)
+    : (rootOrOpts ? String(rootOrOpts) : "");
+  return JSON.parse(__unwrap(await __chicken_glob(String(pattern), arg)));
+};
 globalThis.grep = async (pattern, opts) => {
   let pat;
   if (pattern instanceof RegExp) {
-    pat = pattern.ignoreCase ? `(?i)${pattern.source}` : pattern.source;
+    pat = __reStr(pattern);
   } else {
     pat = String(pattern);
   }
@@ -433,14 +528,62 @@ globalThis.bash = async (cmd, opts) => {
     const why = res.exit !== null
       ? `bash exited ${res.exit}`
       : (res.signal ? `bash killed by signal ${res.signal}` : `bash killed by a signal`);
-    const err = new Error(`${why}: ${(res.stderr || res.stdout || "").slice(0, 600)}`);
+    const tag = res.id ? ` (#${res.id})` : "";
+    const parts = [];
+    if (res.stderr) parts.push(`stderr:\n${res.stderr.length > 600 ? "..." + res.stderr.slice(-600) : res.stderr}`);
+    if (res.stdout) parts.push(`stdout:\n${res.stdout.length > 600 ? "..." + res.stdout.slice(-600) : res.stdout}`);
+    if (res.fence_hint) parts.push(res.fence_hint);
+    if (res.log) parts.push(`[log: ${res.log}]`);
+    const body = parts.join("\n");
+    const err = new Error(body ? `${why}${tag}:\n${body}` : `${why}${tag}`);
     err.result = res;
     throw err;
   }
   return res;
 };
+function __reStr(v) {
+  if (!(v instanceof RegExp)) return v;
+  let flags = "";
+  if (v.ignoreCase) flags += "i";
+  if (v.multiline) flags += "m";
+  if (v.dotAll) flags += "s";
+  return flags ? `(?${flags})${v.source}` : v.source;
+}
+globalThis.runs = async (filter) => {
+  let f;
+  if (filter === undefined || filter === null) {
+    f = {};
+  } else if (typeof filter === "string" || filter instanceof RegExp) {
+    f = { command: __reStr(filter) };
+  } else {
+    f = { ...filter };
+    if (f.command instanceof RegExp) f.command = __reStr(f.command);
+    if (f.grep instanceof RegExp) f.grep = __reStr(f.grep);
+  }
+  return JSON.parse(__unwrap(await __chicken_runs(JSON.stringify(f))));
+};
+globalThis.output = async (id, opts) => {
+  const o = { ...(opts || {}) };
+  if (o.grep instanceof RegExp) o.grep = __reStr(o.grep);
+  if (Array.isArray(o.lines)) {
+    if (o.lines.length < 2) throw new Error("output() lines must be a [start, end] pair");
+    o.start = o.lines[0];
+    o.end = o.lines[1];
+    delete o.lines;
+  }
+  return __unwrap(await __chicken_output(String(id), JSON.stringify(o)));
+};
+globalThis.diff = async (a, b, opts) => {
+  const o = typeof opts === "string" ? { file: opts } : (opts || {});
+  return __unwrap(await __chicken_diff(String(a), String(b), JSON.stringify(o)));
+};
+globalThis.snapshot = async (id, path) => {
+  const res = __unwrap(await __chicken_snapshot(String(id), path ? String(path) : ""));
+  return path ? res : JSON.parse(res);
+};
 globalThis.jobs = async (action, jobId, input) => JSON.parse(__unwrap(await __chicken_jobs(String(action), jobId ? String(jobId) : "", input ? String(input) : "")));
 globalThis.agent = async (prompt, opts) => __unwrap(await __chicken_agent(String(prompt), JSON.stringify(opts || {})));
+globalThis.agents = async (action, name) => JSON.parse(__unwrap(await __chicken_agents(action ? String(action) : "list", name ? String(name) : "")));
 globalThis.message = async (to, text) => __unwrap(await __chicken_message(String(to), String(text)));
 globalThis.ask = async (questions) => JSON.parse(__unwrap(await __chicken_ask(JSON.stringify(questions))));
 globalThis.loop = async (a, b, c, d) => {
@@ -487,7 +630,7 @@ function __mcpErr(server, tool, kind, message, extra) {
   return err;
 }
 async function __mcpCallRaw(server, tool, args) {
-  const env = JSON.parse(await __chicken_mcp_call(String(server), String(tool), JSON.stringify(args || {})));
+  const env = JSON.parse(__unwrap(await __chicken_mcp_call(String(server), String(tool), JSON.stringify(args || {}))));
   if (!env.ok) {
     throw __mcpErr(env.server, env.tool, env.kind || "transport", env.message, { isError: false });
   }
@@ -498,8 +641,8 @@ async function __mcpCallRaw(server, tool, args) {
   return out;
 }
 globalThis.mcp = new Proxy({
-  servers: async () => JSON.parse(await __chicken_mcp_servers()),
-  diagnostics: async () => JSON.parse(await __chicken_mcp_diagnostics()),
+  servers: async () => JSON.parse(__unwrap(await __chicken_mcp_servers())),
+  diagnostics: async () => JSON.parse(__unwrap(await __chicken_mcp_diagnostics())),
   tools: async (server) => JSON.parse(__unwrap(await __chicken_mcp_tools(String(server)))),
   describe: async (server, toolOrOpts, maybeOpts) => {
     let tool = "";
@@ -557,9 +700,17 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
     // template literal stack: each entry = depth at which a `${` opened inside a template
     let mut tmpl_stack: Vec<i32> = Vec::new();
     let mut last_sig: u8 = b';'; // last significant (non-space, non-comment) byte
+    let mut last_was_regex_kw = false;
+    let mut pending_class_semi = false;
     let mut copy_from = 0;
 
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let is_regex_kw = |w: &str| {
+        matches!(
+            w,
+            "return" | "throw" | "case" | "typeof" | "void" | "delete" | "in" | "of" | "await" | "yield" | "new"
+        )
+    };
 
     fn skip_template(b: &[u8], mut i: usize) -> (usize, bool) {
         // starts after the opening backtick or a closing `}` of a `${}`; returns index after
@@ -592,28 +743,40 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                 i = (i + 2).min(n);
                 continue;
             }
-            b'/' if matches!(
-                last_sig,
-                b'(' | b','
-                    | b'='
-                    | b':'
-                    | b'['
-                    | b'!'
-                    | b'&'
-                    | b'|'
-                    | b'?'
-                    | b'{'
-                    | b'}'
-                    | b';'
-                    | b'+'
-                    | b'-'
-                    | b'*'
-                    | b'%'
-                    | b'<'
-                    | b'>'
-                    | b'~'
-                    | b'^'
-            ) =>
+            // Postfix `++` / `--` ends an expression (so a following `/` is division, not regex).
+            b'+' | b'-' if i + 1 < n && b[i + 1] == c => {
+                if matches!(last_sig, b'a' | b')' | b']') {
+                    last_sig = b'a';
+                } else {
+                    last_sig = c;
+                }
+                last_was_regex_kw = false;
+                i += 2;
+                continue;
+            }
+            b'/' if last_was_regex_kw
+                || matches!(
+                    last_sig,
+                    b'(' | b','
+                        | b'='
+                        | b':'
+                        | b'['
+                        | b'!'
+                        | b'&'
+                        | b'|'
+                        | b'?'
+                        | b'{'
+                        | b'}'
+                        | b';'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'%'
+                        | b'<'
+                        | b'>'
+                        | b'~'
+                        | b'^'
+                ) =>
             {
                 // regex literal
                 i += 1;
@@ -630,6 +793,7 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                 }
                 i += 1;
                 last_sig = b'a';
+                last_was_regex_kw = false;
                 continue;
             }
             b'"' | b'\'' => {
@@ -642,6 +806,7 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                 }
                 i += 1;
                 last_sig = b'a';
+                last_was_regex_kw = false;
                 continue;
             }
             b'`' => {
@@ -654,6 +819,7 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                 } else {
                     last_sig = b'a';
                 }
+                last_was_regex_kw = false;
                 continue;
             }
             b'(' | b'[' | b'{' => {
@@ -672,17 +838,24 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                     } else {
                         last_sig = b'a';
                     }
+                    last_was_regex_kw = false;
+                    continue;
+                }
+                if c == b'}' && depth == 0 && pending_class_semi {
+                    pending_class_semi = false;
+                    out.push_str(&code[copy_from..=i]);
+                    out.push(';');
+                    copy_from = i + 1;
+                    last_sig = b';';
+                    last_was_regex_kw = false;
+                    i += 1;
                     continue;
                 }
             }
             _ => {}
         }
 
-        if depth == 0
-            && is_ident(c)
-            && (i == 0 || !is_ident(b[i - 1]))
-            && matches!(last_sig, b';' | b'}' | b'{') | (i > 0 && preceded_by_newline(b, i))
-        {
+        if is_ident(c) && (i == 0 || !is_ident(b[i - 1])) {
             let word_end = {
                 let mut j = i;
                 while j < n && is_ident(b[j]) {
@@ -691,46 +864,90 @@ pub fn rewrite_top_level_decls(code: &str) -> String {
                 j
             };
             let word = &code[i..word_end];
-            let next_non_ws = b[word_end..]
-                .iter()
-                .position(|ch| !ch.is_ascii_whitespace())
-                .map(|p| word_end + p);
-            let followed_ok = next_non_ws
-                .map(|p| is_ident(b[p]) || b[p] == b'{' || b[p] == b'[')
-                .unwrap_or(false)
-                && word_end < n
-                && b[word_end].is_ascii_whitespace();
-            if followed_ok && (word == "const" || word == "let") {
-                out.push_str(&code[copy_from..i]);
-                out.push_str("var");
-                copy_from = word_end;
-                i = word_end;
-                last_sig = b'a';
-                continue;
-            }
-            if followed_ok && word == "class" {
-                let p = next_non_ws.unwrap();
-                let mut q = p;
-                while q < n && is_ident(b[q]) {
-                    q += 1;
+            let continuation_op = last_was_regex_kw
+                || matches!(
+                    last_sig,
+                    b'=' | b'('
+                        | b'['
+                        | b','
+                        | b':'
+                        | b'?'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b'~'
+                        | b'!'
+                        | b'<'
+                        | b'>'
+                        | b'.'
+                );
+            let at_stmt_start = depth == 0
+                && !continuation_op
+                && (matches!(last_sig, b';' | b'}' | b'{')
+                    || (i > 0 && preceded_by_newline(b, i)));
+            if at_stmt_start && matches!(word, "const" | "let" | "class") {
+                // Skip whitespace and inline block comments between keyword and identifier.
+                let mut p = word_end;
+                let mut saw_sep = false;
+                while p < n {
+                    if b[p].is_ascii_whitespace() {
+                        saw_sep = true;
+                        p += 1;
+                    } else if p + 1 < n && b[p] == b'/' && b[p + 1] == b'*' {
+                        saw_sep = true;
+                        p += 2;
+                        while p + 1 < n && !(b[p] == b'*' && b[p + 1] == b'/') {
+                            p += 1;
+                        }
+                        p = (p + 2).min(n);
+                    } else {
+                        break;
+                    }
                 }
-                if q > p {
-                    let name = &code[p..q];
+                let followed_destruct = p < n && (b[p] == b'{' || b[p] == b'[');
+                let followed_ident = saw_sep && p < n && is_ident(b[p]);
+                if (followed_ident || followed_destruct) && (word == "const" || word == "let") {
                     out.push_str(&code[copy_from..i]);
-                    out.push_str(&format!("var {name} = class"));
+                    out.push_str("var");
                     copy_from = word_end;
                     i = word_end;
                     last_sig = b'a';
+                    last_was_regex_kw = false;
                     continue;
                 }
+                if followed_ident && word == "class" {
+                    let mut q = p;
+                    while q < n && is_ident(b[q]) {
+                        q += 1;
+                    }
+                    if q > p {
+                        let name = &code[p..q];
+                        out.push_str(&code[copy_from..i]);
+                        out.push_str(&format!("var {name} = class"));
+                        copy_from = word_end;
+                        pending_class_semi = true;
+                        i = word_end;
+                        last_sig = b'a';
+                        last_was_regex_kw = false;
+                        continue;
+                    }
+                }
             }
+            let prev_was_dot = last_sig == b'.';
             i = word_end;
             last_sig = b'a';
+            last_was_regex_kw = !prev_was_dot && is_regex_kw(word);
             continue;
         }
 
         if !c.is_ascii_whitespace() {
             last_sig = c;
+            last_was_regex_kw = false;
         }
         i += 1;
     }
@@ -817,7 +1034,12 @@ async fn eval_in_env(
             let out = if parts.is_empty() {
                 "(no output: the last expression was undefined and nothing was logged)".to_string()
             } else {
-                parts.join("\n")
+                let joined = parts.join("\n");
+                if joined.is_empty() {
+                    "(empty output)".to_string()
+                } else {
+                    joined
+                }
             };
             (true, out)
         }

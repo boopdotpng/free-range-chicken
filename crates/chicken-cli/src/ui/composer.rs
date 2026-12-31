@@ -1,7 +1,7 @@
 //! The input box: a rule, the word-wrapped draft with a hanging indent, and a rule. Editing
 //! happens here; anything with effects outside the draft becomes an `Action`. The bottom rule
 //! is left for the footer to label.
-use super::theme::{chip, chip_selected, dim, failed, muted, rule};
+use super::theme::{chip, chip_selected, dim, failed, muted, rule, shell};
 use super::{Action, Canvas, Component, Cx, Outcome};
 use crate::images::Gallery;
 use chicken_view::draft::{Chip, Composer, chip_index, sanitize};
@@ -17,6 +17,8 @@ pub struct ComposerView {
     pub model: Composer,
     /// Shown on the top rule, e.g. which subagent this composer steers.
     pub title: Option<String>,
+    /// True after typing `!` as the first character on an idle main composer.
+    pub shell_mode: bool,
     /// Content width at the last render, for Up/Down between wrapped rows.
     width: usize,
     /// A voice note being recorded; set by the app before each frame. Shown on the top rule.
@@ -110,7 +112,13 @@ impl ComposerView {
         };
         self.history_idx = Some(next);
         let entry = self.history[next].clone();
-        self.model.set(&entry);
+        if let Some(cmd) = entry.strip_prefix('!') {
+            self.shell_mode = true;
+            self.model.set(cmd);
+        } else {
+            self.shell_mode = false;
+            self.model.set(&entry);
+        }
         true
     }
 
@@ -122,10 +130,17 @@ impl ComposerView {
             let next = i + 1;
             self.history_idx = Some(next);
             let entry = self.history[next].clone();
-            self.model.set(&entry);
+            if let Some(cmd) = entry.strip_prefix('!') {
+                self.shell_mode = true;
+                self.model.set(cmd);
+            } else {
+                self.shell_mode = false;
+                self.model.set(&entry);
+            }
         } else {
             self.history_idx = None;
             let saved = std::mem::take(&mut self.history_saved);
+            self.shell_mode = false;
             self.model.set(&saved);
         }
         true
@@ -185,7 +200,8 @@ impl Component for ComposerView {
         let (crow, ccol) = draft.cursor_pos(chips);
         let n = (area.height as usize - 2).min(total).max(1);
         let start = crow.saturating_sub(n - 1).min(total - n);
-        let rule = Span::styled("─".repeat(width), rule());
+        let rule_color = if self.shell_mode { shell() } else { rule() };
+        let rule = Span::styled("─".repeat(width), rule_color);
         rule.clone()
             .render(Rect::new(area.x, area.y, area.width, 1), canvas.buf);
         rule.render(
@@ -207,24 +223,37 @@ impl Component for ComposerView {
         let near = draft.chip_near_cursor();
         for r in 0..n {
             let i = start + r;
-            let mut spans = vec![Span::styled(if i == 0 { "❯ " } else { "  " }, muted())];
-            let mut run = String::new();
-            for g in draft.row_text(i).graphemes(true) {
-                match chip_index(g).and_then(|c| chips.get(c).map(|chip| (c, chip))) {
-                    Some((c, ch)) => {
-                        spans.push(Span::raw(std::mem::take(&mut run)));
-                        let style = Style::new().fg(chip());
-                        let style = if near == Some(c) {
-                            style.bg(chip_selected())
-                        } else {
-                            style
-                        };
-                        spans.push(Span::styled(ch.label(), style));
-                    }
-                    None => run.push_str(g),
+            let prompt = if i == 0 {
+                if self.shell_mode {
+                    Span::styled("! ", shell())
+                } else {
+                    Span::styled("❯ ", muted())
                 }
+            } else {
+                Span::styled("  ", muted())
+            };
+            let mut spans = vec![prompt];
+            if self.shell_mode && draft.text.is_empty() && i == 0 {
+                spans.push(Span::styled("run a shell command", dim()));
+            } else {
+                let mut run = String::new();
+                for g in draft.row_text(i).graphemes(true) {
+                    match chip_index(g).and_then(|c| chips.get(c).map(|chip| (c, chip))) {
+                        Some((c, ch)) => {
+                            spans.push(Span::raw(std::mem::take(&mut run)));
+                            let style = Style::new().fg(chip());
+                            let style = if near == Some(c) {
+                                style.bg(chip_selected())
+                            } else {
+                                style
+                            };
+                            spans.push(Span::styled(ch.label(), style));
+                        }
+                        None => run.push_str(g),
+                    }
+                }
+                spans.push(Span::raw(run));
             }
-            spans.push(Span::raw(run));
             Line::from(spans).render(
                 Rect::new(area.x, area.y + 1 + r as u16, area.width, 1),
                 canvas.buf,
@@ -254,11 +283,13 @@ impl Component for ComposerView {
                 return Outcome::Handled;
             }
             KeyCode::Down if !ctrl && !alt && !shift && !super_ => {
-                if !self.vertical(true)
-                    && !self.history_next()
-                    && !cx.root.all_agents().is_empty()
-                {
-                    return Outcome::Act(Action::FocusDock);
+                if !self.vertical(true) && !self.history_next() {
+                    if !cx.root.jobs.is_empty() {
+                        return Outcome::Act(Action::FocusJobs);
+                    }
+                    if !cx.root.all_agents().is_empty() {
+                        return Outcome::Act(Action::FocusDock);
+                    }
                 }
                 return Outcome::Handled;
             }
@@ -291,7 +322,15 @@ impl Component for ComposerView {
             KeyCode::Down if ctrl || alt || key.modifiers.contains(KeyModifiers::SUPER) => {
                 return Outcome::Ignored;
             }
+            KeyCode::Esc if self.shell_mode => {
+                self.shell_mode = false;
+                *draft = Default::default();
+                return Outcome::Handled;
+            }
             KeyCode::Char('u') if ctrl => {
+                if draft.text.is_empty() && self.shell_mode {
+                    self.shell_mode = false;
+                }
                 *draft = Default::default();
                 edited = true;
             }
@@ -325,7 +364,11 @@ impl Component for ComposerView {
             KeyCode::Left => draft.cursor = draft.left(),
             KeyCode::Right => draft.cursor = draft.right(),
             KeyCode::Backspace => {
-                draft.backspace();
+                if draft.text.is_empty() && self.shell_mode {
+                    self.shell_mode = false;
+                } else {
+                    draft.backspace();
+                }
                 edited = true;
             }
             KeyCode::Delete => {
@@ -340,10 +383,27 @@ impl Component for ComposerView {
                 draft.insert("\n");
                 edited = true;
             }
-            KeyCode::Enter if !draft.text.trim().is_empty() => {
+            KeyCode::Enter if self.shell_mode && !draft.text.trim().is_empty() => {
+                self.shell_mode = false;
+                let cmd = self.model.take();
+                self.record_history(&format!("!{cmd}"));
+                return Outcome::Act(Action::RunShell(cmd));
+            }
+            KeyCode::Enter if !self.shell_mode && !draft.text.trim().is_empty() => {
                 return self.submit(cx.gallery, alt).map_or(Outcome::Handled, Outcome::Act);
             }
             KeyCode::Enter => {}
+            KeyCode::Char('!')
+                if !self.shell_mode
+                    && !ctrl
+                    && !alt
+                    && draft.text.is_empty()
+                    && cx.agent.is_none()
+                    && !cx.session.is_running() =>
+            {
+                self.shell_mode = true;
+                edited = true;
+            }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
                 draft.insert(&sanitize(&c.to_string()));
                 edited = true;
@@ -354,5 +414,58 @@ impl Component for ComposerView {
             self.history_idx = None;
         }
         Outcome::Handled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chicken_view::Session;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn bang_toggles_shell_mode_and_submits_run_shell() {
+        let session = Session::new();
+        crate::ui::with_test_cx(&session, |cx| {
+            let mut c = ComposerView::default();
+            // Typing `!` on empty draft enters shell mode without inserting `!`.
+            assert_eq!(c.key(&key(KeyCode::Char('!')), cx), Outcome::Handled);
+            assert!(c.shell_mode);
+            assert!(c.model.draft.text.is_empty());
+
+            // Backspace on empty shell mode exits cleanly.
+            assert_eq!(c.key(&key(KeyCode::Backspace), cx), Outcome::Handled);
+            assert!(!c.shell_mode);
+
+            // Typing `!` after other text inserts a literal `!`.
+            c.key(&key(KeyCode::Char('h')), cx);
+            c.key(&key(KeyCode::Char('!')), cx);
+            assert!(!c.shell_mode);
+            assert_eq!(c.model.draft.text, "h!");
+
+            // Clear, enter shell mode, type command, press Enter -> Action::RunShell.
+            c.model.set("");
+            c.key(&key(KeyCode::Char('!')), cx);
+            assert!(c.shell_mode);
+            for ch in "git status".chars() {
+                c.key(&key(KeyCode::Char(ch)), cx);
+            }
+            assert_eq!(
+                c.key(&key(KeyCode::Enter), cx),
+                Outcome::Act(Action::RunShell("git status".into()))
+            );
+            assert!(!c.shell_mode);
+            assert!(c.model.draft.text.is_empty());
+
+            // Esc exits shell mode and clears the draft.
+            c.key(&key(KeyCode::Char('!')), cx);
+            c.key(&key(KeyCode::Char('x')), cx);
+            assert_eq!(c.key(&key(KeyCode::Esc), cx), Outcome::Handled);
+            assert!(!c.shell_mode);
+            assert!(c.model.draft.text.is_empty());
+        });
     }
 }

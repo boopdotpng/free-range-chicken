@@ -41,12 +41,11 @@ impl StepKind {
             C::Read => Self::Read,
             C::Search => Self::Search,
             C::Edit | C::Write => Self::Edit,
-            C::Bash | C::Code => Self::Run,
+            C::Bash => Self::Run,
             C::Agent if label == "Message" => Self::Message,
             C::Agent => Self::Agent,
             C::Mcp => Self::Mcp,
             C::Jobs => Self::Wait,
-            C::Handoff => Self::Other,
         }
     }
 }
@@ -85,9 +84,49 @@ fn scan_json_str(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Extract a complete JSON string value for `key` from partially streamed JSON arguments.
-/// Returns `None` while the closing quote hasn't arrived yet, avoiding half-typed flicker.
-fn json_str_field(partial: &str, key: &str) -> Option<String> {
+/// Decode a JSON string literal starting just after its opening `"`, even if the closing quote
+/// hasn't arrived yet. Trailing incomplete escape sequences (`\` or `\uXX`) are ignored cleanly.
+/// Returns `(decoded, closed)`.
+fn scan_json_str_partial(s: &str) -> (String, bool) {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (out, true),
+            '\\' => {
+                let Some(esc) = chars.next() else {
+                    break;
+                };
+                match esc {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            match chars.next() {
+                                Some(h) => hex.push(h),
+                                None => return (out, false),
+                            }
+                        }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, false)
+}
+
+/// Extract a string value for `key` from partially streamed JSON arguments, even before the
+/// closing quote arrives. Returns `(decoded, closed)`.
+pub fn partial_json_str_field(partial: &str, key: &str) -> Option<(String, bool)> {
     let mut s = partial;
     while let Some(pos) = s.find('"') {
         let (tok, rest) = scan_json_str(&s[pos + 1..])?;
@@ -95,7 +134,8 @@ fn json_str_field(partial: &str, key: &str) -> Option<String> {
         if let Some(after_colon) = trimmed.strip_prefix(':') {
             let val_start = after_colon.trim_start();
             if tok == key {
-                return val_start.strip_prefix('"').and_then(scan_json_str).map(|(v, _)| v);
+                let inner = val_start.strip_prefix('"')?;
+                return Some(scan_json_str_partial(inner));
             }
             if let Some(vrest) = val_start.strip_prefix('"') {
                 let (_, after_val) = scan_json_str(vrest)?;
@@ -108,6 +148,13 @@ fn json_str_field(partial: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract a complete JSON string value for `key` from partially streamed JSON arguments.
+/// Returns `None` while the closing quote hasn't arrived yet, avoiding half-typed flicker.
+fn json_str_field(partial: &str, key: &str) -> Option<String> {
+    let (val, closed) = partial_json_str_field(partial, key)?;
+    closed.then_some(val)
 }
 
 pub(crate) fn patch_path(line: &str) -> Option<&str> {
@@ -123,19 +170,44 @@ fn mcp_target(mut server: String, tool: Option<&str>) -> String {
     server
 }
 
-/// Whether `peek_input` inspects streamed JSON arguments for `tool`.
+/// Whether `peek_input` / `peek_streaming_input` inspects streamed arguments for `tool`.
 pub(crate) fn peeks_input(tool: &str) -> bool {
     matches!(
         tool,
         "read" | "view" | "view_image" | "write" | "message" | "mcp"
+            | "bash" | "shell" | "exec" | "code" | "js" | "grep" | "glob" | "search"
     )
 }
 
-/// Peek at a human-readable target while a tool call's JSON arguments are still streaming in.
+/// Peek at a human-readable target while a tool call's arguments are still streaming in.
+/// For `bash` and freeform `code`, returns the live first line immediately (even before the
+/// closing quote arrives) so long commands and heredocs are visible while being written.
 /// Freeform patch headers are tracked incrementally by `PatchHeader`.
 pub fn peek_input(tool: &str, partial: &str) -> Option<String> {
     let field = |key| json_str_field(partial, key);
     let target = match tool {
+        "bash" | "shell" | "exec" => {
+            let (cmd, _) = partial_json_str_field(partial, "command")?;
+            let first = cmd.lines().map(str::trim).find(|l| !l.is_empty())?;
+            first.to_owned()
+        }
+        "code" | "js" => {
+            let src = if partial.trim_start().starts_with('{') {
+                partial_json_str_field(partial, "code")?.0
+            } else {
+                partial.to_owned()
+            };
+            let first = src
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//"))?;
+            first.to_owned()
+        }
+        "grep" | "search" => {
+            let pat = field("pattern")?;
+            (!pat.is_empty()).then(|| format!("\"{pat}\""))?
+        }
+        "glob" => field("pattern")?,
         "read" | "view" | "view_image" | "write" => file_name(&field("path")?),
         "message" => field("to")?,
         "mcp" => return Some(mcp_target(field("server")?, field("tool").as_deref())),
@@ -389,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn peeks_streaming_targets_only_when_complete() {
+    fn peeks_streaming_targets_including_partial_bash_and_code() {
         assert_eq!(peek_input("read", r#"{"path":"src/pat"#), None);
         assert_eq!(
             peek_input("read", r#"{"path":"src/patch.rs"}"#),
@@ -399,7 +471,18 @@ mod tests {
             peek_input("write", r#"{"path":"crates/a/patch.rs","content":"x"}"#),
             Some("patch.rs".into())
         );
-        assert_eq!(peek_input("bash", r#"{"command":"cargo test -p x"}"#), None);
+        assert_eq!(
+            peek_input("bash", r#"{"command":"cargo test -p x"#),
+            Some("cargo test -p x".into())
+        );
+        assert_eq!(
+            peek_input("bash", r#"{"command":"python3 - <<'PY'\nprint(\"hi\")\nPY\"#),
+            Some("python3 - <<'PY'".into())
+        );
+        assert_eq!(
+            peek_input("code", "// comment\nconst xs = await runs();"),
+            Some("const xs = await runs();".into())
+        );
         // Key name appearing inside a string value must not hijack field extraction.
         assert_eq!(
             peek_input("mcp", r#"{"tool":"server","args":"foo","server":"github"}"#),

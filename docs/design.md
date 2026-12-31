@@ -20,9 +20,10 @@ the engine rather than parse terminal output or run a second agent loop.
 
 **Facts, not workflow instructions.** Include the environment, applicable
 `AGENTS.md` and `CLAUDE.md` files, the user's optional `~/.chicken/system.md`,
-tool definitions and outcomes. The main conversation also tells the model
-the user is reading along. No forced checklist, timed commentary, automatic
-delegation or advice after repeated failures. Show problems to the user.
+tool definitions and outcomes. The main conversation also includes a short
+manner/voice note (`COMPANY`) so Astra knows the user is reading along and
+keeps terminal replies concise. No forced checklist, timed commentary,
+automatic delegation or advice after repeated failures. Show problems to the user.
 
 Count the whole first input, including tools. On the same backend, median
 first inputs were 15,412 tokens in Codex and 2,147 in Pi. One project alone
@@ -65,8 +66,8 @@ checks. This supports making batching easy, not suppressing verification.
   Commit results in call order.
 - **Make edits auditable.** [Patches](../crates/chicken-core/src/patch.rs)
   validate the whole batch against current files. A stale hunk must identify
-  the conflict and leave every file unchanged. Report per-file changes;
-  a syntax warning is not a test result.
+  the conflict and leave every file unchanged. Report per-file changes and
+  whether whitespace-tolerant matching was used.
 - **Keep direct tools and persistent [QuickJS](../crates/chicken-core/src/repl.rs).**
   A one-line command shouldn't require a wrapper. A bulk program shouldn't
   hide individual failures. Record each operation's ID, parent, target,
@@ -104,32 +105,33 @@ on the normal Responses stream and replay of the opaque result followed by
 new messages. The standalone `/compact` endpoint returned 404.
 
 Chicken estimates the next input before sending. With automatic compaction
-enabled (the default), [the engine](../crates/chicken-core/src/engine.rs)
-uses these Astra thresholds:
+enabled (the default), [the engine](../crates/chicken-core/src/engine/compact.rs)
+uses these Astra thresholds (defined in [profile.rs](../crates/chicken-core/src/profile.rs)):
 
 | Estimated input | Action |
 |---|---|
-| 204k (75%) | Include usage and transcript path in tool results. |
-| 220k | Start a background summary on a separate client. Refresh a ready summary after about 15k more tokens. |
-| 230k while idle | Swap if ready, without waiting. |
-| 250k before a request | Swap, waiting if necessary. Retry a missing or failed summary in the foreground. Limit swaps to three per turn. |
-| 272k ceiling | If the next request would exceed the limit, stop with `ContextFull` unless the user authorizes going past it. |
+| 240k | Start a background summary on a separate client; swap immediately on the next request once a summary is ready. Refresh a ready summary after 15k more tokens. |
+| 245k while idle | Swap if ready, without waiting. |
+| 260k before a request | Force-swap, waiting if necessary. Retry a missing or failed summary in the foreground. Limit swaps to three per turn. |
+| 272k ceiling | If the next request would exceed the limit, stop with `ContextFull` unless the user authorizes going past it (`/compact`, `c` continue at 2× cost, or `/new`). |
 
-Thresholds scale with the model window. At the ceiling the user can supply
-a handoff, ask the model to write one, or continue past the limit at higher
-cost. These choices also apply when automatic compaction is off.
+Thresholds scale with the model window. At the ceiling the user can compact,
+continue past the limit at 2× cost (without injecting a synthetic user
+message), or start `/new`. These choices also apply when automatic compaction
+is off.
 
-Both paths open a new session with base project context and [continuation facts](../crates/chicken-core/src/handoff.rs):
-the original request, recent user messages and steers, live jobs and agents,
-Git status and links to `conversation.md` and `transcript.md`. Keep the user's
-words verbatim within the budget and point to the full text when clipped.
+Compaction opens a new session with base project context and [continuation facts](../crates/chicken-core/src/handoff.rs):
+the original request, recent user messages and steers, live jobs/agents/loops,
+Git status, persistent `runs.sqlite` run range, `/yolo` state, and links to
+`conversation.md` and `transcript.md`. Keep the user's words verbatim within
+the budget and point to the full text when clipped.
 
 - **Compaction:** insert the opaque item before the facts, then replay the
   post-snapshot history except reasoning items. Keep live JS state.
-- **Explicit handoff:** `/handoff` or `handoff(note)` carries a freeform note
-  instead. Reset JS and read history.
-- **Resume** is different: restore committed history from `events.jsonl`,
-  not live variables or processes. Don't rerun tools.
+- **Resume:** restore committed history from `events.jsonl`, full scrollback
+  across compaction segments, persistent `runs.sqlite` run history, and
+  non-closed subagents as live idle actors; do not restore live shell jobs or
+  JavaScript variables, and never rerun tools.
 
 ## Terminal and steering
 
@@ -144,9 +146,10 @@ returned original files even though the server changed each before sending
 the next call. The reads really overlapped generation.
 
 - Group related steps into one [stretch](../crates/chicken-view/src/stretch.rs).
-  Keep the sun and clock through the turn. Fold activity into a receipt
-  when prose arrives: edits, command outcomes, then exploration. Keep
-  failures visible. Expand from recorded events, without diffs or a model call.
+  Keep the sun pulsing through the turn (showing wait seconds only when the
+  model stalls, and `Worked for ...` when done). Fold activity into a receipt
+  when prose arrives: edits, command outcomes, exploration, and failure counts.
+  Keep failures visible. Expand from recorded events, without diffs or a model call.
 - Echo input immediately. Coalesce stream updates independently of animation.
   Cache settled Markdown by width, diff visible cells and preserve the
   reader's position through folding, expansion and resize. Respect reduced motion.

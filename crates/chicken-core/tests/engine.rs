@@ -596,7 +596,7 @@ async fn subagents_receive_identity_facts_fresh_and_forked() {
     let fresh_msgs = subagent_messages(&reqs, "fresh task");
     assert!(fresh_msgs[0].contains("<agent>"), "{fresh_msgs:?}");
     assert!(fresh_msgs[0].contains("parent: main"), "{fresh_msgs:?}");
-    assert!(fresh_msgs[0].contains("final_response_recipient: parent"), "{fresh_msgs:?}");
+    assert!(fresh_msgs[0].contains("communicate_with_parent: message(\"parent\", ...)"), "{fresh_msgs:?}");
     assert!(fresh_msgs[0].contains("javascript_context: independent"), "{fresh_msgs:?}");
     assert_eq!(fresh_msgs.last().unwrap(), "fresh task");
 
@@ -891,8 +891,11 @@ async fn resume_picker_excludes_empty_threads_subagents_and_other_directories() 
     engine.run_turn("hello\n  world", vec![]).await.unwrap();
     let mut child = options(&dir, &model);
     child.depth = 1;
+    let parent_sid = engine.session_id().await;
     child.parent = Some(chicken_core::session::ParentLink {
-        session_id: engine.session_id().await,
+        session_id: parent_sid.clone(),
+        parent_chain: parent_sid,
+        name: "agent-1".into(),
         title: "child task".into(),
     });
     let (mut child, _, _) = Engine::new(child).await.unwrap();
@@ -1010,8 +1013,9 @@ async fn subagent_wakes_for_its_own_job_and_reports_again() {
         )]),
         ("start a build", vec![text("started it")]),
         ("go", vec![call("bash", json!({"command": "sleep 1.6"}))]),
-        // The finished job wakes the idle subagent, which reports again.
-        ("start a build", vec![text("build passed")]),
+        // The finished job wakes the idle subagent, which messages its parent.
+        ("start a build", vec![call("message", json!({"to": "parent", "text": "build passed"}))]),
+        ("start a build", vec![text("done")]),
         ("go", vec![text("saw it")]),
     ]);
     let (mut eng, _h, _ev) = engine(&dir, &model).await;
@@ -1024,8 +1028,8 @@ async fn subagent_wakes_for_its_own_job_and_reports_again() {
     assert!(user_texts(woke).iter().any(|t| t == "start a build"));
     let note = user_texts(reqs.last().unwrap())
         .into_iter()
-        .find(|t| t.contains("[agent-1 finished]"))
-        .expect("parent never got the second report");
+        .find(|t| t.contains("[message from agent-1]"))
+        .expect("parent never got the second message");
     assert!(note.contains("build passed"), "{note}");
 }
 
@@ -1038,7 +1042,7 @@ async fn background_subagent_and_parent_message_each_other() {
         ("go", vec![text("waiting on helper")]),
         ("helper", vec![call("bash", json!({"command": "sleep 0.5"}))]),
         ("helper", vec![call("message", json!({"to": "parent", "text": "halfway there"}))]),
-        ("helper", vec![text("helper done")]),
+        ("helper", vec![text("helper internal closing note")]),
         ("go", vec![text("got it")]),
     ]);
     let (mut eng, h, _ev) = engine(&dir, &model).await;
@@ -1047,17 +1051,16 @@ async fn background_subagent_and_parent_message_each_other() {
     assert!(tool_outputs(eng.history())[0].starts_with("Started agent-1 in the background"));
     assert_eq!(tool_outputs(eng.history())[1], "Sent to agent-1.");
 
-    // The parent's turn is over; the helper's message and report wake it, no polling.
-    let mut seen = String::new();
-    while !seen.contains("[agent-1 finished]") {
-        let wake = tokio::time::timeout(Duration::from_secs(5), eng.next_wakeup())
-            .await
-            .expect("the subagent never woke the parent");
-        seen.push_str(&wake.text());
-        eng.run_wakeup_turn(&wake).await.unwrap();
-    }
+    // Pure message("parent", ...) model: only the explicit message wakes the parent,
+    // with no duplicate `[agent-1 finished]` report when the subagent goes idle.
+    let wake = tokio::time::timeout(Duration::from_secs(5), eng.next_wakeup())
+        .await
+        .expect("the subagent never woke the parent");
+    let seen = wake.text();
+    eng.run_wakeup_turn(&wake).await.unwrap();
     assert!(seen.contains("[message from agent-1]: halfway there"), "{seen}");
-    assert!(seen.contains("helper done"), "{seen}");
+    assert!(!seen.contains("[agent-1 finished]"), "must not emit duplicate final report: {seen}");
+    assert!(!seen.contains("helper internal closing note"), "{seen}");
     // The parent's message reached the helper mid-task.
     let helper_saw = model
         .requests()
@@ -1735,7 +1738,7 @@ async fn ask_times_out_after_deadline_and_reports_only_no_answer() {
     ]);
     let mut opts = options(&dir, &model);
     opts.home = dir.join(".home");
-    opts.question_timeout = Duration::from_millis(80);
+    opts.question_timeout = Some(Duration::from_millis(80));
     let (mut eng, handle, mut ev) = Engine::new(opts).await.unwrap();
     handle.enable_question_ui();
 
@@ -2041,4 +2044,643 @@ async fn retry_after_stalled_request_delivers_queued_user_steer() {
         seen.iter().any(|t| t.contains("prioritize the bug fix")),
         "queued steer must be injected before retrying: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn runs_output_diff_and_snapshots_survive_compaction_and_resume() {
+    let (_d, dir) = tmp();
+    std::fs::write(dir.join("metric.txt"), "version=1\n").unwrap();
+
+    let model = ScriptedModel::new(vec![
+        // Turn 1: direct bash (with ANSI + \r progress), then JS write + JS bash.
+        vec![
+            call(
+                "bash",
+                json!({
+                    "command": "printf '\\033[32mbuild 50%%\\rbuild 100%%\\033[0m\\nscore 100\\n'"
+                }),
+            ),
+            code(
+                r#"
+                await write("metric.txt", "version=2\n");
+                const r = await bash("echo 'score 80'");
+                ({ id: r.id, out: r.stdout.trim() })
+                "#,
+            ),
+        ],
+        vec![text("first phase done")],
+        // Turn 2 (after compaction): query runs, output (clean + raw), diff, snapshot, and restore.
+        vec![code(
+            r#"
+            const list = await runs();
+            const raw1 = await output(1, { raw: true });
+            const clean1 = await output(1);
+            const outDiff = await diff(1, 2);
+            const fileDiff = await diff(1, 2, "metric.txt");
+            const snap2 = await snapshot(2, "metric.txt");
+            await write("metric.txt", "version=3\n");
+            const r3 = await bash("echo 'score 70'");
+            ({
+                ids: list.map(r => r.id),
+                rawHasAnsi: raw1.includes("\x1b["),
+                cleanHasAnsi: clean1.includes("\x1b["),
+                cleanHas100: clean1.includes("build 100%") && !clean1.includes("build 50%"),
+                outDiffHasDelta: outDiff.includes("-score 100") && outDiff.includes("+score 80"),
+                snap2: snap2.trim(),
+                fileDiffHasV2: fileDiff.includes("+version=2"),
+                r3Id: r3.id,
+            })
+            "#,
+        )],
+        vec![text("compacted phase done")],
+        // Turn 3 (after /resume): monotonic run IDs continue and earlier run #1 is still readable.
+        vec![code(
+            r#"
+            const r4 = await bash("echo resumed");
+            const out1 = await output(1, { grep: "score" });
+            ({ r4Id: r4.id, out1 })
+            "#,
+        )],
+        vec![text("resumed phase done")],
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
+    eng.run_turn("run baseline and v2", vec![]).await.unwrap();
+    let outs1 = tool_outputs(eng.history());
+    assert!(outs1[0].contains("exit 0 · ") && outs1[0].contains(" · #1"), "direct bash header: {}", outs1[0]);
+    assert!(outs1[0].contains("build 100%") && !outs1[0].contains("\x1b["), "scrubbed direct bash: {}", outs1[0]);
+    assert!(outs1[1].contains("\"id\": 2"), "JS bash id: {}", outs1[1]);
+
+    eng.compact().await.unwrap();
+    let compact_facts = user_texts(eng.history()).join("\n");
+    assert!(
+        compact_facts.contains("Recorded shell runs: #1–#2"),
+        "compaction facts missing run range: {compact_facts}"
+    );
+    assert!(
+        compact_facts.contains("JavaScript REPL state from before compaction is still live."),
+        "compaction facts missing live JS note: {compact_facts}"
+    );
+
+    eng.run_turn("inspect after compaction", vec![]).await.unwrap();
+    let outs2 = tool_outputs(eng.history());
+    let summary = outs2.last().unwrap();
+    assert!(summary.contains("\"rawHasAnsi\": true"), "{summary}");
+    assert!(summary.contains("\"cleanHasAnsi\": false"), "{summary}");
+    assert!(summary.contains("\"cleanHas100\": true"), "{summary}");
+    assert!(summary.contains("\"outDiffHasDelta\": true"), "{summary}");
+    assert!(summary.contains("\"snap2\": \"version=2\""), "{summary}");
+    assert!(summary.contains("\"fileDiffHasV2\": true"), "{summary}");
+    assert!(summary.contains("\"r3Id\": 3"), "{summary}");
+
+    let session = eng.session_id().await;
+    drop(eng);
+
+    let (mut resumed, _h2, _ev2) = Engine::new(options_resume(&dir, &model, &session))
+        .await
+        .unwrap();
+    resumed.run_turn("after resume", vec![]).await.unwrap();
+    let outs3 = tool_outputs(resumed.history());
+    let last = outs3.last().unwrap();
+    assert!(last.contains("\"r4Id\": 4"), "run IDs should stay monotonic across resume: {last}");
+    assert!(last.contains("score 100"), "run #1 output should survive resume: {last}");
+}
+
+#[tokio::test]
+async fn incremental_read_returns_unchanged_diff_full_and_resets_on_compaction() {
+    let (_d, dir) = tmp();
+    let content: String = (1..=60).map(|i| format!("line {i} payload\n")).collect();
+    std::fs::write(dir.join("big.rs"), &content).unwrap();
+
+    let model = ScriptedModel::new(vec![
+        vec![
+            call("read", json!({"path": "big.rs"})),
+            call("read", json!({"path": "big.rs"})),
+            call("read", json!({"path": "big.rs", "full": true})),
+            edit(
+                "*** Begin Patch\n*** Update File: big.rs\n line 29 payload\n-line 30 payload\n+line 30 UPDATED\n line 31 payload\n*** End Patch\n",
+            ),
+            call("read", json!({"path": "big.rs"})),
+        ],
+        vec![text("first turn done")],
+        // After compaction, reading the unchanged file must return full content again.
+        vec![call("read", json!({"path": "big.rs"}))],
+        vec![text("after compact done")],
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
+    eng.run_turn("read and edit big.rs", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    assert_eq!(outs.len(), 5);
+    assert!(outs[0].contains("   30| line 30 payload"), "first read full: {}", outs[0]);
+    assert!(outs[1].contains("unchanged since earlier read"), "second read receipt: {}", outs[1]);
+    assert!(outs[1].len() < 200, "unchanged receipt should be tiny: {}", outs[1]);
+    assert!(outs[2].contains("   30| line 30 payload"), "full:true overrides cache: {}", outs[2]);
+    assert!(
+        outs[4].contains("diff since earlier read, +1 -1")
+            && outs[4].contains("   30+ line 30 UPDATED")
+            && !outs[4].contains("    1| line 1 payload"),
+        "post-edit read should be compact numbered diff: {}",
+        outs[4]
+    );
+
+    eng.compact().await.unwrap();
+    eng.run_turn("read again after compaction", vec![]).await.unwrap();
+    let after = tool_outputs(eng.history());
+    let last = after.last().unwrap();
+    assert!(
+        last.contains("    1| line 1 payload")
+            && last.contains("   30| line 30 UPDATED")
+            && !last.contains("unchanged since earlier read"),
+        "compaction must clear read cache so model sees full file: {last}"
+    );
+}
+
+#[tokio::test]
+async fn subagents_survive_crash_and_compaction_with_agents_observability_and_close() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::routed(vec![
+        // Parent turn 1: spawn two subagents, inspect via agents(), close agent-2.
+        ("start work", vec![code(r#"
+            await agent("alpha task", { fork: false });
+            await agent("beta task", { fork: false });
+            const before = await agents();
+            const closed = await agents("close", "agent-2");
+            const after = await agents();
+            ({
+                beforeNames: before.map(a => a.name),
+                alphaTokens: before.find(a => a.name === "agent-1").tokens,
+                closed,
+                afterNames: after.map(a => a.name),
+            })
+        "#)]),
+        ("alpha task", vec![call("message", json!({"to": "parent", "text": "alpha ready"}))]),
+        ("alpha task", vec![text("alpha idle")]),
+        ("beta task", vec![call("message", json!({"to": "parent", "text": "beta ready"}))]),
+        ("beta task", vec![text("beta idle")]),
+        ("start work", vec![text("turn one complete")]),
+        // Parent turn 2 (after compaction): confirm display_history spans compaction.
+        ("post compact prompt", vec![text("post compact reply")]),
+        // After crash & resume: message restored agent-1 and verify it replies.
+        ("post compact prompt", vec![code(r#"
+            const list = await agents();
+            await message("agent-1", "follow up after crash");
+            await wait({ agent: "agent-1", timeout_ms: 5000 });
+            ({ restored: list.map(a => a.name) })
+        "#)]),
+        ("alpha task", vec![call("message", json!({"to": "parent", "text": "alpha survived"}))]),
+        ("alpha task", vec![text("done")]),
+        ("post compact prompt", vec![text("all restored")]),
+    ]);
+
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
+    eng.run_turn("start work", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    let summary: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
+    assert_eq!(summary["beforeNames"], json!(["agent-1", "agent-2"]), "{summary}");
+    assert!(summary["alphaTokens"].as_u64().unwrap_or(0) > 0, "{summary}");
+    assert_eq!(summary["closed"]["ok"], json!(true), "{summary}");
+    assert_eq!(summary["closed"]["closed"], json!("agent-2"), "{summary}");
+    assert_eq!(summary["afterNames"], json!(["agent-1"]), "{summary}");
+
+    // Confirm SubagentClosed event was emitted for agent-2, and capture agent-1's session ID.
+    let mut saw_closed = false;
+    let mut alpha_session = String::new();
+    while let Ok(e) = ev.try_recv() {
+        match e {
+            AgentEvent::SubagentSpawned { name, session_id, .. } if name == "agent-1" => {
+                alpha_session = session_id;
+            }
+            AgentEvent::SubagentClosed { .. } => saw_closed = true,
+            _ => {}
+        }
+    }
+    assert!(saw_closed, "closing via agents() must emit SubagentClosed");
+    assert!(!alpha_session.is_empty());
+
+    // Compact the parent, run another turn, then simulate a hard crash on agent-1 (unpaired ToolCall + truncated line).
+    eng.compact().await.unwrap();
+    eng.run_turn("post compact prompt", vec![]).await.unwrap();
+    let parent_session = eng.session_id().await;
+    drop((eng, _h, ev));
+    // Give the dropped AgentActor task a tick to exit and release its file lock.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let home = dir.with_file_name("state");
+    let alpha_events = home.join("sessions").join(&alpha_session).join("events.jsonl");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&alpha_events).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "history",
+                "timestamp": "2026-12-29T00:00:00Z",
+                "item": {
+                    "kind": "tool_call",
+                    "id": "fc_crash",
+                    "call_id": "call_crash_1",
+                    "name": "bash",
+                    "is_custom": false,
+                    "arguments": "{\"command\":\"sleep 999\"}"
+                }
+            })
+        )
+        .unwrap();
+        write!(f, "{{\"type\":\"history\",\"truncated_mid_write").unwrap();
+    }
+
+    // Resume parent: full compaction display_history + non-closed agent-1 restored & repaired!
+    let (mut resumed, _h2, _ev2) = Engine::new(options_resume(&dir, &model, &parent_session))
+        .await
+        .unwrap();
+    let display_users = user_texts(resumed.display_history());
+    assert!(
+        display_users.iter().any(|t| t == "start work")
+            && display_users.iter().any(|t| t == "post compact prompt"),
+        "display_history must span compactions: {display_users:?}"
+    );
+    let display_assistant: Vec<_> = resumed
+        .display_history()
+        .iter()
+        .filter_map(|i| match i {
+            HistoryItem::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        display_assistant.contains(&"turn one complete")
+            && display_assistant.contains(&"post compact reply"),
+        "display_history must keep pre- and post-compaction assistant messages: {display_assistant:?}"
+    );
+
+    assert_eq!(resumed.restored_subagents().len(), 1, "only non-closed agent-1 should restore");
+    assert_eq!(resumed.restored_subagents()[0].name, "agent-1");
+    assert_paired(&resumed.restored_subagents()[0].history);
+
+    resumed.run_turn("resume check", vec![]).await.unwrap();
+    let all_parent_msgs = user_texts(model.requests().last().unwrap());
+    assert!(
+        all_parent_msgs
+            .iter()
+            .any(|t| t.contains("[message from agent-1]: alpha survived")),
+        "restored agent-1 must reply after resume: {all_parent_msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_sibling_nested_subagents_survive_normal_detach_and_double_resume() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::routed(vec![
+        // Parent turn 1: spawn two live siblings (agent-1 spawns a nested depth-2 agent-1).
+        (
+            "launch tree",
+            vec![code(r#"
+                await agent("sibling one", { fork: false });
+                await agent("sibling two", { fork: false });
+                "spawned"
+            "#)],
+        ),
+        (
+            "sibling one",
+            vec![code(r#"
+                const r = await agent("grandchild task", { fork: false });
+                await message("parent", "s1 got: " + r);
+            "#)],
+        ),
+        ("grandchild task", vec![call("message", json!({"to": "parent", "text": "gc ok"}))]),
+        ("grandchild task", vec![text("gc idle")]),
+        ("sibling one", vec![text("s1 idle")]),
+        ("sibling two", vec![call("message", json!({"to": "parent", "text": "s2 ok"}))]),
+        ("sibling two", vec![text("s2 idle")]),
+        ("launch tree", vec![text("tree ready")]),
+        // After resume #1: send follow-up to agent-1, verify agent-2 also still under main,
+        // and verify QuickJS strict option validation / RegExp / "#id" coercion.
+        (
+            "launch tree",
+            vec![code(r#"
+                const list = await agents();
+                await message("agent-1", "ping after resume 1");
+                await wait({ agent: "agent-1", timeout_ms: 5000 });
+                let badOptThrew = false;
+                try { await output(1, { tail: -5 }); } catch { badOptThrew = true; }
+                ({ names: list.map(a => a.name), badOptThrew })
+            "#)],
+        ),
+        ("sibling one", vec![call("message", json!({"to": "parent", "text": "pong 1"}))]),
+        ("sibling one", vec![text("s1 idle 2")]),
+        ("launch tree", vec![text("resume 1 ok")]),
+    ]);
+
+    let (mut eng, h, mut ev) = engine(&dir, &model).await;
+    eng.run_turn("launch tree", vec![]).await.unwrap();
+    let mut s1_session = String::new();
+    while let Ok(e) = ev.try_recv() {
+        if let AgentEvent::SubagentSpawned { name, session_id, .. } = e
+            && name == "agent-1"
+        {
+            s1_session = session_id;
+        }
+    }
+    assert!(!s1_session.is_empty());
+
+    // Normal exit uses detach_agents() — must NOT mark live siblings or grandchildren closed!
+    let parent_sid = eng.session_id().await;
+    h.detach_agents();
+    drop((eng, h, ev));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Also simulate a crash leaving a partial final line without '\n' on agent-1.
+    let home = dir.with_file_name("state");
+    let s1_events = home.join("sessions").join(&s1_session).join("events.jsonl");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&s1_events).unwrap();
+        write!(f, "{{\"type\":\"history\",\"partial_without_newline").unwrap();
+    }
+
+    // Resume #1: main must have BOTH siblings, and agent-1 must keep its own nested grandchild!
+    let (mut eng1, h1, _ev1) = Engine::new(options_resume(&dir, &model, &parent_sid))
+        .await
+        .unwrap();
+    let top_names: Vec<&str> = eng1.restored_subagents().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(top_names, vec!["agent-1", "agent-2"], "siblings must not steal each other");
+    assert_eq!(
+        eng1.restored_subagents()[0].children.len(),
+        1,
+        "depth-2 grandchild must remain nested under agent-1"
+    );
+    assert_eq!(eng1.restored_subagents()[0].children[0].name, "agent-1");
+
+    // Run a turn that appends new events to agent-1 after truncating the partial line on disk.
+    eng1.run_turn("after resume 1", vec![]).await.unwrap();
+    let outs = tool_outputs(eng1.history());
+    let last: serde_json::Value = serde_json::from_str(outs.last().unwrap()).unwrap();
+    assert_eq!(last["names"], json!(["agent-1", "agent-2"]), "{last}");
+    assert_eq!(last["badOptThrew"], json!(true), "{last}");
+
+    // Detach and resume a SECOND time: proves on-disk repair prevented mid-file corruption!
+    h1.detach_agents();
+    drop((eng1, h1));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (eng2, h2, _ev2) = Engine::new(options_resume(&dir, &model, &parent_sid))
+        .await
+        .unwrap();
+    assert_eq!(eng2.restored_subagents().len(), 2, "second resume must still restore both siblings");
+    assert_eq!(eng2.restored_subagents()[0].children.len(), 1);
+    h2.detach_agents();
+}
+
+#[tokio::test]
+async fn pass2_read_cache_wire_envelope_regex_compact_dedup_and_utf8_crash_repair() {
+    let (_d, dir) = tmp();
+    let fpath = dir.join("doc.txt");
+    std::fs::write(&fpath, (1..=50).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+
+    let model = ScriptedModel::new(vec![
+        // Step 1: JS `read("doc.txt", { raw: false })` discarded into a variable must NOT
+        // populate the direct-read cache. Also test literal `__CHICKEN_ERR__:` stdout and
+        // multiline RegExp `/^pass$/m` in `runs({ grep })`.
+        vec![code(r#"
+            const discarded = await read("doc.txt", { raw: false });
+            const r1 = await bash("printf '__CHICKEN_ERR__:literal\\npass\\n'");
+            const out1 = await output(r1.id);
+            const matched = await runs({ grep: /^pass$/m });
+            ({ len: discarded.length, out1, matchedCount: matched.length })
+        "#)],
+        // Step 2: Direct `read` tool call MUST still return full contents (never "unchanged").
+        vec![call("read", json!({"path": "doc.txt"}))],
+        vec![text("Done.")],
+        // Post-compaction repeated identical prompt & reply!
+        vec![text("Done.")],
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
+    eng.run_turn("continue", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    let js_res: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
+    assert_eq!(js_res["out1"], json!("__CHICKEN_ERR__:literal\npass\n"), "{js_res}");
+    assert_eq!(js_res["matchedCount"], json!(1), "{js_res}");
+    assert!(
+        outs[1].contains("line 1") && outs[1].contains("line 50") && !outs[1].contains("unchanged"),
+        "discarded JS read must not poison direct read cache: {}",
+        outs[1]
+    );
+
+    eng.compact().await.unwrap();
+    eng.run_turn("continue", vec![]).await.unwrap();
+
+    let sid = eng.session_id().await;
+    drop(eng);
+
+    // Append a torn trailing line cut halfway through a 2-byte UTF-8 character (`é` = 0xC3 0xA9).
+    let home = dir.with_file_name("state");
+    let events_path = home.join("sessions").join(&sid).join("events.jsonl");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&events_path).unwrap();
+        f.write_all(b"{\"type\":\"history\",\"item\":{\"kind\":\"user\",\"text\":\"caf\xc3").unwrap();
+    }
+
+    let (resumed, _h2, _ev2) = Engine::new(options_resume(&dir, &model, &sid))
+        .await
+        .expect("resume must repair mid-UTF-8 torn trailing line");
+
+    let continues = resumed
+        .display_history()
+        .iter()
+        .filter(|i| matches!(i, HistoryItem::User { source: chicken_core::types::UserSource::Human, text, .. } if text == "continue"))
+        .count();
+    let dones = resumed
+        .display_history()
+        .iter()
+        .filter(|i| matches!(i, HistoryItem::AssistantMessage { text, .. } if text == "Done."))
+        .count();
+    assert_eq!(continues, 2, "scrollback dedup must preserve repeated 'continue' across compaction");
+    assert_eq!(dones, 2, "scrollback dedup must preserve repeated 'Done.' across compaction");
+}
+
+#[tokio::test]
+async fn closed_subagent_never_runs_zombie_turn_from_buffered_mail() {
+    let (_d, dir) = tmp();
+    let zombie_marker = dir.join("zombie.txt");
+    let model = ScriptedModel::routed(vec![
+        (
+            "spawn and close",
+            vec![code(r#"
+                await agent("worker one", { fork: false });
+                await message("agent-1", "do zombie work");
+                await agents("close", "agent-1");
+                "closed"
+            "#)],
+        ),
+        ("worker one", vec![call("message", json!({"to": "parent", "text": "ready"}))]),
+        ("worker one", vec![text("idle")]),
+        // If a zombie turn ever starts after close, it will write `zombie.txt`.
+        (
+            "do zombie work",
+            vec![call("write", json!({"path": "zombie.txt", "content": "zombie"}))],
+        ),
+        ("do zombie work", vec![text("ran zombie")]),
+        ("spawn and close", vec![text("parent done")]),
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
+    eng.run_turn("spawn and close", vec![]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !zombie_marker.exists(),
+        "closed subagent must never run a turn from mail buffered before close"
+    );
+}
+
+#[tokio::test]
+async fn pass3_subagent_js_bg_job_survives_close_repl_rewrite_strict_loop_and_fg_final_text() {
+    let (_d, dir) = tmp();
+    let model = ScriptedModel::routed(vec![
+        (
+            "pass3 suite",
+            vec![code(r#"
+                // 1. Subagent starts a JS background bash job and sends progress + final answer.
+                const fg = await agent("bg worker", { fork: false });
+                await agents("close", "agent-1");
+                // Wait for the handed-over JS background job to finish on the main runtime!
+                const w = await wait({ timeout_ms: 4000 });
+                const allRuns = await runs({ command: "bg_survived" });
+                const out = allRuns.length ? await output(allRuns[0].id) : "";
+
+                // 2. REPL rewrite edge cases: n++/c + template literal, obj.of / 2, const{x}, class ASI.
+                let n = 10, c = 2;
+                const r = n++ / c;
+                const tpl = `\nconst inside = 1;\n`;
+                const obj = { of: 6 };
+                const half = obj.of / 2;
+                const{x} = { x: 7 };
+                var K =
+                  class Foo { val() { return 9; } };
+                class Bar { v() { return 3; } }
+                const iife = (() => new Bar().v())();
+
+                // 3. Strict loop parsing rejects unknown camelCase field `maxRuns`.
+                let badLoopThrew = false;
+                try {
+                    await loop({ action: "add", interval: "5m", prompt: "x", maxRuns: 2 });
+                } catch {
+                    badLoopThrew = true;
+                }
+                ({
+                    fg,
+                    waitEvent: w.event,
+                    running: allRuns[0]?.running,
+                    out: out.trim(),
+                    tpl,
+                    r,
+                    half,
+                    x,
+                    k: new K().val(),
+                    iife,
+                    badLoopThrew,
+                })
+            "#)],
+        ),
+        (
+            "bg worker",
+            vec![code(r#"
+                await bash("sleep 0.2; echo bg_survived", { timeout_ms: 30 });
+                await message("parent", "starting bg job");
+                "ok"
+            "#)],
+        ),
+        ("bg worker", vec![text("FINAL_FINDINGS")]),
+        ("pass3 suite", vec![text("done")]),
+    ]);
+
+    let (mut eng, _h, _ev) = engine(&dir, &model).await;
+    eng.run_turn("pass3 suite", vec![]).await.unwrap();
+    let outs = tool_outputs(eng.history());
+    let res: serde_json::Value = serde_json::from_str(&outs[0]).unwrap();
+    assert!(
+        res["fg"].as_str().unwrap_or("").contains("starting bg job")
+            && res["fg"].as_str().unwrap_or("").contains("FINAL_FINDINGS"),
+        "foreground subagent must return both sent messages and final_text: {res}"
+    );
+    assert_eq!(res["running"], json!(false), "handed-over JS bg job must finish after subagent close: {res}");
+    assert_eq!(res["out"], json!("bg_survived"), "{res}");
+    assert_eq!(res["tpl"], json!("\nconst inside = 1;\n"), "template body must not be rewritten: {res}");
+    assert_eq!(res["r"], json!(5), "{res}");
+    assert_eq!(res["half"], json!(3), "{res}");
+    assert_eq!(res["x"], json!(7), "{res}");
+    assert_eq!(res["k"], json!(9), "{res}");
+    assert_eq!(res["iife"], json!(3), "{res}");
+    assert_eq!(res["badLoopThrew"], json!(true), "{res}");
+}
+
+#[tokio::test]
+async fn user_shell_command_is_sent_to_model_and_survives_resume() {
+    let (_d, dir) = tmp();
+    let home = dir.join("home");
+    let model = ScriptedModel::new(vec![vec![text("saw it")]]);
+    let mut opts = EngineOptions::new(dir.clone(), Arc::new(model.clone()));
+    opts.home = home.clone();
+    let (mut eng, _h, _ev) = Engine::new(opts).await.unwrap();
+    let sid = eng.session_id().await;
+
+    eng.record_user_shell("git status -s", "M foo.rs\n", Some(0), false)
+        .await;
+    eng.run_turn("what changed?", vec![]).await.unwrap();
+
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 1);
+    let sent_shell = reqs[0].iter().any(|item| {
+        matches!(item, HistoryItem::User { source: chicken_core::types::UserSource::Context, text, .. }
+            if text.contains("git status -s") && text.contains("M foo.rs"))
+    });
+    assert!(sent_shell, "user shell command & output must reach the model");
+
+    drop(eng);
+    let mut resume_opts = EngineOptions::new(dir.clone(), Arc::new(model));
+    resume_opts.home = home;
+    resume_opts.resume_session = Some(sid);
+    let (resumed, _h2, _ev2) = Engine::new(resume_opts).await.unwrap();
+    let found = resumed.display_history().iter().find_map(|item| match item {
+        HistoryItem::User { text, .. } => chicken_core::engine::parse_user_shell_item(text),
+        _ => None,
+    });
+    assert_eq!(
+        found,
+        Some(("git status -s".into(), "M foo.rs".into(), Some(0), false))
+    );
+}
+
+#[tokio::test]
+async fn compaction_emits_usage_and_records_telemetry() {
+    let (_d, dir) = tmp();
+    let home = dir.with_file_name("state");
+    let model = ScriptedModel::new(vec![vec![text("first reply")], vec![text("after compact")]]);
+    let (mut eng, _h, mut ev) = engine(&dir, &model).await;
+
+    eng.run_turn("hello", vec![]).await.unwrap();
+    let _ = drain(&mut ev);
+
+    eng.compact().await.unwrap();
+    let events = drain(&mut ev);
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::CompactionUsage { .. })),
+        "compaction should emit CompactionUsage: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "compaction should emit Compacted: {events:?}"
+    );
+
+    eng.run_turn("continue", vec![]).await.unwrap();
+    let new_sid = eng.session_id().await;
+
+    // Telemetry across the compaction chain must include the turn before compaction,
+    // the compaction request itself, and the turn after compaction.
+    let summary = chicken_core::session::load_session_usage(&home, &new_sid);
+    assert_eq!(summary.calls, 3, "expected 2 turns + 1 compaction call: {summary:?}");
+    assert!(summary.usage.input_tokens > 0);
 }

@@ -27,6 +27,7 @@ use crate::broker::{JobNotification, JobTable, ToolBroker, truncate_one_line};
 use crate::loops::{LoopFired, LoopTable};
 use crate::profile;
 use crate::repl::CodeRepl;
+use crate::runs::RunStore;
 use crate::security::FenceMode;
 use crate::session::{ParentLink, SessionStore};
 use crate::types::{
@@ -36,17 +37,27 @@ use crate::types::{
 use crate::wire::{ModelClient, RequestConfig};
 use crate::workspace::discover_workspace_filtered;
 use anyhow::Result;
-use chicken_mcp::{McpManager, discover_mcp_configs};
+use chicken_mcp::{McpManager, discover_mcp_configs_with_warnings};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 const MODEL_RETRIES: u32 = 3;
-/// How long an unanswered `ask` question waits before reporting back to the model.
-pub const DEFAULT_QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Snapshot of a subagent re-attached during `/resume`, for seeding the UI dock & history.
+#[derive(Debug, Clone)]
+pub struct RestoredSubagent {
+    pub activity_id: String,
+    pub session_id: String,
+    pub name: String,
+    pub task: String,
+    pub tokens: u64,
+    pub history: Vec<HistoryItem>,
+    pub children: Vec<RestoredSubagent>,
+}
 
 /// Back-channel from a subagent to its parent engine.
 #[derive(Clone)]
@@ -57,16 +68,54 @@ pub struct ParentChannel {
     pub inbox_seq: Arc<AtomicU64>,
     pub agent_inbox_seq: Arc<AtomicU64>,
     pub wake_notify: Arc<Notify>,
+    /// `(waiting_first, first_replies)` guarded by one mutex so foreground message capture and
+    /// completion handoff cannot race.
+    pub first_state: Arc<std::sync::Mutex<(bool, Vec<String>)>>,
 }
 
 impl ParentChannel {
-    fn send(&self, item: InboxItem) -> std::result::Result<(), mpsc::error::SendError<InboxItem>> {
+    pub(super) fn send(
+        &self,
+        item: InboxItem,
+    ) -> std::result::Result<(), mpsc::error::SendError<InboxItem>> {
         self.inbox.send(item)?;
         self.agent_inbox_seq.fetch_add(1, Ordering::SeqCst);
         self.inbox_seq.fetch_add(1, Ordering::SeqCst);
         self.wake_notify.notify_waiters();
         Ok(())
     }
+
+    /// Deliver `message("parent", text)`: capture into `first_replies` while the parent is
+    /// blocked on a foreground `agent()` call (avoiding duplicate wakeup), otherwise push to inbox.
+    pub(super) fn deliver_message(
+        &self,
+        text: String,
+    ) -> std::result::Result<(), mpsc::error::SendError<InboxItem>> {
+        {
+            let mut state = self.first_state.lock().unwrap();
+            if state.0 {
+                state.1.push(text);
+                return Ok(());
+            }
+        }
+        self.send(InboxItem::Message {
+            from: self.from.clone(),
+            text,
+        })
+    }
+
+    /// Atomically end the foreground first-turn capture window and return any messages captured.
+    pub(super) fn finish_waiting_first(&self) -> Vec<String> {
+        let mut state = self.first_state.lock().unwrap();
+        state.0 = false;
+        std::mem::take(&mut state.1)
+    }
+}
+
+pub(super) fn agent_identity_notice(from: &str, parent_name: &str) -> String {
+    format!(
+        "<agent>\nname: {from}\nparent: {parent_name}\ncommunicate_with_parent: message(\"parent\", ...)\nparent_visibility: message(\"parent\", ...) reaches {parent_name} on every turn; plain replies are only returned on an initial foreground turn and otherwise stay in your transcript\nworkspace: shared\njavascript_context: independent\n</agent>"
+    )
 }
 
 pub struct EngineOptions {
@@ -90,6 +139,12 @@ pub struct EngineOptions {
     pub prompt_cache_key: Option<String>,
     /// Share the parent's background jobs (subagents).
     pub job_table: Option<Arc<JobTable>>,
+    /// Share the parent's persistent shell run store (subagents).
+    pub run_store: Option<Arc<RunStore>>,
+    /// Share the parent's session-touched paths (subagents) for dirty-file snapshots.
+    pub touched_paths: Option<Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>>,
+    /// Inherit the root thread's `runs.sqlite` chain ID (subagents keep their own `chain_id`).
+    pub runs_chain_id: Option<String>,
     /// Set for subagents: links the child's thread to its parent's.
     pub parent: Option<ParentLink>,
     /// Set for subagents: where `message("parent", ..)` and completion wakeups go.
@@ -105,16 +160,15 @@ pub struct EngineOptions {
     pub shared_fence: Option<Arc<std::sync::Mutex<FenceMode>>>,
     /// Whether the user has trusted this workspace's repo-level `.mcp.json` and `AGENTS.md`/`CLAUDE.md`.
     pub trust_workspace: bool,
-    /// How long to wait for a user to answer an `ask` question before reporting back that they
-    /// did not answer (defaults to 60 seconds).
-    pub question_timeout: Duration,
+    /// Optional timeout for `ask` questions (`None` waits until the user answers or dismisses).
+    pub question_timeout: Option<Duration>,
 }
 
 /// Something addressed to this engine asynchronously (subagent mail or question answers).
 #[derive(Debug, Clone)]
 pub enum InboxItem {
     Message { from: String, text: String },
-    Finished { from: String, text: String, transcript: PathBuf },
+    Stopped { from: String, reason: String },
     Failed { from: String, error: String },
     Question { id: String, response: QuestionResponse },
 }
@@ -123,10 +177,7 @@ impl InboxItem {
     fn render(&self) -> String {
         match self {
             Self::Message { from, text } => format!("[message from {from}]: {text}"),
-            Self::Finished { from, text, transcript } => format!(
-                "[{from} finished]\n{text}\n[subagent transcript: {}]",
-                transcript.display()
-            ),
+            Self::Stopped { from, reason } => format!("[{from} stopped: {reason}]"),
             Self::Failed { from, error } => format!("[{from} failed: {error}]"),
             Self::Question { id, response } => {
                 if response.timed_out {
@@ -146,6 +197,51 @@ impl InboxItem {
 /// what to do about it.
 pub const YOLO_ENABLED_NOTICE: &str = "<environment_update>\ncredential_fence: off (the user ran /yolo)\napplies_to: this session and its subagents\n</environment_update>";
 pub const YOLO_DISABLED_NOTICE: &str = "<environment_update>\ncredential_fence: on (the user turned /yolo off)\napplies_to: this session and its subagents\n</environment_update>";
+pub const USER_SHELL_TAG: &str = "<user_shell ";
+
+/// Format a user-initiated `!` shell command and its output as a factual context item that
+/// reaches the model on the next turn and round-trips cleanly on `/resume`.
+pub fn format_user_shell_item(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    interrupted: bool,
+) -> String {
+    let cmd_one_line = command.replace('\r', "").replace('\n', " ");
+    let status = if interrupted {
+        "interrupted".to_owned()
+    } else {
+        exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+    };
+    let cmd_escaped = cmd_one_line.replace('"', "&quot;");
+    let body = output.trim_end_matches('\n');
+    if body.is_empty() {
+        format!("<user_shell command=\"{cmd_escaped}\" exit=\"{status}\">\n</user_shell>")
+    } else {
+        format!("<user_shell command=\"{cmd_escaped}\" exit=\"{status}\">\n{body}\n</user_shell>")
+    }
+}
+
+/// Parse a persisted `<user_shell ...>` context item back into
+/// `(command, output, exit_code, interrupted)`.
+pub fn parse_user_shell_item(text: &str) -> Option<(String, String, Option<i32>, bool)> {
+    let rest = text.strip_prefix(USER_SHELL_TAG)?;
+    let (header, body_with_close) = rest.split_once(">\n")?;
+    let body = body_with_close.strip_suffix("</user_shell>")?;
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let cmd_start = header.strip_prefix("command=\"")?;
+    let (cmd_raw, after_cmd) = cmd_start.split_once("\" exit=\"")?;
+    let exit_raw = after_cmd.strip_suffix('"')?;
+    let command = cmd_raw.replace("&quot;", "\"");
+    let (exit_code, interrupted) = if exit_raw == "interrupted" {
+        (None, true)
+    } else if exit_raw == "signal" {
+        (None, false)
+    } else {
+        (exit_raw.parse::<i32>().ok(), false)
+    };
+    Some((command, body.to_owned(), exit_code, interrupted))
+}
 /// Prefix applied to messages delivered from a parent agent to its subagent.
 pub const PARENT_MESSAGE_PREFIX: &str = "[message from parent]: ";
 
@@ -202,6 +298,9 @@ impl EngineOptions {
             initial_history: None,
             prompt_cache_key: None,
             job_table: None,
+            run_store: None,
+            touched_paths: None,
+            runs_chain_id: None,
             parent: None,
             parent_channel: None,
             compact: Some(profile::CompactAt::default()),
@@ -209,7 +308,7 @@ impl EngineOptions {
             fence: FenceMode::Standard,
             shared_fence: None,
             trust_workspace: true,
-            question_timeout: DEFAULT_QUESTION_TIMEOUT,
+            question_timeout: None,
         }
     }
 }
@@ -273,10 +372,11 @@ pub struct Settings {
 #[derive(Default)]
 struct TurnInput {
     running: bool,
+    pending_cancel: bool,
     steers: Vec<Steer>,
 }
 
-struct Steer {
+pub(super) struct Steer {
     text: String,
     images: Vec<ImageAttachment>,
     audio: Vec<AudioAttachment>,
@@ -286,9 +386,10 @@ struct Steer {
 /// State shared between the engine, its handle and the subagent/wait hooks.
 struct Shared {
     input: std::sync::Mutex<TurnInput>,
+    closed: AtomicBool,
     cancel_tx: watch::Sender<bool>,
-    /// Committed history, for forked subagents.
-    history_snapshot: std::sync::Mutex<Vec<HistoryItem>>,
+    /// Committed `(model_slug, history)`, for forked subagents and `/btw`.
+    history_snapshot: std::sync::Mutex<(String, Vec<HistoryItem>)>,
     settings: std::sync::Mutex<Settings>,
     /// The model for the next request; changeable at any time, like the effort.
     model: std::sync::Mutex<crate::models::ModelInfo>,
@@ -307,16 +408,38 @@ struct Shared {
     has_question_ui: AtomicBool,
     question_seq: AtomicU64,
     question_done_seq: AtomicU64,
-    question_timeout: Duration,
+    question_timeout: Option<Duration>,
+    has_mcp: bool,
     pending_questions: std::sync::Mutex<HashMap<String, oneshot::Sender<QuestionResponse>>>,
     /// Recurring wakeup loops scheduled on this thread (`loop` tool / `/loop`).
     loops: Arc<LoopTable>,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
+    /// Chicken home directory (to mark closed subagent sessions on disk).
+    home: PathBuf,
+    /// Latest live observability fields for parent `agents()`.
+    context_tokens: AtomicU64,
+    steps: AtomicU64,
+    current_activity: std::sync::Mutex<Option<String>>,
+    last_activity_at: std::sync::Mutex<Instant>,
 }
 
 impl Shared {
     fn loops_updated(&self) {
         let _ = self.events_tx.send(AgentEvent::LoopsUpdated { loops: self.loops.list() });
+    }
+
+    /// Return a cloned history snapshot safe for `target_model`, stripping encrypted
+    /// `Reasoning` items if the snapshot was generated under a different model slug.
+    pub(super) fn snapshot_for_model(&self, target_model: &str) -> Vec<HistoryItem> {
+        let (slug, history) = self.history_snapshot.lock().unwrap().clone();
+        if slug == target_model {
+            history
+        } else {
+            history
+                .into_iter()
+                .filter(|i| !matches!(i, HistoryItem::Reasoning { .. }))
+                .collect()
+        }
     }
 }
 
@@ -366,6 +489,10 @@ pub struct Engine {
     compactions_this_turn: u32,
     /// Whether repo-level `AGENTS.md` / `CLAUDE.md` are trusted for this workspace.
     trust_workspace: bool,
+    /// Full display history across compaction chains (for UI scrollback on `/resume`).
+    display_history: Vec<HistoryItem>,
+    /// Live subagents re-attached during `/resume` (for seeding the UI dock).
+    restored_subagents: Vec<RestoredSubagent>,
 }
 
 impl Engine {
@@ -379,15 +506,32 @@ impl Engine {
             &opts.cwd,
             &opts.model_info.slug,
             opts.parent.as_ref(),
+            None,
+            opts.runs_chain_id.as_deref(),
+            None,
+            None,
         )?;
         let writer = session.claim_writer()?;
+        let run_store = match opts.run_store.clone() {
+            Some(rs) => rs,
+            None => {
+                let rs = Arc::new(RunStore::open(&session.runs_db_path)?);
+                rs.reconcile_orphaned_running();
+                rs
+            }
+        };
 
         let mcp = match opts.mcp.clone() {
             Some(m) => m,
             None => {
                 let m = Arc::new(McpManager::new(opts.http.clone(), session.logs_dir.clone()));
                 if opts.connect_mcp && opts.trust_workspace {
-                    let configs = discover_mcp_configs(&opts.cwd);
+                    let (configs, warnings) = discover_mcp_configs_with_warnings(&opts.cwd);
+                    for warning in warnings {
+                        let _ = events_tx.send(AgentEvent::Error {
+                            message: format!("MCP config warning: {warning}"),
+                        });
+                    }
                     if !configs.is_empty() {
                         let (_, errors) = m.connect_all(configs).await;
                         for (name, err) in errors {
@@ -416,16 +560,19 @@ impl Engine {
             )
             .await
         };
+        let display_history = if resumed {
+            crate::session::load_chain_history(&opts.home, &session.session_id)
+                .unwrap_or_else(|_| history.clone())
+        } else {
+            history.clone()
+        };
         if !resumed {
             // Appended after any inherited prefix so forked subagents keep KV prefix caching,
             // while giving the child accurate facts about its identity and environment.
             if let Some(pc) = &opts.parent_channel {
                 history.push(HistoryItem::notice(
                     UserSource::Context,
-                    format!(
-                        "<agent>\nname: {}\nparent: {}\nfinal_response_recipient: parent\nworkspace: shared\njavascript_context: independent\n</agent>",
-                        pc.from, pc.parent_name
-                    ),
+                    agent_identity_notice(&pc.from, &pc.parent_name),
                 ));
             }
             for item in &history {
@@ -434,6 +581,17 @@ impl Engine {
         }
 
         let session_id = session.session_id.clone();
+        let chain_id = session.chain_id.clone();
+        let runs_chain_id = session.runs_chain_id.clone();
+        let initial_tokens: u64 = history.iter().map(approx_tokens).sum();
+        let initial_steps: u64 = if resumed {
+            history
+                .iter()
+                .filter(|i| matches!(i, HistoryItem::ToolCall { .. }))
+                .count() as u64
+        } else {
+            0
+        };
         let session = Arc::new(Mutex::new(session));
         let (job_tx, job_rx) = mpsc::unbounded_channel();
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
@@ -444,6 +602,7 @@ impl Engine {
         let mut broker = ToolBroker::new(
             opts.cwd.clone(),
             session.clone(),
+            run_store,
             mcp.clone(),
             events_tx.clone(),
             job_tx.clone(),
@@ -452,20 +611,25 @@ impl Engine {
         if let Some(table) = opts.job_table.clone() {
             broker = broker.with_job_table(table);
         }
+        if let Some(touched) = opts.touched_paths.clone() {
+            broker = broker.with_touched_paths(touched);
+        }
         let broker = Arc::new(broker);
         let repl = Arc::new(CodeRepl::spawn(broker.clone()));
 
+        let has_mcp = !mcp.list_summaries().await.is_empty();
         let shared = Arc::new(Shared {
             input: std::sync::Mutex::default(),
+            closed: AtomicBool::new(false),
             cancel_tx: watch::channel(false).0,
-            history_snapshot: std::sync::Mutex::new(history.clone()),
+            history_snapshot: std::sync::Mutex::new((opts.model_info.slug.clone(), history.clone())),
             model: std::sync::Mutex::new(opts.model_info.clone()),
             settings: std::sync::Mutex::new(Settings {
                 effort: opts.effort,
                 summary_mode: opts.summary_mode,
                 fast: opts.fast,
             }),
-            session_id: std::sync::Mutex::new(session_id),
+            session_id: std::sync::Mutex::new(session_id.clone()),
             agents: std::sync::Mutex::default(),
             agent_seq: AtomicU64::new(1),
             inbox_tx,
@@ -477,9 +641,15 @@ impl Engine {
             question_seq: AtomicU64::new(0),
             question_done_seq: AtomicU64::new(0),
             question_timeout: opts.question_timeout,
+            has_mcp,
             pending_questions: std::sync::Mutex::default(),
             loops: Arc::new(LoopTable::default()),
             events_tx: events_tx.clone(),
+            home: opts.home.clone(),
+            context_tokens: AtomicU64::new(initial_tokens),
+            steps: AtomicU64::new(initial_steps),
+            current_activity: std::sync::Mutex::new(None),
+            last_activity_at: std::sync::Mutex::new(Instant::now()),
         });
 
         let self_name = opts
@@ -498,14 +668,13 @@ impl Engine {
             trust_workspace: opts.trust_workspace,
         });
 
-        let has_mcp = !mcp.list_summaries().await.is_empty();
         let handle = EngineHandle {
             shared: shared.clone(),
             client: opts.model.clone(),
             broker: broker.clone(),
             repl: repl.clone(),
         };
-        let engine = Engine {
+        let mut engine = Engine {
             cwd: opts.cwd,
             home: opts.home,
             model: opts.model,
@@ -539,12 +708,227 @@ impl Engine {
             epoch: 0,
             compactions_this_turn: 0,
             trust_workspace: opts.trust_workspace,
+            display_history,
+            restored_subagents: Vec::new(),
         };
+        if resumed {
+            engine
+                .restore_subagents(&session_id, &chain_id, &runs_chain_id)
+                .await;
+        }
         Ok((engine, handle, events_rx))
+    }
+
+    /// Re-attach non-closed subagents discovered on disk as idle actors when resuming a thread.
+    fn restore_subagents<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        own_chain_id: &'a str,
+        runs_chain_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if self.depth >= profile::MAX_SUBAGENT_DEPTH {
+                return;
+            }
+            let Ok((children, max_num)) =
+                crate::session::live_child_threads(&self.home, session_id, own_chain_id)
+            else {
+                return;
+            };
+            if max_num > 0 {
+                let _ = self.shared.agent_seq.fetch_max(max_num + 1, Ordering::SeqCst);
+            }
+            if children.is_empty() {
+                return;
+            }
+            let self_name = self.broker.agent_name().to_owned();
+            let settings = *self.shared.settings.lock().unwrap();
+            let model_info = self.shared.model.lock().unwrap().clone();
+
+            for c in children {
+                let name = c.name.unwrap_or_else(|| {
+                    format!("agent-{}", self.shared.agent_seq.fetch_add(1, Ordering::SeqCst))
+                });
+                // Use the child's UUIDv7 session ID directly so resumed agents stay in
+                // chronological order ahead of newly spawned agents in the UI BTreeMap.
+                let activity_id = c.id.clone();
+                let agent_inbox_seq = Arc::new(AtomicU64::new(0));
+                let parent_channel = ParentChannel {
+                    inbox: self.shared.inbox_tx.clone(),
+                    from: name.clone(),
+                    parent_name: self_name.clone(),
+                    inbox_seq: self.shared.inbox_seq.clone(),
+                    agent_inbox_seq: agent_inbox_seq.clone(),
+                    wake_notify: self.shared.wake_notify.clone(),
+                    first_state: Arc::new(std::sync::Mutex::new((false, Vec::new()))),
+                };
+                let mut opts = EngineOptions::new(self.cwd.clone(), self.model.fork());
+                opts.home = self.home.clone();
+                opts.resume_session = Some(c.id.clone());
+                opts.effort = settings.effort;
+                opts.summary_mode = ReasoningSummaryMode::Off;
+                opts.fast = settings.fast;
+                opts.model_info = model_info.clone();
+                opts.mcp = Some(self.mcp.clone());
+                opts.http = self
+                    .broker
+                    .engine
+                    .get()
+                    .map(|e| e.http.clone())
+                    .unwrap_or_default();
+                opts.depth = self.depth + 1;
+                opts.job_table = Some(self.broker.job_table.clone());
+                opts.run_store = Some(self.broker.run_store.clone());
+                opts.touched_paths = Some(self.broker.touched_paths.clone());
+                opts.runs_chain_id = Some(runs_chain_id.to_owned());
+                opts.fence = *self.shared.fence.lock().unwrap();
+                opts.shared_fence = Some(self.shared.fence.clone());
+                opts.trust_workspace = self.trust_workspace;
+                opts.parent = Some(ParentLink {
+                    session_id: session_id.to_owned(),
+                    parent_chain: own_chain_id.to_owned(),
+                    name: name.clone(),
+                    title: c.title.clone(),
+                });
+                opts.parent_channel = Some(parent_channel.clone());
+
+                let (child, child_handle, mut child_events) = match Engine::new(opts).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("could not restore subagent {} ({}): {e:#}", name, c.id);
+                        let _ = self.events_tx.send(AgentEvent::Error {
+                            message: format!(
+                                "could not restore subagent {name} ({}): {e:#}",
+                                c.id
+                            ),
+                        });
+                        continue;
+                    }
+                };
+                let transcript = Arc::new(std::sync::Mutex::new(child.transcript_path().await));
+                let child_tokens = child.shared.context_tokens.load(Ordering::SeqCst);
+                let snap = RestoredSubagent {
+                    activity_id: activity_id.clone(),
+                    session_id: c.id.clone(),
+                    name: name.clone(),
+                    task: c.title.clone(),
+                    tokens: child_tokens,
+                    history: child.display_history().to_vec(),
+                    children: child.restored_subagents().to_vec(),
+                };
+                self.restored_subagents.push(snap);
+
+                let parent_events = self.events_tx.clone();
+                let fwd_id = activity_id.clone();
+                tokio::spawn(async move {
+                    while let Some(event) = child_events.recv().await {
+                        let wrapped = AgentEvent::Subagent {
+                            activity_id: fwd_id.clone(),
+                            event: Box::new(event),
+                        };
+                        if parent_events.send(wrapped).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
+                let active = Arc::new(AtomicBool::new(false));
+                let pending_mail = Arc::new(AtomicUsize::new(0));
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stopped_by_parent = Arc::new(AtomicBool::new(false));
+                let last_error = Arc::new(std::sync::Mutex::new(None));
+                self.shared.agents.lock().unwrap().insert(
+                    activity_id,
+                    AgentEntry {
+                        name: name.clone(),
+                        task: c.title,
+                        transcript: transcript.clone(),
+                        handle: child_handle,
+                        mailbox,
+                        active: active.clone(),
+                        pending_mail: pending_mail.clone(),
+                        inbox_seq: agent_inbox_seq,
+                        stopped: stopped.clone(),
+                        stopped_by_parent: stopped_by_parent.clone(),
+                        last_error: last_error.clone(),
+                    },
+                );
+                tokio::spawn(agents::run_agent(agents::AgentActor {
+                    child,
+                    name,
+                    transcript,
+                    first: None,
+                    mailbox: mailbox_rx,
+                    active,
+                    pending_mail,
+                    stopped,
+                    stopped_by_parent,
+                    last_error,
+                    parent_channel,
+                    parent_jobs: self.broker.job_done_tx.clone(),
+                    initial_task: None,
+                }));
+            }
+        })
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn take_leftover_steers(&self) -> Vec<Steer> {
+        std::mem::take(&mut self.shared.input.lock().unwrap().steers)
+    }
+
+    /// Record a user-initiated `!` shell command and its captured output into conversation
+    /// history (persisted to `events.jsonl`) so the model sees it on the next turn without
+    /// triggering an immediate model response.
+    pub async fn record_user_shell(
+        &mut self,
+        command: &str,
+        output: &str,
+        exit_code: Option<i32>,
+        interrupted: bool,
+    ) {
+        let clean_out = crate::runs::scrub_terminal_noise(output);
+        let model_out = if clean_out.len() > profile::BASH_OUTPUT_MAX_BYTES {
+            let log_path = self.session.lock().await.save_log("user_shell", &clean_out);
+            let head_end = clean_out.floor_char_boundary(profile::BASH_OUTPUT_MAX_BYTES);
+            format!(
+                "{}\n... [truncated; full output saved to {}]",
+                &clean_out[..head_end],
+                log_path.display()
+            )
+        } else {
+            clean_out.into_owned()
+        };
+        let text = format_user_shell_item(command, &model_out, exit_code, interrupted);
+        let item = HistoryItem::User {
+            source: UserSource::Context,
+            text,
+            images: Vec::new(),
+            audio: Vec::new(),
+            questions: Vec::new(),
+        };
+        self.display_history.push(item.clone());
+        self.push(item).await;
+        let model_slug = self.shared.model.lock().unwrap().slug.clone();
+        *self.shared.history_snapshot.lock().unwrap() = (model_slug, self.history.clone());
     }
 
     pub fn history(&self) -> &[HistoryItem] {
         &self.history
+    }
+
+    /// Full display history across the compaction chain (for scrollable UI restore on `/resume`).
+    pub fn display_history(&self) -> &[HistoryItem] {
+        &self.display_history
+    }
+
+    /// Non-closed subagents automatically re-attached on `/resume`.
+    pub fn restored_subagents(&self) -> &[RestoredSubagent] {
+        &self.restored_subagents
     }
 
     /// True once at least one user or assistant message has been recorded in this thread.
@@ -684,7 +1068,8 @@ impl Engine {
                         task.abort();
                     }
                     self.sent_len = self.history.len();
-                    *self.shared.history_snapshot.lock().unwrap() = self.history.clone();
+                    *self.shared.history_snapshot.lock().unwrap() =
+                        (model.slug.clone(), self.history.clone());
                 }
             }
             self.emit(AgentEvent::ModelApplied {
@@ -719,6 +1104,7 @@ impl Engine {
             fast_tier: s.fast,
             session_id,
             tools: profile::tool_definitions(self.has_mcp),
+            tool_choice: None,
         }
     }
 
@@ -787,9 +1173,14 @@ pub fn job_notification_text(jobs: &[JobNotification]) -> String {
             Some(c) => format!("exited {c}"),
             None => "was killed".to_string(),
         };
+        let id_tag = match j.run_id {
+            Some(id) => format!(" · #{id}"),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "[Background job {} ({}) {} after {:.1}s. Full log: {}]\n{}\n",
+            "[Background job {}{} ({}) {} after {:.1}s. Full log: {}]\n{}\n",
             j.job_id,
+            id_tag,
             truncate_one_line(&j.command, 100),
             status,
             j.duration_ms as f64 / 1000.0,

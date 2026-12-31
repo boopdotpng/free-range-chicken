@@ -261,9 +261,7 @@ pub fn is_protected_path_with_home(path: &Path, home: &Path, chicken_home: &Path
 pub fn check_path(path: &Path, chicken_home: &Path, mode: FenceMode) -> Result<()> {
     if is_protected_path(path, chicken_home, mode) {
         bail!(
-            "Permission denied: {} is blocked by Chicken's local credential fence \
-(protects SSH/cloud keys, keychains, browser profiles, and Chicken auth). \
-Ask the user to run /yolo if access is genuinely needed.",
+            "Permission denied: {} is blocked by Chicken's local credential fence (disabled by /yolo).",
             path.display()
         );
     }
@@ -291,40 +289,108 @@ pub fn bash_fence_hint(
     }
     let home = dirs::home_dir()?;
     let ssh = home.join(".ssh");
+    let ssh_full = ssh.to_string_lossy();
+    let touches_home_ssh = stderr.contains(ssh_full.as_ref())
+        || stderr.contains("~/.ssh/")
+        || stderr.contains("$HOME/.ssh/")
+        || stderr.contains("${HOME}/.ssh/");
     // A server rejecting a public key is not evidence of a local file denial,
     // even if the command included `-i ~/.ssh/...`.
-    if stderr.contains(".ssh/")
+    if touches_home_ssh
         && (err_lower.contains("operation not permitted") || err_lower.contains("read-only file system"))
     {
         return Some("[Chicken allows SSH key reads but keeps ~/.ssh read-only.]");
     }
+    let contains_path_token = |hay: &str, needle: &str| {
+        let mut rest = hay;
+        while let Some(idx) = rest.find(needle) {
+            let after = &rest[idx + needle.len()..];
+            let boundary = after.as_bytes().first().is_none_or(|b| {
+                matches!(
+                    b,
+                    b'/' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'"' | b':' | b';' | b')' | b']' | b','
+                )
+            });
+            if boundary {
+                return true;
+            }
+            rest = &rest[idx + needle.len()..];
+        }
+        false
+    };
     let haystack = format!("{command}\n{stderr}");
     let touches_protected = protected_entries(&home, chicken_home).into_iter().any(|entry| {
         if entry.path == ssh {
             return false;
         }
         if let Some(full) = entry.path.to_str()
-            && haystack.contains(full)
+            && contains_path_token(&haystack, full)
         {
             return true;
         }
+        // Only match home-prefixed shorthand (`~/.aws`, `$HOME/.aws`) with a path boundary so
+        // project-local `./.npmrc` or unrelated `~/.awsome` never false-positive.
         if let Ok(rel) = entry.path.strip_prefix(&home)
             && let Some(rel_s) = rel.to_str()
             && !rel_s.is_empty()
-            && haystack.contains(rel_s)
+            && (contains_path_token(&haystack, &format!("~/{rel_s}"))
+                || contains_path_token(&haystack, &format!("$HOME/{rel_s}"))
+                || contains_path_token(&haystack, &format!("${{HOME}}/{rel_s}")))
         {
             return true;
         }
         false
     });
     if touches_protected || err_lower.contains("sandbox_apply") {
-        Some(
-            "[Blocked by Chicken's local credential fence — protects cloud keys, keychains, \
-browser profiles, and Chicken auth. Ask the user to run /yolo if access is genuinely needed.]",
-        )
+        Some("[Blocked by Chicken's local credential fence (disabled by /yolo).]")
     } else {
         None
     }
+}
+
+/// Build a `std::process::Command` wrapped in Chicken's credential fence (`sandbox-exec` on macOS,
+/// `bwrap` on Linux) when `mode == FenceMode::Standard`, so harness-invoked subprocesses such as
+/// `git` cannot leak protected credentials via `.gitattributes` filters or repo config.
+pub fn fenced_command(
+    program: &str,
+    args: &[&str],
+    mode: FenceMode,
+    chicken_home: &Path,
+) -> std::process::Command {
+    let already_fenced = std::env::var_os("CHICKEN_SANDBOX_ACTIVE").is_some();
+    if mode == FenceMode::Standard && !already_fenced {
+        #[cfg(target_os = "macos")]
+        if let Some(user_home) = dirs::home_dir() {
+            let profile = seatbelt_profile(&user_home, chicken_home);
+            let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+            c.args(["-p", &profile, program]).args(args);
+            c.env("CHICKEN_SANDBOX_ACTIVE", "1");
+            return c;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(bwrap) = find_bwrap()
+            && let Some(user_home) = dirs::home_dir()
+        {
+            let mut c = std::process::Command::new(bwrap);
+            c.args(bwrap_args(&user_home, chicken_home));
+            c.arg("--").arg(program).args(args);
+            c.env("CHICKEN_SANDBOX_ACTIVE", "1");
+            return c;
+        }
+    }
+    let mut c = std::process::Command::new(program);
+    c.args(args);
+    c
+}
+
+/// Async (`tokio::process::Command`) counterpart to [`fenced_command`].
+pub fn fenced_tokio_command(
+    program: &str,
+    args: &[&str],
+    mode: FenceMode,
+    chicken_home: &Path,
+) -> tokio::process::Command {
+    tokio::process::Command::from(fenced_command(program, args, mode, chicken_home))
 }
 
 /// Escape a path string for inclusion in a macOS Seatbelt (SBPL) double-quoted literal.

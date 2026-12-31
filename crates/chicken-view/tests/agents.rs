@@ -210,14 +210,13 @@ fn a_user_stop_is_not_a_failure() {
         jobs: vec![],
         loops: vec![],
         inbox: vec![
-            InboxItem::Failed {
+            InboxItem::Stopped {
                 from: "agent-1".into(),
-                error: "the user stopped this subagent".into(),
+                reason: "the user stopped this subagent".into(),
             },
-            InboxItem::Finished {
+            InboxItem::Failed {
                 from: "agent-2".into(),
-                text: "report".into(),
-                transcript: "/t".into(),
+                error: "connection interrupted".into(),
             },
         ],
     });
@@ -232,6 +231,110 @@ fn a_user_stop_is_not_a_failure() {
         .collect();
     assert_eq!(
         rows,
-        [("agent-1 stopped", false), ("agent-2 finished", false)]
+        [
+            ("agent-1 stopped", false),
+            ("agent-2 failed: connection interrupted", true),
+        ]
+    );
+}
+
+#[test]
+fn subagent_closed_removes_from_dock_and_restore_subagents_rebuilds_tree() {
+    use chicken_core::engine::RestoredSubagent;
+    use chicken_core::types::{HistoryItem, UserSource};
+
+    let (mut s, t0) = with_agent();
+    assert_eq!(s.all_agents().len(), 1);
+    s.apply_at(
+        &AgentEvent::SubagentClosed {
+            activity_id: "ag1".into(),
+        },
+        t0,
+    );
+    assert!(s.all_agents().is_empty(), "SubagentClosed removes agent from dock");
+
+    s.restore_subagents(&[RestoredSubagent {
+        activity_id: "resumed-s1".into(),
+        session_id: "s1".into(),
+        name: "agent-2".into(),
+        task: "runtime integration".into(),
+        tokens: 12_000,
+        history: vec![
+            HistoryItem::User {
+                source: UserSource::Human,
+                text: "runtime integration".into(),
+                images: vec![],
+                audio: vec![],
+                questions: vec![],
+            },
+            HistoryItem::AssistantMessage {
+                id: None,
+                phase: Some("final_answer".into()),
+                text: "integrated".into(),
+            },
+        ],
+        children: vec![],
+    }]);
+    let all = s.all_agents();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].1.name, "agent-2");
+    assert_eq!(all[0].1.task, "runtime integration");
+    assert_eq!(
+        all[0].1.session.usage.as_ref().map(|u| u.input_tokens),
+        Some(12_000)
+    );
+    assert!(all[0].1.session.items.iter().any(|i| matches!(&i.block, Block::Assistant(t, _) if t == "integrated")));
+}
+
+#[test]
+fn agents_control_and_late_turn_finished_never_create_phantom_chicks() {
+    use chicken_core::types::ActivityCategory;
+    let (mut s, t0) = with_agent();
+
+    // `agents:list` activity shares ActivityCategory::Agent, but is NOT a spawn.
+    s.apply_at(
+        &AgentEvent::ToolActivityStarted {
+            activity_id: "act-list".into(),
+            call_id: None,
+            category: ActivityCategory::Agent,
+            label: "agents:list".into(),
+            target: None,
+            from_code_mode: true,
+        },
+        t0,
+    );
+    assert_eq!(
+        s.all_agents().len(),
+        1,
+        "agents:list must not add a phantom chick to the dock"
+    );
+
+    // Compacting a live subagent updates its session_id.
+    s.apply_at(
+        &AgentEvent::Subagent {
+            activity_id: "ag1".into(),
+            event: Box::new(AgentEvent::Compacted {
+                new_session_id: "s-compacted".into(),
+                prev_transcript_path: "/old".into(),
+                waited_ms: 10,
+                tokens_before: 1000,
+                tokens_after: 200,
+            }),
+        },
+        t0,
+    );
+    assert_eq!(s.agents["ag1"].session_id.as_deref(), Some("s-compacted"));
+
+    // Closing `ag1` followed by a trailing `TurnFinished` must NOT resurrect a ghost chick.
+    s.apply_at(
+        &AgentEvent::SubagentClosed {
+            activity_id: "ag1".into(),
+        },
+        t0,
+    );
+    s.apply_at(&ev(sub("ag1", turn_done(true))), t0);
+    assert!(
+        s.all_agents().is_empty(),
+        "late TurnFinished after SubagentClosed must not resurrect a ghost chick"
     );
 }

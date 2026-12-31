@@ -158,26 +158,18 @@ pub fn boxed(inner: Vec<Line<'static>>, cols: u16, indent: usize) -> Vec<Line<'s
     out
 }
 
-/// A framed thumbnail, or a framed note while loading or after a failure.
-/// When `blank_interior` is true (Kitty/iTerm2 will paint a real protocol image over the box),
-/// skips halfblock downscaling entirely so drawing costs virtually zero CPU.
-pub fn framed_with(
+/// A framed half-block thumbnail, or a framed note while loading or after a failure.
+pub fn framed(
     thumb: Option<&Thumb>,
     note: &str,
     max_cols: u16,
     max_rows: u16,
     indent: usize,
-    blank_interior: bool,
 ) -> Vec<Line<'static>> {
     match thumb {
         Some(t) => {
             let (cols, rows) = fit(t.width, t.height, max_cols, max_rows);
-            let inner = if blank_interior {
-                let blank = " ".repeat(cols as usize);
-                (0..rows).map(|_| Line::raw(blank.clone())).collect()
-            } else {
-                halfblocks(&t.img, cols, rows)
-            };
+            let inner = halfblocks(&t.img, cols, rows);
             boxed(inner, cols, indent)
         }
         None => {
@@ -612,7 +604,13 @@ pub fn protocol_reposition(
     ))
 }
 
-/// Remove a Kitty placement and its data. iTerm2 images are plain cells that the next diff
+/// Remove a visible Kitty placement (`d=i`) while keeping its uploaded image data in terminal
+/// RAM so scrolling it back into view uses a tiny `a=p` reposition instead of re-uploading PNGs.
+pub fn protocol_hide(kind: Graphics, id: u32) -> Option<String> {
+    (kind == Graphics::Kitty).then(|| format!("\x1b_Ga=d,d=i,i={id},p=1,q=2\x1b\\"))
+}
+
+/// Remove a Kitty placement and its data (`d=I`). iTerm2 images are plain cells that the next diff
 /// overwrites, because the half-block fallback under them always differs from what replaces it.
 pub fn protocol_delete(kind: Graphics, id: u32) -> Option<String> {
     (kind == Graphics::Kitty).then(|| format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\"))
@@ -698,6 +696,14 @@ mod tests {
         assert!(iterm.contains("\x1b]1337;File=inline=1;"));
         assert!(iterm.contains("width=24;height=8;preserveAspectRatio=1:"));
         assert_eq!(protocol_image(Graphics::Halfblocks, 1, &thumb, 0, 0, 10, 5), None);
+        assert_eq!(
+            protocol_hide(Graphics::Kitty, 0xC500).as_deref(),
+            Some("\x1b_Ga=d,d=i,i=50432,p=1,q=2\x1b\\")
+        );
+        assert_eq!(
+            protocol_delete(Graphics::Kitty, 0xC500).as_deref(),
+            Some("\x1b_Ga=d,d=I,i=50432,q=2\x1b\\")
+        );
         assert_eq!(
             protocol_delete_all(Graphics::Kitty).as_deref(),
             Some("\x1b_Ga=d,d=A,q=2\x1b\\")

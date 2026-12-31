@@ -19,6 +19,7 @@ async fn perf_websocket() {
         fast_tier: false,
         session_id: "bench".into(),
         tools: vec![],
+        tool_choice: None,
     };
     *client.session_id.lock().await = Some(cfg.session_id.clone());
     // Invalid headers also prevent any outbound request on an unexpected fallback.
@@ -66,9 +67,11 @@ async fn perf_websocket() {
         let t = Instant::now();
         assert!(answers_ping(&mut stream).await);
         pings.push(t.elapsed().as_nanos());
+        let now = Instant::now();
         *client.ws.lock().await = Some(WsState {
             stream,
-            connected_at: Instant::now(),
+            connected_at: now,
+            last_used: now,
             last_response_id: Some("prev".into()),
             last_input_len: history.len() - 1,
             last_static_fingerprint: CodexModel::static_fingerprint(&cfg),

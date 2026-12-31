@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 #[derive(Debug, Clone)]
 pub struct JobNotification {
     pub job_id: String,
+    pub run_id: Option<u64>,
     pub command: String,
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
@@ -28,6 +29,7 @@ pub(super) type PipeBuffer = Arc<Mutex<Vec<u8>>>;
 
 pub(super) struct LiveJob {
     pub(super) id: String,
+    pub(super) run_id: Option<u64>,
     pub(super) command: String,
     pub(super) started: Instant,
     pub(super) log_path: PathBuf,
@@ -35,6 +37,7 @@ pub(super) struct LiveJob {
     pub(super) stdout_buf: PipeBuffer,
     pub(super) stderr_buf: PipeBuffer,
     pub(super) done: std::sync::Mutex<JobExit>,
+    pub(super) done_notify: Arc<Notify>,
     pub(super) kill_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Who hears about completion: the engine that started the job, or whoever adopted it.
     /// Held while sending so a handover can't lose a notification.
@@ -149,15 +152,35 @@ impl ToolBroker {
     }
 
     pub async fn kill_all_jobs(&self) -> usize {
-        let jobs = self.job_table.jobs.lock().await;
-        let mut killed = 0;
-        for j in jobs.values() {
-            if let Some(tx) = j.kill_tx.lock().await.take() {
-                let _ = tx.send(());
-                killed += 1;
+        let targets: Vec<Arc<LiveJob>> = self.job_table.jobs.lock().await.values().cloned().collect();
+        let mut killed_count = 0usize;
+        let mut unfinished = Vec::new();
+        for j in targets {
+            if !j.is_running() {
+                continue;
+            }
+            let tx = j.kill_tx.lock().await.take();
+            if let Some(tx) = tx
+                && tx.send(()).is_ok()
+            {
+                killed_count += 1;
+            }
+            unfinished.push(j);
+        }
+        // Wait briefly for ALL still-running job tasks (including ones killed just before via
+        // `jobs("kill")`) to finish persisting exit/output to `runs.sqlite`.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        for j in &unfinished {
+            if j.is_running() {
+                let notified = j.done_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if j.is_running() {
+                    let _ = tokio::time::timeout_at(deadline, notified).await;
+                }
             }
         }
-        killed
+        killed_count
     }
 
     pub async fn jobs_control(
@@ -182,6 +205,7 @@ impl ToolBroker {
                         let (running, exit, elapsed) = j.status();
                         arr.push(json!({
                             "job_id": j.id,
+                            "run_id": j.run_id,
                             "command": j.command,
                             "running": running,
                             "exit": exit,
@@ -197,12 +221,15 @@ impl ToolBroker {
                     let (running, exit, elapsed) = j.status();
                     let o = pipe_text(&j.stdout_buf).await;
                     let e = pipe_text(&j.stderr_buf).await;
+                    let clean_o = crate::runs::scrub_terminal_noise(&o);
+                    let clean_e = crate::runs::scrub_terminal_noise(&e);
                     Ok(json!({
                         "job_id": j.id,
+                        "run_id": j.run_id,
                         "running": running,
                         "exit": exit,
                         "elapsed_ms": elapsed,
-                        "tail": clip_shell_output(&o, &e, 4000),
+                        "tail": clip_shell_output(&clean_o, &clean_e, 4000),
                         "log": j.log_path.display().to_string()
                     }))
                 }
@@ -220,7 +247,7 @@ impl ToolBroker {
                     let write_fut = async {
                         let mut stdin = j.stdin.lock().await;
                         let Some(s) = stdin.as_mut() else {
-                            bail!("job {id} has no open stdin (start bash with {{stdin: true}} to send input)");
+                            bail!("job {id} has no open stdin (requires bash {{stdin: true}})");
                         };
                         s.write_all(data.as_bytes()).await?;
                         s.flush().await?;
@@ -234,8 +261,18 @@ impl ToolBroker {
                 }
                 "close" => {
                     let id = job_id.ok_or_else(|| anyhow!("job_id required"))?;
-                    let j = jobs.get(id).ok_or_else(|| anyhow!("unknown job {id}"))?;
-                    let was_open = j.stdin.lock().await.take().is_some();
+                    let j = jobs
+                        .get(id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("unknown job {id}"))?;
+                    // Drop the global JobTable lock before awaiting `j.stdin` so a blocked
+                    // `jobs("input")` write never deadlocks `kill_all_jobs()` or other job ops.
+                    drop(jobs);
+                    let gen0 = self.cancel_gen();
+                    let was_open = tokio::select! {
+                        mut stdin = j.stdin.lock() => stdin.take().is_some(),
+                        _ = self.cancelled_since(gen0) => bail!("interrupted by user"),
+                    };
                     Ok(json!({ "ok": true, "closed": id, "was_open": was_open }))
                 }
                 "kill" => {

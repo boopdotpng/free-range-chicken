@@ -1,16 +1,15 @@
-//! `/usage`: open-chat token breakdown, estimated API cost, and live Codex subscription
-//! usage bars (5-hour and weekly rate-limit windows + reset times).
-use super::theme::{accent, dim, failed, green, ink, muted, rule, straw};
+//! `/usage`: live Codex subscription rate-limit bars (5-hour and weekly windows + reset times)
+//! and account credits.
+use super::theme::{accent, dim, failed, green, ink, muted};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
-use chicken_core::usage::{AccountUsage, RateWindow, estimate_api_cost, format_usd};
-use chicken_view::format::tokens;
-use unicode_width::UnicodeWidthStr as _;
+use chicken_core::usage::{AccountUsage, RateWindow};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::sync::{Arc, Mutex};
+use unicode_width::UnicodeWidthStr as _;
 
 const LABEL_COL: usize = 12;
 
@@ -53,8 +52,8 @@ fn rate_bar_line(label: &str, w: &RateWindow, width: usize) -> Line<'static> {
 }
 
 impl Component for UsagePanel {
-    fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if !canvas.panel_fits(area, 34, 8, "Usage (widen)") {
+    fn render(&mut self, area: Rect, canvas: &mut Canvas, _cx: &Cx) {
+        if !canvas.panel_fits(area, 34, 5, "Usage (widen)") {
             return;
         }
 
@@ -70,13 +69,16 @@ impl Component for UsagePanel {
         };
         match &fetched {
             UsageFetch::Loading => limit_lines.push(info(
-                "Limits", Span::styled("fetching Codex subscription usage…", muted()),
+                "Limits",
+                Span::styled("fetching Codex subscription usage…", muted()),
             )),
             UsageFetch::Demo => limit_lines.push(info(
-                "Limits", Span::styled("offline demo (no account probe)", dim()),
+                "Limits",
+                Span::styled("offline demo (no account probe)", dim()),
             )),
             UsageFetch::Failed(err) => limit_lines.push(info(
-                "Limits", Span::styled(format!("unavailable ({err})"), failed()),
+                "Limits",
+                Span::styled(format!("unavailable ({err})"), failed()),
             )),
             UsageFetch::Ready(acct) => {
                 plan_badge = acct.plan_label();
@@ -115,93 +117,17 @@ impl Component for UsagePanel {
             }
         }
 
-        // Rows: 0 top rule, 1 blank, 2..=4 chat/cache/cost, 5 blank, 6..6+limits, blank, hint.
-        let panel = canvas.panel(area, (limit_lines.len() + 8) as u16, "Usage ", "");
+        // Rows: 0 top rule, 1 blank, 2..2+limits, blank, hint.
+        let panel = canvas.panel(area, (limit_lines.len() + 4) as u16, "Usage ", "");
         let row = super::panel::rows(panel);
         if let Some(plan) = plan_badge {
             canvas.panel_badge(panel, &format!(" {plan} "), muted(), 14);
         }
 
-        // Open chat cumulative tokens (main + any subagents).
-        let (tot, calls) = cx.root.session_usage();
-        let slug = cx.session.model.as_deref().unwrap_or(&cx.model.slug);
-        let fast = cx.session.applied.map_or(cx.settings.fast, |a| a.fast);
-        let cost = estimate_api_cost(slug, &tot, fast);
-
-        // Row 2: Chat tokens.
-        let chat_line = if calls == 0 && tot.input_tokens == 0 && tot.output_tokens == 0 {
-            vec![
-                Span::styled(format!("{:<LABEL_COL$}", "Chat"), dim()),
-                Span::styled("no requests yet", muted()),
-            ]
-        } else {
-            let mut spans = vec![
-                Span::styled(format!("{:<LABEL_COL$}", "Chat"), dim()),
-                Span::styled(format!("{} in", tokens(tot.input_tokens)), ink()),
-                Span::styled(" · ", rule()),
-                Span::styled(format!("{} out", tokens(tot.output_tokens)), ink()),
-            ];
-            if tot.reasoning_output_tokens > 0 {
-                spans.push(Span::styled(
-                    format!(" ({} reasoning)", tokens(tot.reasoning_output_tokens)),
-                    muted(),
-                ));
-            }
-            if calls > 0 {
-                spans.push(Span::styled(
-                    format!(" · {calls} request{}", if calls == 1 { "" } else { "s" }),
-                    dim(),
-                ));
-            }
-            spans
-        };
-        Line::from(truncate(chat_line, width)).render(row(2), canvas.buf);
-
-        // Row 3: Cache breakdown.
-        let cache_line = if tot.input_tokens > 0 {
-            let pct = 100.0 * tot.cache_hit_ratio();
-            let pct_color = if pct >= 70.0 {
-                green()
-            } else if pct >= 35.0 {
-                straw()
-            } else {
-                muted()
-            };
-            vec![
-                Span::styled(format!("{:<LABEL_COL$}", "Cache"), dim()),
-                Span::styled(format!("{pct:.0}% hit"), pct_color),
-                Span::styled(
-                    format!(
-                        " · {} cached · {} uncached",
-                        tokens(tot.cached_input_tokens),
-                        tokens(tot.uncached_input_tokens()),
-                    ),
-                    muted(),
-                ),
-            ]
-        } else {
-            vec![
-                Span::styled(format!("{:<LABEL_COL$}", "Cache"), dim()),
-                Span::styled("—", dim()),
-            ]
-        };
-        Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
-
-        // Row 4: Estimated API cost.
-        let mut cost_spans = vec![
-            Span::styled(format!("{:<LABEL_COL$}", "API cost"), dim()),
-            Span::styled(format!("~{}", format_usd(cost)), ink()),
-            Span::styled(format!(" est. · {}", cx.model.display_name), muted()),
-        ];
-        if fast {
-            cost_spans.push(Span::styled(" · 2× fast", accent()));
-        }
-        Line::from(truncate(cost_spans, width)).render(row(4), canvas.buf);
-
-        // Row 6+: Subscription rate-limit bars.
+        // Row 2+: Subscription rate-limit bars.
         let hint_y = panel.height.saturating_sub(1);
         for (i, line) in limit_lines.into_iter().enumerate() {
-            let y = 6 + i as u16;
+            let y = 2 + i as u16;
             if y >= hint_y {
                 break;
             }
@@ -230,3 +156,49 @@ impl Component for UsagePanel {
 }
 
 impl Overlay for UsagePanel {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+
+    #[test]
+    fn usage_panel_shows_subscription_limits_only() {
+        let root = chicken_view::Session::new();
+        let acct = AccountUsage {
+            plan_type: Some("pro".into()),
+            allowed: true,
+            limit_reached: false,
+            primary: Some(RateWindow {
+                used_percent: 20.0,
+                limit_window_seconds: 18_000,
+                reset_after_seconds: 3_600,
+                reset_at: 0,
+            }),
+            secondary: Some(RateWindow {
+                used_percent: 40.0,
+                limit_window_seconds: 604_800,
+                reset_after_seconds: 86_400,
+                reset_at: 0,
+            }),
+            additional: Vec::new(),
+            credits: None,
+        };
+        let mut panel = UsagePanel::new(Arc::new(Mutex::new(UsageFetch::Ready(acct))));
+        crate::ui::with_test_cx(&root, |cx| {
+            let area = Rect::new(0, 0, 90, 12);
+            let mut buf = Buffer::empty(area);
+            panel.render(area, &mut Canvas::new(&mut buf), cx);
+            let text: String = buf
+                .content
+                .chunks(90)
+                .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Pro 200"), "{text}");
+            assert!(text.contains("5h limit") && text.contains("80% left"), "{text}");
+            assert!(text.contains("Weekly") && text.contains("60% left"), "{text}");
+            assert!(!text.contains("Chat") && !text.contains("API cost") && !text.contains("Cache"), "{text}");
+        });
+    }
+}

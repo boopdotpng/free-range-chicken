@@ -51,7 +51,7 @@ fn effort_pip(e: ReasoningEffort) -> &'static str {
         ReasoningEffort::Medium => "◐",
         ReasoningEffort::High => "◕",
         ReasoningEffort::Xhigh => "●",
-        ReasoningEffort::Max | ReasoningEffort::Ultra | ReasoningEffort::Persistent => "◉",
+        ReasoningEffort::Max => "◉",
     }
 }
 

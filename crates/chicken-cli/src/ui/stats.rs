@@ -1,9 +1,11 @@
 //! `/stats`: compact bottom-anchored panel matching `/model` and `The flock` — context meter,
-//! cache hit rate, session activity counts, and current model/effort. Works at any time.
+//! cumulative thread tokens/cache/API cost (across compactions and subagents), speed, activity,
+//! and current model/effort. Works at any time.
 use super::panel::BAR_CELLS;
 use super::theme::{accent, dim, failed, green, ink, muted, rule, straw};
 use super::wrap::truncate;
 use super::{Action, Canvas, Component, Cx, Outcome, Overlay};
+use chicken_core::usage::format_usd;
 use chicken_view::activity::StepKind;
 use chicken_view::format::tokens;
 use chicken_view::stretch::is_run;
@@ -34,14 +36,14 @@ fn seconds(ms: u64) -> String {
 
 impl Component for StatsPanel {
     fn render(&mut self, area: Rect, canvas: &mut Canvas, cx: &Cx) {
-        if !canvas.panel_fits(area, 32, 8, "Stats (widen)") {
+        if !canvas.panel_fits(area, 32, 11, "Stats (widen)") {
             return;
         }
-        let panel = canvas.panel(area, 8, "Stats ", "");
+        let panel = canvas.panel(area, 11, "Stats ", "");
         let row = super::panel::rows(panel);
         let width = (panel.width - 4) as usize;
 
-        // Row 2: Context bar.
+        // Row 2: Context bar (focused thread's current context window).
         let window = cx
             .session
             .context_window
@@ -82,40 +84,89 @@ impl Component for StatsPanel {
         };
         Line::from(truncate(context_line, width)).render(row(2), canvas.buf);
 
-        // Row 3: Cache & tokens from the last request.
-        let cache_line = match &cx.session.usage {
-            Some(u) => {
-                let pct = 100.0 * u.cache_hit_ratio();
-                let pct_color = if pct >= 70.0 { green() } else { muted() };
-                let mut spans = vec![
-                    Span::styled("Cache     ", dim()),
-                    Span::styled(format!("{pct:.0}% cached"), pct_color),
-                    Span::styled(
-                        format!(
-                            " · {} hit · {} fresh · {} out",
-                            tokens(u.cached_input_tokens),
-                            tokens(u.uncached_input_tokens()),
-                            tokens(u.output_tokens),
-                        ),
-                        muted(),
-                    ),
-                ];
-                if u.reasoning_output_tokens > 0 {
-                    spans.push(Span::styled(
-                        format!(" · {} reasoning", tokens(u.reasoning_output_tokens)),
-                        dim(),
-                    ));
-                }
-                spans
-            }
-            None => vec![
-                Span::styled("Cache     ", dim()),
-                Span::styled("no requests yet", muted()),
-            ],
-        };
-        Line::from(truncate(cache_line, width)).render(row(3), canvas.buf);
+        // Cumulative thread totals (main + compactions + all subagents & their compactions).
+        let summary = cx.root.session_usage();
+        let tot = &summary.usage;
 
-        // Row 4: Output speed, measured from first output to completion of each response.
+        // Row 3: Cumulative tokens.
+        let tokens_line = if summary.calls == 0 && tot.input_tokens == 0 && tot.output_tokens == 0 {
+            vec![
+                Span::styled("Tokens    ", dim()),
+                Span::styled("no requests yet", muted()),
+            ]
+        } else {
+            let mut spans = vec![
+                Span::styled("Tokens    ", dim()),
+                Span::styled(format!("{} in", tokens(tot.input_tokens)), ink()),
+                Span::styled(" · ", rule()),
+                Span::styled(format!("{} out", tokens(tot.output_tokens)), ink()),
+            ];
+            if tot.reasoning_output_tokens > 0 {
+                spans.push(Span::styled(
+                    format!(" ({} reasoning)", tokens(tot.reasoning_output_tokens)),
+                    muted(),
+                ));
+            }
+            if summary.calls > 0 {
+                spans.push(Span::styled(
+                    format!(
+                        " · {} request{}",
+                        summary.calls,
+                        if summary.calls == 1 { "" } else { "s" }
+                    ),
+                    dim(),
+                ));
+            }
+            spans
+        };
+        Line::from(truncate(tokens_line, width)).render(row(3), canvas.buf);
+
+        // Row 4: Cumulative cache breakdown.
+        let cache_line = if tot.input_tokens > 0 {
+            let pct = 100.0 * tot.cache_hit_ratio();
+            let pct_color = if pct >= 70.0 {
+                green()
+            } else if pct >= 35.0 {
+                straw()
+            } else {
+                muted()
+            };
+            vec![
+                Span::styled("Cache     ", dim()),
+                Span::styled(format!("{pct:.0}% hit"), pct_color),
+                Span::styled(
+                    format!(
+                        " · {} cached · {} uncached",
+                        tokens(tot.cached_input_tokens),
+                        tokens(tot.uncached_input_tokens()),
+                    ),
+                    muted(),
+                ),
+            ]
+        } else {
+            vec![
+                Span::styled("Cache     ", dim()),
+                Span::styled("—", dim()),
+            ]
+        };
+        Line::from(truncate(cache_line, width)).render(row(4), canvas.buf);
+
+        // Row 5: Estimated API cost (summed per request by model and fast tier).
+        let cost_line = if summary.calls == 0 && summary.cost_usd <= 0.0 {
+            vec![
+                Span::styled("API cost  ", dim()),
+                Span::styled("—", dim()),
+            ]
+        } else {
+            vec![
+                Span::styled("API cost  ", dim()),
+                Span::styled(format!("~{}", format_usd(summary.cost_usd)), ink()),
+                Span::styled(" est.", muted()),
+            ]
+        };
+        Line::from(truncate(cost_line, width)).render(row(5), canvas.buf);
+
+        // Row 6: Output speed, measured from first output to completion of each response.
         let speed = &cx.session.speed;
         let speed_line = match speed.average_rate() {
             Some(avg) => {
@@ -139,9 +190,9 @@ impl Component for StatsPanel {
                 Span::styled("no timed responses yet", muted()),
             ],
         };
-        Line::from(truncate(speed_line, width)).render(row(4), canvas.buf);
+        Line::from(truncate(speed_line, width)).render(row(6), canvas.buf);
 
-        // Row 5: Activity summary for the focused thread (excluding directory listings from reads).
+        // Row 7: Activity summary for the focused thread (excluding directory listings from reads).
         let (mut reads, mut searches, mut runs, mut run_fails, mut edits) = (0usize, 0, 0, 0, 0);
         for st in cx.session.stretches() {
             for s in &st.steps {
@@ -192,9 +243,9 @@ impl Component for StatsPanel {
             ],
             width,
         ))
-        .render(row(5), canvas.buf);
+        .render(row(7), canvas.buf);
 
-        // Row 6: Model + effort + fast.
+        // Row 8: Model + effort + fast.
         let mut model_spans = vec![
             Span::styled("Model     ", dim()),
             Span::styled(cx.model.display_name.clone(), ink()),
@@ -210,7 +261,7 @@ impl Component for StatsPanel {
                 dim(),
             ));
         }
-        Line::from(truncate(model_spans, width)).render(row(6), canvas.buf);
+        Line::from(truncate(model_spans, width)).render(row(8), canvas.buf);
 
         // Bottom hint.
         Line::styled("esc back", dim()).render(row(panel.height.saturating_sub(1)), canvas.buf);
@@ -228,3 +279,62 @@ impl Component for StatsPanel {
 }
 
 impl Overlay for StatsPanel {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chicken_core::types::{AgentEvent, TokenUsage};
+    use ratatui::buffer::Buffer;
+    use std::time::Instant;
+
+    #[test]
+    fn stats_panel_renders_cumulative_tokens_cache_and_per_request_cost() {
+        let now = Instant::now();
+        let mut root = chicken_view::Session::new();
+        root.apply_at(
+            &AgentEvent::UsageUpdated {
+                usage: TokenUsage {
+                    input_tokens: 1_000_000,
+                    cached_input_tokens: 800_000,
+                    output_tokens: 100_000,
+                    reasoning_output_tokens: 20_000,
+                    ..Default::default()
+                },
+                model: Some("gpt-6.3-astra".into()),
+                fast: Some(false),
+                cache_drop_warning: None,
+            },
+            now,
+        );
+        root.apply_at(
+            &AgentEvent::CompactionUsage {
+                usage: TokenUsage {
+                    input_tokens: 500_000,
+                    cached_input_tokens: 500_000,
+                    output_tokens: 0,
+                    ..Default::default()
+                },
+                model: "gpt-5-mini".into(),
+                fast: false,
+            },
+            now,
+        );
+        crate::ui::with_test_cx(&root, |cx| {
+            let area = Rect::new(0, 0, 90, 14);
+            let mut buf = Buffer::empty(area);
+            StatsPanel.render(area, &mut Canvas::new(&mut buf), cx);
+            let text: String = buf
+                .content
+                .chunks(90)
+                .map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Context"), "{text}");
+            assert!(text.contains("Tokens") && text.contains("2 requests"), "{text}");
+            assert!(text.contains("Cache") && text.contains("hit"), "{text}");
+            // $2.20 + $0.0125 = $2.2125 -> ~$2.21 est.
+            assert!(text.contains("API cost") && text.contains("~$2.21 est."), "{text}");
+            assert!(text.contains("Speed") && text.contains("Session") && text.contains("Model"), "{text}");
+        });
+    }
+}

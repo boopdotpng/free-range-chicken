@@ -31,7 +31,6 @@ impl Component for ExpandedImage {
             Some(Slot::Failed(e)) => format!("can't show image: {e}"),
             _ => "loading…".into(),
         };
-        let blank_interior = thumb.is_some() && cx.graphics != Graphics::Halfblocks;
         // Keep the preview comfortably smaller than the terminal so surrounding chat stays visible.
         let max_cols = ((area.width as usize * 75) / 100)
             .clamp(24, 104)
@@ -39,14 +38,8 @@ impl Component for ExpandedImage {
         let max_rows = ((area.height as usize * 70) / 100)
             .clamp(10, 24)
             .min(area.height.saturating_sub(4) as usize) as u16;
-        let lines = images::framed_with(
-            thumb.as_deref(),
-            &note,
-            max_cols,
-            max_rows,
-            0,
-            blank_interior,
-        );
+        // Render half-block fallback; `draw.rs` blanks the interior only when a Kitty placement survives.
+        let lines = images::framed(thumb.as_deref(), &note, max_cols, max_rows, 0);
         let img_h = lines.len() as u16;
         let img_w = lines.first().map_or(0, |l| l.width()) as u16;
         let panel = canvas.clear_panel(area, img_h + 3);
@@ -73,6 +66,8 @@ impl Component for ExpandedImage {
                 y: panel.y + 1,
                 text: self.label.clone(),
                 url: format!("file://{}", self.path.display()),
+                fg: Some(super::theme::chip()),
+                underlined: false,
             });
         }
 

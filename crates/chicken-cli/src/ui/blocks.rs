@@ -29,11 +29,23 @@ pub struct ImageBox {
     pub ready: bool,
 }
 
+/// A clickable hyperlink within a laid-out block (coordinates relative to block row 0, col 0).
+#[derive(Clone, Debug)]
+pub struct LinkSpan {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub osc_url: String,
+    pub target: crate::links::OpenTarget,
+    pub fg: Option<ratatui::style::Color>,
+    pub underlined: bool,
+}
+
 #[derive(Default)]
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
-    /// (row, column, label, url) of a label to hyperlink.
-    pub link: Option<(usize, usize, String, String)>,
+    /// Hyperlinks in this block (emitted as OSC 8 + clickable with left-click).
+    pub links: Vec<LinkSpan>,
     /// Child rows have independent clocks and heartbeats.
     pub volatile: bool,
     /// (row, activity ID) of subagent lines, to open that chick's view on click.
@@ -67,7 +79,7 @@ pub fn layout(
             } else {
                 std::borrow::Cow::Borrowed(text.as_str())
             };
-            let (md_lines, mut md_images) = markdown::render_with_images(
+            let (md_lines, mut md_images, md_links) = markdown::render_with_images(
                 &shown,
                 width.saturating_sub(2),
                 gallery,
@@ -78,6 +90,20 @@ pub fn layout(
                 img.col_start += 2; // hanging `"● "` / `"  "` indent
             }
             laid.images = md_images;
+            let ssh = crate::links::ssh_host();
+            for ml in md_links {
+                if let Some(resolved) = crate::links::resolve(&ml.url, cx.cwd, ssh) {
+                    laid.links.push(LinkSpan {
+                        row: ml.row,
+                        col: ml.col + 2, // hanging `"● "` / `"  "` indent
+                        text: ml.text,
+                        osc_url: resolved.osc_url,
+                        target: resolved.open_target,
+                        fg: ml.fg,
+                        underlined: true,
+                    });
+                }
+            }
             // The answer gets the yolk; words said along the way a quieter dot.
             let dot = match voice {
                 Voice::Answer => accent(),
@@ -166,6 +192,13 @@ pub fn layout(
             };
             prefixed("", "", Style::default(), &[Span::styled(text.clone(), color)], width)
         }
+        Block::Divider { text, .. } if text.starts_with("Worked for ") => prefixed(
+            "✦ ",
+            "  ",
+            Style::new().fg(ink()),
+            &[Span::styled(text.clone(), Style::new().fg(super::theme::dim()))],
+            width,
+        ),
         Block::Divider { text, detail } => {
             let dim = Style::new().fg(super::theme::dim());
             let mut lines = prefixed(
@@ -185,7 +218,19 @@ pub fn layout(
                     &[Span::styled(detail.clone(), dim)],
                     width,
                 ));
-                laid.link = Some((row, 3, detail.clone(), format!("file://{detail}")));
+                if let Some(resolved) =
+                    crate::links::resolve(&detail, cx.cwd, crate::links::ssh_host())
+                {
+                    laid.links.push(LinkSpan {
+                        row,
+                        col: 3,
+                        text: detail.clone(),
+                        osc_url: resolved.osc_url,
+                        target: resolved.open_target,
+                        fg: Some(super::theme::dim()),
+                        underlined: false,
+                    });
+                }
             }
             lines
         }
@@ -256,13 +301,95 @@ pub fn layout(
             }
             out
         }
+        Block::Shell {
+            command,
+            output,
+            exit_code,
+            running,
+            interrupted,
+        } => {
+            let mut head_spans = vec![Span::styled(command.clone(), ink())];
+            if *running {
+                head_spans.push(Span::styled(" · running", dim()));
+            } else if *interrupted {
+                head_spans.push(Span::styled(" · interrupted", dim()));
+            } else if let Some(code) = exit_code {
+                if *code != 0 {
+                    head_spans.push(Span::styled(
+                        format!("  {} exit {code}", chicken_view::tuning::FAILED_GLYPH),
+                        theme::failed(),
+                    ));
+                }
+            } else {
+                head_spans.push(Span::styled(
+                    format!("  {} signal", chicken_view::tuning::FAILED_GLYPH),
+                    theme::failed(),
+                ));
+            }
+            let bg = Style::new().bg(theme::paper());
+            let mut out: Vec<Line<'static>> = prefixed(
+                "! ",
+                "  ",
+                Style::new().fg(theme::shell()),
+                &head_spans,
+                width,
+            )
+            .into_iter()
+            .map(|l| l.style(bg))
+            .collect();
+            let raw_lines: Vec<&str> = output
+                .trim_end_matches('\n')
+                .lines()
+                .collect();
+            if raw_lines.is_empty() {
+                if !*running {
+                    out.push(Line::from(vec![
+                        Span::styled("  ⎿  ", dim()),
+                        Span::styled("(no output)", dim()),
+                    ]));
+                }
+            } else {
+                let limit = if cx.details { raw_lines.len() } else { 12 };
+                let shown = raw_lines.len().min(limit);
+                let body_room = width.saturating_sub(5).max(8);
+                for (i, line_str) in raw_lines[..shown].iter().enumerate() {
+                    let prefix = if i == 0 { "  ⎿  " } else { "     " };
+                    let mut spans = vec![Span::styled(prefix, dim())];
+                    spans.extend(super::wrap::truncate(
+                        vec![Span::styled(
+                            chicken_view::format::clean(line_str),
+                            muted(),
+                        )],
+                        body_room,
+                    ));
+                    out.push(Line::from(spans));
+                }
+                if raw_lines.len() > shown {
+                    let more = raw_lines.len() - shown;
+                    out.push(Line::from(vec![
+                        Span::styled("     ", dim()),
+                        Span::styled(format!("… +{more} more lines · ctrl+o"), dim()),
+                    ]));
+                }
+            }
+            out
+        }
         Block::Image(img) => {
-            laid.link = Some((
-                0,
-                4,
-                img.label.clone(),
-                format!("file://{}", img.link.display()),
-            ));
+            if let Some(resolved) = crate::links::resolve(
+                &img.link.display().to_string(),
+                cx.cwd,
+                crate::links::ssh_host(),
+            ) {
+                laid.links.push(LinkSpan {
+                    row: 0,
+                    col: 4,
+                    text: img.label.clone(),
+                    osc_url: resolved.osc_url,
+                    target: resolved.open_target,
+                    fg: Some(chip()),
+                    underlined: false,
+                });
+            }
             let img_expanded = expanded_images.contains(&img.path);
             let (lines, img_box) = image(img, width, gallery, img_expanded, cx.screen_height);
             if let Some(b) = img_box {
@@ -379,7 +506,7 @@ pub(super) fn inline_frame(
         }
         None => (cols, 1, false),
     };
-    let frame = images::framed_with(thumb.as_deref(), &note, cols, rows, indent, false);
+    let frame = images::framed(thumb.as_deref(), &note, cols, rows, indent);
     let img_box = ImageBox {
         label,
         path: path.to_path_buf(),

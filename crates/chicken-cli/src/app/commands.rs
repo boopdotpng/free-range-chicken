@@ -78,7 +78,7 @@ impl App {
     }
 
     /// `/loop [stop|cancel [id] | <interval> <prompt>]`: manage recurring wakeup loops.
-    pub(super) fn loop_command(&mut self, args: &str, running: bool) -> Next {
+    pub(super) fn loop_command(&mut self, args: &str) -> Next {
         let trimmed = args.trim();
         if trimmed.is_empty() {
             let loops = self.handle.list_loops();
@@ -122,7 +122,7 @@ impl App {
                 }
                 return Next::Stay;
             }
-            "list" => return self.loop_command("", running),
+            "list" => return self.loop_command(""),
             _ => {}
         }
 
@@ -136,30 +136,33 @@ impl App {
                 return Next::Stay;
             }
         };
-        let prompt = if rest.is_empty() {
-            "Check on progress and report any updates.".to_owned()
-        } else {
-            rest.to_owned()
-        };
-        let snap = self.handle.add_loop(interval, prompt.clone(), None);
+        if rest.is_empty() {
+            self.note(
+                "Usage: /loop <interval> <prompt> · e.g. /loop 5m check training run",
+                Tone::Muted,
+            );
+            return Next::Stay;
+        }
+        let prompt = rest.to_owned();
+        let snap = self.handle.add_loop(interval, prompt, None);
         let every = chicken_core::loops::format_interval(snap.interval_secs);
         self.show_toast(format!("↻ Loop {} armed · every {every}", snap.id));
-        // If the user gave a prompt and the thread is idle, run the first check right away too.
-        if !rest.is_empty() && !running {
-            return Next::Send(prompt);
-        }
         Next::Stay
     }
 
-    /// `/resume` opens a bottom-anchored thread picker for this directory.
+    /// `/resume` opens a bottom-anchored thread picker for this folder (Ctrl+A shows all folders).
     pub(super) fn resume_command(&mut self) {
-        match chicken_core::session::recent_threads(&self.home, &self.cwd) {
+        match chicken_core::session::all_threads(&self.home) {
             Ok(threads) if threads.is_empty() => {
-                self.note("No saved threads in this directory yet", Tone::Muted);
+                self.note("No saved threads yet", Tone::Muted);
             }
             Ok(threads) => {
                 let current = self.handle.session_id();
-                self.set_overlay(Some(Box::new(ResumeOverlay::new(threads, current))));
+                self.set_overlay(Some(Box::new(ResumeOverlay::new(
+                    threads,
+                    self.cwd.clone(),
+                    current,
+                ))));
             }
             Err(e) => self.note(format!("! Resume: {e:#}"), Tone::Error),
         }
@@ -240,12 +243,13 @@ impl App {
             }
             "/new" | "/resume" if self.background_task_count() > 0 => {
                 let action = if name == "/new" { "starting a new thread" } else { "switching threads" };
-                self.note(format!("↳ Background tasks are running · /kill first before {action}"), Tone::Muted);
+                let msg = self.background_block_hint(action);
+                self.note(msg, Tone::Muted);
             }
             "/new" => return Next::NewThread,
             "/compact" => return Next::Compact,
             "/resume" => self.resume_command(),
-            "/loop" => return self.loop_command(args, running),
+            "/loop" => return self.loop_command(args),
             "/stats" => self.set_overlay(Some(Box::new(StatsPanel))),
             "/usage" => self.usage_command(),
             "/theme" => self.theme_command(args),
@@ -253,7 +257,11 @@ impl App {
             "/voice" => self.toggle_recording(),
             "/agents" => return self.agent_action(Action::FocusDock),
             "/quit" | "/exit" => return self.request_quit(),
+            "/kill" if !args.trim().is_empty() => {
+                self.note("Usage: /kill · stops all running background shell commands", Tone::Muted);
+            }
             "/kill" if running => self.stop_jobs(),
+            "/kill" => return Next::KillJobs,
             _ => return Next::Send(raw.to_owned()),
         }
         Next::Stay
@@ -261,6 +269,10 @@ impl App {
 
     // The engine may be busy with a turn; the jobs table isn't.
     pub(super) fn stop_jobs(&mut self) {
+        if self.root_session.jobs.is_empty() {
+            self.note("No background commands running", Tone::Muted);
+            return;
+        }
         let handle = self.handle.clone();
         tokio::spawn(async move { handle.kill_background_jobs().await });
         self.note("Stopping background commands", Tone::Accent);

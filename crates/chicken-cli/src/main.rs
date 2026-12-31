@@ -4,8 +4,11 @@ mod app;
 mod audio;
 mod bridge;
 mod demo;
+#[cfg(test)]
+#[allow(dead_code)]
 mod diff;
 mod images;
+mod links;
 mod mascot;
 mod settings;
 mod term;
@@ -45,8 +48,8 @@ struct Cli {
     /// Skip project MCP discovery.
     #[arg(long, global = true)]
     no_mcp: bool,
-    /// Continue a previous conversation (not its JavaScript variables).
-    #[arg(long)]
+    /// Continue a previous conversation. Omit ID (`chicken -r`) to open the thread picker.
+    #[arg(short = 'r', long, num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
     /// Run an offline scripted turn through the real engine and QuickJS.
     #[arg(long, conflicts_with_all = ["prompt", "resume"])]
@@ -92,45 +95,61 @@ enum Command {
 }
 
 /// `--demo` with `CHICKEN_DEMO_AGENTS` set: a background subagent that messages its parent,
-/// works through a long silence and reports. One shared queue serves both threads, so the
-/// order below is the order the requests arrive in (the message reaches the parent mid-turn,
-/// so it takes no turn of its own).
-fn demo_with_agent() -> Vec<Vec<chicken_core::testing::Step>> {
+/// works through a long silence, and sends its findings via `message("parent", ...)`.
+fn demo_with_agent() -> Vec<(&'static str, Vec<chicken_core::testing::Step>)> {
     use chicken_core::testing::Step::Sleep;
     use serde_json::json;
     vec![
-        // Main, turn 1.
-        vec![
-            text("Starting a subagent on the crates while I check the toolchain."),
-            call(
-                "agent",
-                json!({ "prompt": "Survey the crates and report what each one is for", "background": true, "fork": false }),
-            ),
-            call("bash", json!({ "command": "sleep 2 && cargo --version" })),
-        ],
-        // agent-1, turn 1: a message to the parent, then a long silence.
-        vec![
-            text("Surveying the crates."),
-            call("read", json!({ "path": "Cargo.toml" })),
-            call("message", json!({ "to": "parent", "text": "Five crates. Reading each manifest next." })),
-            Sleep(9000),
-            call("read", json!({ "path": "crates/chicken-view/Cargo.toml" })),
-            call("bash", json!({ "command": "ls crates" })),
-        ],
-        // Main, turn 1 continued.
-        vec![text("Toolchain is fine. Waiting on agent-1.")],
-        // agent-1, turn 1 continued: its report.
-        vec![
-            Sleep(1500),
-            text("chicken-core runs the engine, chicken-view reduces events for frontends, chicken-cli is the terminal app, chicken-mcp talks to MCP servers."),
-        ],
-        // Main, woken by the report.
-        vec![text("agent-1 reported the crate layout.")],
-        // agent-1, woken by whatever the user sends it.
-        vec![call("read", json!({ "path": "README.md" }))],
-        vec![Sleep(3000), text("Done. The README matches the crates.")],
-        // Main, woken by that report.
-        vec![text("agent-1 checked the README too.")],
+        // agent-1 turns (routed by its prompt so concurrent turns never race).
+        (
+            "Survey the crates",
+            vec![
+                text("Surveying the crates."),
+                call("read", json!({ "path": "Cargo.toml" })),
+                call("message", json!({ "to": "parent", "text": "Five crates. Reading each manifest next." })),
+                Sleep(9000),
+                call("read", json!({ "path": "crates/chicken-view/Cargo.toml" })),
+                call("bash", json!({ "command": "ls crates" })),
+            ],
+        ),
+        (
+            "Survey the crates",
+            vec![
+                Sleep(1500),
+                call(
+                    "message",
+                    json!({
+                        "to": "parent",
+                        "text": "chicken-core runs the engine, chicken-view reduces events for frontends, chicken-cli is the terminal app, chicken-mcp talks to MCP servers."
+                    }),
+                ),
+            ],
+        ),
+        ("Survey the crates", vec![text("Sent crate summary to parent.")]),
+        ("Survey the crates", vec![call("read", json!({ "path": "README.md" }))]),
+        (
+            "Survey the crates",
+            vec![
+                Sleep(3000),
+                call("message", json!({ "to": "parent", "text": "Done. The README matches the crates." })),
+            ],
+        ),
+        ("Survey the crates", vec![text("Sent README check to parent.")]),
+        // Main thread turns.
+        (
+            "",
+            vec![
+                text("Starting a subagent on the crates while I check the toolchain."),
+                call(
+                    "agent",
+                    json!({ "prompt": "Survey the crates and report what each one is for", "background": true, "fork": false }),
+                ),
+                call("bash", json!({ "command": "sleep 2 && cargo --version" })),
+            ],
+        ),
+        ("", vec![text("Toolchain is fine. Waiting on agent-1.")]),
+        ("", vec![text("agent-1 reported the crate layout.")]),
+        ("", vec![text("agent-1 checked the README too.")]),
     ]
 }
 
@@ -177,12 +196,49 @@ async fn starting_model(
     Ok((catalog, model, effort))
 }
 
+fn shell_quote_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b'@' | b':')
+        })
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// If `id` belongs to a different folder than `current_cwd`, copy `cd <dir> && chicken resume <id>`
+/// to the clipboard, print it to the terminal, and return `true` so the caller exits cleanly.
+fn handoff_other_folder(home: &std::path::Path, current_cwd: &std::path::Path, id: &str) -> bool {
+    let Some(dir) = chicken_core::session::thread_cwd(home, id) else {
+        return false;
+    };
+    let same = match (std::fs::canonicalize(&dir), std::fs::canonicalize(current_cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => dir == current_cwd,
+    };
+    if same {
+        return false;
+    }
+    let cmd = format!("cd {} && chicken resume {id}", shell_quote_path(&dir));
+    if term::copy_to_clipboard(&cmd).is_ok() {
+        eprintln!("Copied to clipboard:\n  {cmd}");
+    } else {
+        eprintln!("Run from that folder:\n  {cmd}");
+    }
+    true
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let mut cli = Cli::parse();
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .build()?;
+    let mut picked_resume = false;
     match cli.command.take() {
         Some(Command::Resume { id, last }) => {
             ensure!(
@@ -191,7 +247,7 @@ async fn main() -> Result<ExitCode> {
             );
             cli.resume = if let Some(id) = id {
                 Some(id)
-            } else {
+            } else if last {
                 let threads = chicken_core::session::recent_threads(
                     &auth::chicken_home(),
                     &std::env::current_dir()?,
@@ -200,18 +256,23 @@ async fn main() -> Result<ExitCode> {
                     eprintln!("No threads here yet. Run chicken to start one.");
                     return Ok(ExitCode::SUCCESS);
                 };
-                if last {
-                    Some(first.id.clone())
-                } else {
-                    ensure!(
-                        io::stdin().is_terminal() && io::stdout().is_terminal(),
-                        "use chicken resume --last or supply a thread ID when piping"
-                    );
-                    let Some(id) = ui::picker::pick_thread(&threads).await? else {
-                        return Ok(ExitCode::SUCCESS);
-                    };
-                    Some(id)
+                Some(first.id.clone())
+            } else {
+                ensure!(
+                    io::stdin().is_terminal() && io::stdout().is_terminal(),
+                    "use chicken resume --last or supply a thread ID when piping"
+                );
+                let threads = chicken_core::session::all_threads(&auth::chicken_home())?;
+                if threads.is_empty() {
+                    eprintln!("No threads yet. Run chicken to start one.");
+                    return Ok(ExitCode::SUCCESS);
                 }
+                let cwd = std::env::current_dir()?;
+                let Some(id) = ui::picker::pick_thread(&threads, cwd).await? else {
+                    return Ok(ExitCode::SUCCESS);
+                };
+                picked_resume = true;
+                Some(id)
             };
         }
         Some(Command::Login { device }) => {
@@ -240,7 +301,26 @@ async fn main() -> Result<ExitCode> {
             audio::serve_mic(&bind)?;
             return Ok(ExitCode::SUCCESS);
         }
-        None => {}
+        None => {
+            // `chicken -r` / `chicken --resume` without an ID opens the interactive thread picker.
+            if cli.resume.as_deref() == Some("") {
+                ensure!(
+                    io::stdin().is_terminal() && io::stdout().is_terminal(),
+                    "pass a thread ID or use chicken resume --last when piping"
+                );
+                let threads = chicken_core::session::all_threads(&auth::chicken_home())?;
+                if threads.is_empty() {
+                    eprintln!("No threads yet. Run chicken to start one.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let cwd = std::env::current_dir()?;
+                let Some(id) = ui::picker::pick_thread(&threads, cwd).await? else {
+                    return Ok(ExitCode::SUCCESS);
+                };
+                picked_resume = true;
+                cli.resume = Some(id);
+            }
+        }
     }
 
     // In a terminal the demo opens the fullscreen chat; piped, it runs one scripted turn.
@@ -257,7 +337,7 @@ async fn main() -> Result<ExitCode> {
     );
     let demo_workspace;
     let model: Arc<dyn ModelClient> = if cli.demo && std::env::var_os("CHICKEN_DEMO_AGENTS").is_some() {
-        Arc::new(ScriptedModel::with_token_delay(demo_with_agent(), Duration::from_millis(40)))
+        Arc::new(ScriptedModel::routed_with_token_delay(demo_with_agent(), Duration::from_millis(40)))
     } else if cli.demo {
         demo_workspace = demo::workspace()?;
         std::env::set_current_dir(demo_workspace.path().join("coop"))?;
@@ -268,6 +348,12 @@ async fn main() -> Result<ExitCode> {
     };
     let home = auth::chicken_home();
     let cwd = std::env::current_dir()?;
+    if picked_resume
+        && let Some(id) = &cli.resume
+        && handoff_other_folder(&home, &cwd, id)
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
     let fence = FenceMode::from_env_or_flag(cli.yolo);
     let interactive = prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let trust_workspace = if cli.demo {
@@ -276,7 +362,7 @@ async fn main() -> Result<ExitCode> {
         check_workspace_trust(&cwd, &home, interactive, fence.is_yolo())?
     };
     let (catalog, model_info, effort) = starting_model(&cli, &http, &home).await?;
-    let options = |cwd, model_info, effort, fence, resume_session| {
+    let options = |cwd, model_info, effort, fence, trust_workspace, resume_session| {
         let mut opts = EngineOptions::new(cwd, model.clone());
         opts.http = http.clone();
         opts.effort = effort;
@@ -287,7 +373,14 @@ async fn main() -> Result<ExitCode> {
         opts.resume_session = resume_session;
         opts
     };
-    let opts = options(cwd, model_info.clone(), effort, fence, cli.resume.clone());
+    let opts = options(
+        cwd,
+        model_info.clone(),
+        effort,
+        fence,
+        trust_workspace,
+        cli.resume.clone(),
+    );
     let (mut engine, handle, mut events) = Engine::new(opts).await?;
     let Some(prompt) = prompt else {
         ensure!(
@@ -325,17 +418,43 @@ async fn main() -> Result<ExitCode> {
                 app::Exit::NewThread => None,
                 app::Exit::OpenThread(thread) => Some(thread),
             };
-            if empty_new {
-                let dir = engine.session_dir().await;
-                drop(engine);
+            let remove_dir = if empty_new {
+                Some(engine.session_dir().await)
+            } else {
+                None
+            };
+            // Release this thread's writer lock before opening/resuming another thread (e.g.
+            // switching from a child thread back to its parent, which re-attaches the child).
+            drop(engine);
+            if let Some(dir) = remove_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
             if is_quit {
                 return Ok(ExitCode::SUCCESS);
             }
             is_resumed = resume_session.is_some();
+            let next_cwd = std::env::current_dir()?;
+            if let Some(id) = &resume_session
+                && handoff_other_folder(&home, &next_cwd, id)
+            {
+                return Ok(ExitCode::SUCCESS);
+            }
             let fence = if yolo_now { FenceMode::Yolo } else { FenceMode::Standard };
-            let opts = options(std::env::current_dir()?, model_now, effort_now, fence, resume_session);
+            // Re-evaluate workspace trust on every `/new` or `/resume` so project config written
+            // during the previous session (e.g. `.mcp.json` or `AGENTS.md`) is never auto-trusted.
+            let next_trust = if cli.demo {
+                true
+            } else {
+                check_workspace_trust(&next_cwd, &home, interactive, fence.is_yolo())?
+            };
+            let opts = options(
+                next_cwd,
+                model_now,
+                effort_now,
+                fence,
+                next_trust,
+                resume_session,
+            );
             (engine, handle, events) = Engine::new(opts).await?;
         }
     };
@@ -495,11 +614,7 @@ async fn next_one_shot_wakeup(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = tokio::signal::ctrl_c() => {
                 handle.kill_background_jobs().await;
-                for id in handle.agents() {
-                    if handle.agent_running(&id) {
-                        handle.close_agent(&id);
-                    }
-                }
+                handle.detach_agents();
                 return OneShotWake::Cancelled;
             }
         }
@@ -594,7 +709,6 @@ fn activity(event: AgentEvent, verbose: bool) -> Option<String> {
             "  {}",
             chicken_view::session::job_row(&command, exit_code, duration_ms)
         ),
-        HandoffTriggered { .. } => "  Continued in a fresh thread".into(),
         CompactionStarted { background: false } => "· Compacting context…".into(),
         Compacted {
             tokens_before,

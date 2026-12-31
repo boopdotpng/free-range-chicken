@@ -15,6 +15,16 @@ use unicode_width::UnicodeWidthStr;
 const MD_THUMB_COLS: u16 = 40;
 const MD_THUMB_ROWS: u16 = 9;
 
+/// A rendered link segment within a Markdown block (coordinates relative to block row 0, col 0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdLink {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub url: String,
+    pub fg: Option<Color>,
+}
+
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     render_inner(text, width, None, None, 24).0
 }
@@ -25,7 +35,7 @@ pub fn render_with_images(
     gallery: &Gallery,
     expanded_images: &std::collections::HashSet<PathBuf>,
     screen_height: u16,
-) -> (Vec<Line<'static>>, Vec<ImageBox>) {
+) -> (Vec<Line<'static>>, Vec<ImageBox>, Vec<MdLink>) {
     render_inner(text, width, Some(gallery), Some(expanded_images), screen_height)
 }
 
@@ -93,7 +103,7 @@ fn render_inner(
     gallery: Option<&Gallery>,
     expanded_images: Option<&std::collections::HashSet<PathBuf>>,
     screen_height: u16,
-) -> (Vec<Line<'static>>, Vec<ImageBox>) {
+) -> (Vec<Line<'static>>, Vec<ImageBox>, Vec<MdLink>) {
     let mut md = Md {
         width: width.max(8),
         gallery,
@@ -106,7 +116,7 @@ fn render_inner(
         md.event(event);
     }
     md.flush();
-    (md.out, md.images)
+    (md.out, md.images, md.links)
 }
 
 #[derive(Default)]
@@ -117,6 +127,9 @@ struct Md<'a> {
     screen_height: u16,
     out: Vec<Line<'static>>,
     images: Vec<ImageBox>,
+    links: Vec<MdLink>,
+    /// Links `(non_ws_chars, dest_url)` queued during the current paragraph/item before `flush()`.
+    pending_links: Vec<(String, String)>,
     spans: Vec<Span<'static>>,
     styles: Vec<Style>,
     /// Open lists: the next number for ordered ones.
@@ -316,6 +329,10 @@ impl<'a> Md<'a> {
                         None => &self.spans[start.min(self.spans.len())..],
                     };
                     let shown: String = slice.iter().map(|s| s.content.as_ref()).collect();
+                    let key: String = shown.chars().filter(|c| !c.is_whitespace()).collect();
+                    if self.table.is_none() && !url.is_empty() && !key.is_empty() {
+                        self.pending_links.push((key, url.clone()));
+                    }
                     let bare = url.trim_start_matches("mailto:");
                     if !url.is_empty() && shown != url && shown != bare {
                         self.text(&format!(" ({url})"), Style::new().fg(dim()));
@@ -438,13 +455,57 @@ impl<'a> Md<'a> {
     /// Emit the pending inline spans as wrapped rows.
     fn flush(&mut self) {
         if self.spans.is_empty() {
+            self.pending_links.clear();
             return;
         }
         let spans = std::mem::take(&mut self.spans);
+        let pending = std::mem::take(&mut self.pending_links);
         let (first, rest) = self.prefixes();
         let avail = self.width.saturating_sub(wrap::width(&first)).max(4);
+        let mut link_idx = 0usize;
+        let mut matched_chars = 0usize;
         for (i, row) in wrap(&spans, avail).into_iter().enumerate() {
             let mut line = if i == 0 { first.clone() } else { rest.clone() };
+            let prefix_w = wrap::width(&line);
+            let row_idx = self.out.len();
+            if !pending.is_empty() {
+                let mut col = prefix_w;
+                for sp in &row {
+                    let text = sp.content.as_ref();
+                    let w = text.width();
+                    if link_idx < pending.len()
+                        && sp.style.add_modifier.contains(Modifier::UNDERLINED)
+                    {
+                        let non_ws: usize = text.chars().filter(|c| !c.is_whitespace()).count();
+                        if non_ws > 0 {
+                            let url = pending[link_idx].1.clone();
+                            // Merge contiguous underlined segments on the same row for the same URL.
+                            if let Some(prev) = self.links.last_mut()
+                                && prev.row == row_idx
+                                && prev.url == url
+                                && prev.col + prev.text.width() == col
+                                && prev.fg == sp.style.fg
+                            {
+                                prev.text.push_str(text);
+                            } else {
+                                self.links.push(MdLink {
+                                    row: row_idx,
+                                    col,
+                                    text: text.to_owned(),
+                                    url,
+                                    fg: sp.style.fg,
+                                });
+                            }
+                            matched_chars += non_ws;
+                            if matched_chars >= pending[link_idx].0.chars().count() {
+                                link_idx += 1;
+                                matched_chars = 0;
+                            }
+                        }
+                    }
+                    col += w;
+                }
+            }
             line.extend(row);
             self.out.push(Line::from(line));
         }
