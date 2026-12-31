@@ -87,7 +87,7 @@ pub fn script() -> Vec<Vec<Step>> {
         vec![
             Sleep(900),
             text(
-                "Thirteen eggs now get two cartons, and all five tests pass.\n\n- **The bug:** `cartons` rounded down, so any part-filled carton vanished.\n- **The other half:** `report` did its own division. It now calls `cartons`, so the two can't drift apart again.\n\n| eggs | before | now |\n|---|---|---|\n| 12 | 1 | 1 |\n| 13 | 1 | 2 |\n| 0 | 0 | 0 |\n\nNo other file divides by twelve.",
+                "Thirteen eggs now get two cartons, and all five tests pass.\n\n- **The bug:** `cartons` rounded down, so any part-filled carton vanished.\n- **The other half:** `report` did its own division. It now calls `cartons`, so the two can't drift apart again.\n\n\\[ \\text{cartons} = \\left\\lceil \\frac{\\text{eggs}}{12} \\right\\rceil = \\left\\lfloor \\frac{\\text{eggs} + 11}{12} \\right\\rfloor \\]\n\n| eggs | before | now |\n|---|---|---|\n| 12 | 1 | 1 |\n| 13 | 1 | 2 |\n| 0 | 0 | 0 |\n\nAny $n \\ge 0$ works: for $n = 12k + r$ with $0 < r \\le 12$, that is $k + 1$ cartons. No other file divides by twelve.",
             ),
         ],
     ]

@@ -9,6 +9,7 @@ mod demo;
 mod diff;
 mod images;
 mod links;
+mod math;
 mod mascot;
 mod settings;
 mod term;

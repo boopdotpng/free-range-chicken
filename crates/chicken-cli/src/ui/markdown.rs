@@ -5,6 +5,7 @@ use super::highlight;
 use super::theme::{code, dim, link, muted, row_rule, rule};
 use super::wrap::{self, wrap};
 use crate::images::Gallery;
+use crate::math::{self, Extracted, Piece};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -42,6 +43,7 @@ pub fn render_with_images(
 /// Auto-close trailing unclosed `**bold**` or `` `code` `` spans for live streaming blocks so
 /// slow token streams glide smoothly without flashing raw markdown punctuation.
 pub fn close_open_spans(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = math::hide_open(text);
     let mut in_fence = false;
     for line in text.lines() {
         let t = line.trim_start();
@@ -104,15 +106,17 @@ fn render_inner(
     expanded_images: Option<&std::collections::HashSet<PathBuf>>,
     screen_height: u16,
 ) -> (Vec<Line<'static>>, Vec<ImageBox>, Vec<MdLink>) {
+    let (text, formulas) = Extracted::take(text);
     let mut md = Md {
         width: width.max(8),
+        formulas,
         gallery,
         expanded_images,
         screen_height,
         ..Md::default()
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(text, opts) {
+    for event in Parser::new_ext(&text, opts) {
         md.event(event);
     }
     md.flush();
@@ -125,6 +129,7 @@ struct Md<'a> {
     gallery: Option<&'a Gallery>,
     expanded_images: Option<&'a std::collections::HashSet<PathBuf>>,
     screen_height: u16,
+    formulas: Extracted,
     out: Vec<Line<'static>>,
     images: Vec<ImageBox>,
     links: Vec<MdLink>,
@@ -174,6 +179,61 @@ impl<'a> Md<'a> {
         }
     }
 
+    fn prose(&mut self, text: &str) {
+        if self.image.is_some() || self.link.is_some() {
+            let text = self.formulas.restore(text).into_owned();
+            return self.text(&text, self.style());
+        }
+        let formulas = std::mem::take(&mut self.formulas);
+        for piece in formulas.pieces(text) {
+            match piece {
+                Piece::Text(t) if self.spans.is_empty() && t.trim().is_empty() => {}
+                Piece::Text(t) => self.text(t, self.style()),
+                Piece::Math(src) if self.table.is_none() => self.emit_math(src),
+                Piece::Math(src) => self.inline_math(src, src),
+                Piece::Inline(src, raw) => self.inline_math(src, raw),
+            }
+        }
+        self.formulas = formulas;
+    }
+
+    /// A formula in a line of text: typeset, or as it was written.
+    fn inline_math(&mut self, src: &str, raw: &str) {
+        match math::inline_tiles(src, self.width) {
+            // Only the color: a bold or underlined tile means nothing.
+            Some(tiles) => {
+                let style = Style::new().fg(self.style().fg.unwrap_or(Color::Reset));
+                self.text(&tiles, style);
+            }
+            None => self.text(raw, self.style().fg(code())),
+        }
+    }
+
+    /// A formula on rows of its own: typeset and centered, or its source.
+    fn emit_math(&mut self, src: &str) {
+        self.flush();
+        if self.marker.is_none() {
+            self.gap();
+        }
+        let (first, rest) = self.prefixes();
+        let avail = self.width.saturating_sub(wrap::width(&rest)).max(4);
+        let rows: Vec<Vec<Span<'static>>> = match math::tiles(src, avail) {
+            Some(rows) => {
+                let pad = avail.saturating_sub(rows[0].width()) / 2;
+                let style = Style::new().fg(self.style().fg.unwrap_or(Color::Reset));
+                rows.into_iter()
+                    .map(|row| vec![Span::raw(" ".repeat(pad)), Span::styled(row, style)])
+                    .collect()
+            }
+            None => wrap(&[Span::styled(src.to_owned(), self.style().fg(code()))], avail),
+        };
+        for (i, row) in rows.into_iter().enumerate() {
+            let mut line = if i == 0 { first.clone() } else { rest.clone() };
+            line.extend(row);
+            self.out.push(Line::from(line));
+        }
+    }
+
     /// One blank line before a top-level block (lists stay compact inside). Nested blocks
     /// (a quote's first paragraph) ask too, so it never doubles.
     fn gap(&mut self) {
@@ -186,7 +246,7 @@ impl<'a> Md<'a> {
     fn event(&mut self, event: Event) {
         if let Some((_, code)) = &mut self.code {
             match event {
-                Event::Text(t) => code.push_str(&t),
+                Event::Text(t) => code.push_str(&self.formulas.restore(&t)),
                 Event::End(TagEnd::CodeBlock) => self.end_code(),
                 _ => {}
             }
@@ -195,8 +255,13 @@ impl<'a> Md<'a> {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(t) => self.text(&t, self.style()),
-            Event::Code(t) => self.text(&t, self.style().fg(code())),
+            Event::Text(t) => self.prose(&t),
+            Event::Code(t) => {
+                let t = self.formulas.restore(&t).into_owned();
+                self.text(&t, self.style().fg(code()));
+            }
+            // Nothing to separate right after a formula, and a lone space would be a blank row.
+            Event::SoftBreak if self.spans.is_empty() && self.table.is_none() => {}
             Event::SoftBreak => self.text(" ", self.style()),
             Event::HardBreak => self.text("\n", self.style()),
             Event::Rule => {
@@ -810,6 +875,20 @@ mod tests {
             .collect();
         assert_eq!(rules[0], Some(rule()));
         assert!(rules[1..].iter().all(|c| *c == Some(row_rule())));
+    }
+
+    #[test]
+    fn display_math_gets_its_own_rows() {
+        // Without a terminal that draws it, the source survives Markdown intact.
+        let text = "Given\n\\[\na_1 * b_1\n- c\n\\]\nwhere *a* is.\n\n- item\n  $$x_1$$\n\n`\\[x\\]`";
+        assert_eq!(
+            plain(&render(text, 80)),
+            ["Given", "", "a_1 * b_1 - c", "where a is.", "", "• item", "  x_1", "", "\\[x\\]"]
+        );
+        assert_eq!(close_open_spans("So:\n\n\\[ \\frac{**a"), "So:");
+        // Inline math keeps its delimiters, and its `*`, `_` and `|`.
+        assert_eq!(plain(&render("If $a_1*b_1*c$ or \\(d\\), $5.", 80)), ["If $a_1*b_1*c$ or \\(d\\), $5."]);
+        assert!(plain(&render("|a|\n|-|\n|$|x|$|", 80)).iter().any(|l| l.contains("$|x|$")));
     }
 
     #[test]

@@ -29,6 +29,10 @@ futures-util.workspace = true
 image.workspace = true
 libc = "0.2"
 ratatui.workspace = true
+# Pinned to what Ghostty typesets with, so sizes agree.
+ratex-layout = "=0.1.16"
+ratex-parser = "=0.1.16"
+ratex-types = "=0.1.16"
 reqwest.workspace = true
 serde_json.workspace = true
 similar = "2.7"

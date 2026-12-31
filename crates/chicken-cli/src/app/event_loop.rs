@@ -225,6 +225,7 @@ pub async fn chat(
     let mouse = std::env::var_os("CHICKEN_NO_MOUSE").is_none();
     let (term, _restore) = Term::enter(mouse)?;
     let (initial_light, auto_follow_os) = term.detect_light_mode();
+    term.detect_math();
     crate::ui::theme::set_light(initial_light);
     let follow_os_theme = Arc::new(std::sync::atomic::AtomicBool::new(auto_follow_os));
     let (tx, mut theme_rx) = mpsc::unbounded_channel();

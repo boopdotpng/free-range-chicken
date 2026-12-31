@@ -96,6 +96,8 @@ pub struct Term {
     kitty_uploaded: Vec<(u32, PathBuf)>,
     /// True when an iTerm2/WezTerm protocol image upload was deferred while actively scrolling.
     deferred_iterm: bool,
+    /// Formulas the terminal knows.
+    math: crate::math::Registered,
     last_title: String,
     last_progress: Progress,
     last_progress_sent: std::time::Instant,
@@ -186,6 +188,7 @@ impl Term {
                 placed: Vec::new(),
                 kitty_uploaded: Vec::new(),
                 deferred_iterm: false,
+                math: Default::default(),
                 last_title: String::new(),
                 last_progress: Progress::Hidden,
                 last_progress_sent: std::time::Instant::now(),
@@ -216,6 +219,19 @@ impl Term {
             (None, Some(os_light)) => (os_light, true),
             (None, None) => (false, false),
         }
+    }
+
+    /// Find out whether the terminal typesets math. Same calling rules as `detect_light_mode`.
+    pub fn detect_math(&self) {
+        let on = match std::env::var("CHICKEN_MATH").as_deref() {
+            Ok("off") => false,
+            Ok("on") => true,
+            // Anything that can draw it also has Kitty graphics, and detecting those already
+            // rules out multiplexers.
+            _ => self.graphics == Graphics::Kitty && query_terminal_math(),
+        };
+        note_cell_size();
+        crate::math::set_enabled(on);
     }
 
     pub fn graphics(&self) -> Graphics {
@@ -282,6 +298,7 @@ impl Term {
         let area = Rect::new(0, 0, cols, rows);
         let resized = area != self.curr_buf.area;
         if resized {
+            note_cell_size();
             self.prev_buf = Buffer::empty(area);
             self.curr_buf = Buffer::empty(area);
         } else {
@@ -310,6 +327,9 @@ impl Term {
         }
 
         let mut want: Vec<_> = placements.into_iter().map(|p| (p, area)).collect();
+
+        let formulas = self.math.sync(&self.curr_buf);
+        self.frame_buf.push_str(&formulas);
 
         // Hardware scroll-region optimization (`DECSTBM` + `IL`/`DL`): shift unchanged transcript
         // rows on the terminal and in `prev_buf`, then let `diff_iter` paint only newly exposed
@@ -515,6 +535,7 @@ impl Term {
         let had_images = !self.placed.is_empty() || !self.kitty_uploaded.is_empty();
         self.placed.clear();
         self.kitty_uploaded.clear();
+        self.math.clear();
         self.deferred_iterm = false;
         self.last_progress = Progress::Hidden;
         leave_screen(had_images.then_some(self.graphics), false)?;
@@ -702,6 +723,45 @@ fn query_terminal_light_mode() -> Option<bool> {
 }
 
 #[cfg(unix)]
+fn query_terminal_math() -> bool {
+    use std::time::{Duration, Instant};
+
+    let mut out = io::stdout();
+    if out.write_all(crate::math::PROBE.as_bytes()).is_err() || out.flush().is_err() {
+        return false;
+    }
+    // Every terminal answers, so this only runs out when the connection is very slow.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        if let Some(supported) = crate::math::parse_probe(&buf) {
+            return supported;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || !poll_stdin_into(&mut buf, rem.as_millis() as libc::c_int) {
+            return false;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn query_terminal_math() -> bool {
+    false
+}
+
+fn note_cell_size() {
+    if let Ok(s) = crossterm::terminal::window_size()
+        && s.columns > 0
+        && s.rows > 0
+    {
+        crate::math::set_cell_size(
+            s.width as f64 / s.columns as f64,
+            s.height as f64 / s.rows as f64,
+        );
+    }
+}
+
+#[cfg(unix)]
 fn both_theme_replies(bytes: &[u8]) -> bool {
     let s = String::from_utf8_lossy(bytes);
     (s.contains("\x1b[?997;1n") || s.contains("\x1b[?997;2n"))
@@ -799,12 +859,20 @@ pub fn extract_selection_from_buffer(
     b: (u16, u16),
 ) -> String {
     let mut text = String::new();
+    let mut math = crate::math::Unrender::default();
     for row in selection_rows(buf.area, a, b) {
         let start = text.len();
+        let mut tiles = false;
         for col in row.x..row.right() {
-            text.push_str(buf[(col, row.y)].symbol());
+            let symbol = buf[(col, row.y)].symbol();
+            tiles |= crate::math::Unrender::is_tile(symbol);
+            text.push_str(&math.cell(symbol));
         }
         text.truncate(start + text[start..].trim_end().len());
+        if tiles && text.len() == start {
+            // Only the rest of a formula that is already copied.
+            continue;
+        }
         if !text.is_empty() {
             text.push('\n');
         }
