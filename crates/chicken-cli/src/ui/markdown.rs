@@ -43,7 +43,13 @@ pub fn render_with_images(
 /// Auto-close trailing unclosed `**bold**` or `` `code` `` spans for live streaming blocks so
 /// slow token streams glide smoothly without flashing raw markdown punctuation.
 pub fn close_open_spans(text: &str) -> std::borrow::Cow<'_, str> {
-    let text = math::hide_open(text);
+    match math::close_open(text) {
+        std::borrow::Cow::Borrowed(text) => close_markup(text),
+        std::borrow::Cow::Owned(text) => close_markup(&text).into_owned().into(),
+    }
+}
+
+fn close_markup(text: &str) -> std::borrow::Cow<'_, str> {
     let mut in_fence = false;
     for line in text.lines() {
         let t = line.trim_start();
@@ -204,6 +210,10 @@ impl<'a> Md<'a> {
             Some(tiles) => {
                 let style = Style::new().fg(self.style().fg.unwrap_or(Color::Reset));
                 self.text(&tiles, style);
+            }
+            // Too tall for the line: give it rows of its own.
+            None if self.table.is_none() && math::tiles(src, self.width).is_some() => {
+                self.emit_math(src);
             }
             None => self.text(raw, self.style().fg(code())),
         }
@@ -885,7 +895,7 @@ mod tests {
             plain(&render(text, 80)),
             ["Given", "", "a_1 * b_1 - c", "where a is.", "", "• item", "  x_1", "", "\\[x\\]"]
         );
-        assert_eq!(close_open_spans("So:\n\n\\[ \\frac{**a"), "So:");
+        assert_eq!(close_open_spans("So:\n\n\\[ \\frac{a"), "So:\n\n\\[\\frac{a\\]");
         // Inline math keeps its delimiters, and its `*`, `_` and `|`.
         assert_eq!(plain(&render("If $a_1*b_1*c$ or \\(d\\), $5.", 80)), ["If $a_1*b_1*c$ or \\(d\\), $5."]);
         assert!(plain(&render("|a|\n|-|\n|$|x|$|", 80)).iter().any(|l| l.contains("$|x|$")));

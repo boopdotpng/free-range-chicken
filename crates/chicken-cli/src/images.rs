@@ -7,6 +7,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chicken_core::broker::image_mime_for_path;
 use chicken_view::draft::{Chip, Composer};
 use image::{RgbaImage, imageops::FilterType};
+use crate::ui::Placement;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
@@ -36,6 +38,8 @@ pub struct Thumb {
     pub height: u32,
     pub protocol_png_b64: String,
     pub protocol_png_len: usize,
+    /// Pixel height of that PNG, which may be smaller than the original.
+    pub protocol_png_height: u32,
 }
 
 pub fn load(path: &Path, data_base64: Option<&str>) -> Result<Thumb> {
@@ -52,10 +56,10 @@ pub fn load(path: &Path, data_base64: Option<&str>) -> Result<Thumb> {
 
     // Pre-encode protocol PNG once off the UI thread. Reuse original PNG bytes directly when
     // already reasonably sized; otherwise downscale and encode with fast PNG compression.
-    let (protocol_png_b64, protocol_png_len) =
+    let (protocol_png_b64, protocol_png_len, protocol_png_height) =
         if is_png && bytes.len() <= RAW_PNG_PASSTHROUGH_BYTES && width.max(height) <= 2400 {
             let len = bytes.len();
-            (BASE64.encode(&bytes), len)
+            (BASE64.encode(&bytes), len, height)
         } else {
             let rgba = if width.max(height) > PROTOCOL_MAX_PX {
                 decoded
@@ -78,7 +82,7 @@ pub fn load(path: &Path, data_base64: Option<&str>) -> Result<Thumb> {
                 image::ExtendedColorType::Rgba8,
             )?;
             let len = png.len();
-            (BASE64.encode(&png), len)
+            (BASE64.encode(&png), len, rgba.height())
         };
 
     let small = if width.max(height) > HALFBLOCK_MAX_PX {
@@ -92,6 +96,7 @@ pub fn load(path: &Path, data_base64: Option<&str>) -> Result<Thumb> {
         height,
         protocol_png_b64,
         protocol_png_len,
+        protocol_png_height,
     })
 }
 
@@ -543,17 +548,25 @@ impl Graphics {
     }
 }
 
+/// Kitty keys that show only the rows of an image that are on screen.
+fn kitty_crop(p: &Placement, thumb: &Thumb) -> String {
+    if p.rect.height >= p.rows {
+        return String::new();
+    }
+    let px = |row: u16| (thumb.protocol_png_height as u64 * row as u64 / p.rows as u64) as u32;
+    let top = px(p.skip);
+    let height = px(p.skip + p.rect.height).saturating_sub(top).max(1);
+    format!(",y={top},h={height}")
+}
+
 /// Escape sequences placing a pre-encoded `Thumb` over a cell rectangle, with the cursor
 /// saved and restored. Does zero image resizing or PNG encoding on the UI thread.
 pub fn protocol_image(
     kind: Graphics,
-    id: u32,
+    p: &Placement,
     thumb: &Thumb,
-    x: u16,
-    y: u16,
-    cols: u16,
-    rows: u16,
 ) -> Option<String> {
+    let (id, Rect { x, y, width: cols, height: rows }) = (p.id, p.rect);
     if kind == Graphics::Halfblocks || cols == 0 || rows == 0 {
         return None;
     }
@@ -562,6 +575,7 @@ pub fn protocol_image(
     match kind {
         Graphics::Halfblocks => return None,
         Graphics::Kitty => {
+            let crop = kitty_crop(p, thumb);
             let chunks = data.as_bytes().chunks(4096);
             let count = chunks.len();
             for (i, chunk) in chunks.enumerate() {
@@ -569,7 +583,7 @@ pub fn protocol_image(
                 let chunk = std::str::from_utf8(chunk).ok()?;
                 if i == 0 {
                     out.push_str(&format!(
-                        "\x1b_Ga=T,f=100,q=2,C=1,i={id},p=1,c={cols},r={rows},m={more};{chunk}\x1b\\"
+                        "\x1b_Ga=T,f=100,q=2,C=1,i={id},p=1,c={cols},r={rows}{crop},m={more};{chunk}\x1b\\"
                     ));
                 } else {
                     out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
@@ -588,17 +602,16 @@ pub fn protocol_image(
 /// Reposition an already-uploaded Kitty image (`a=p`) without re-transmitting PNG bytes.
 pub fn protocol_reposition(
     kind: Graphics,
-    id: u32,
-    x: u16,
-    y: u16,
-    cols: u16,
-    rows: u16,
+    p: &Placement,
+    thumb: &Thumb,
 ) -> Option<String> {
+    let (id, Rect { x, y, width: cols, height: rows }) = (p.id, p.rect);
     if kind != Graphics::Kitty || cols == 0 || rows == 0 {
         return None;
     }
+    let crop = kitty_crop(p, thumb);
     Some(format!(
-        "\x1b_Ga=d,d=i,i={id},p=1,q=2\x1b\\\x1b7\x1b[{};{}H\x1b_Ga=p,C=1,i={id},p=1,c={cols},r={rows},q=2\x1b\\\x1b8",
+        "\x1b_Ga=d,d=i,i={id},p=1,q=2\x1b\\\x1b7\x1b[{};{}H\x1b_Ga=p,C=1,i={id},p=1,c={cols},r={rows}{crop},q=2\x1b\\\x1b8",
         y + 1,
         x + 1
     ))
@@ -684,18 +697,31 @@ mod tests {
             width: 1200,
             height: 800,
             protocol_png_b64: "iVBORw0KGgo=".into(),
+            protocol_png_height: 800,
             protocol_png_len: 8,
         };
-        let kitty = protocol_image(Graphics::Kitty, 0xC500, &thumb, 5, 3, 24, 8).unwrap();
+        let at = |y, height, skip| Placement {
+            id: 0xC500,
+            path: PathBuf::new(),
+            rect: Rect::new(5, y, 24, height),
+            skip,
+            rows: 8,
+        };
+        let kitty = protocol_image(Graphics::Kitty, &at(3, 8, 0), &thumb).unwrap();
         assert!(kitty.starts_with("\x1b7\x1b[4;6H\x1b_Ga=T,f=100,q=2,C=1,i=50432,p=1,c=24,r=8,"));
         assert!(kitty.ends_with("\x1b8"));
-        let moved = protocol_reposition(Graphics::Kitty, 0xC500, 5, 2, 24, 8).unwrap();
+        let moved = protocol_reposition(Graphics::Kitty, &at(2, 8, 0), &thumb).unwrap();
         assert!(moved.contains("a=d,d=i,i=50432,p=1"));
         assert!(moved.contains("a=p,C=1,i=50432,p=1,c=24,r=8"));
-        let iterm = protocol_image(Graphics::Iterm, 0xC500, &thumb, 5, 3, 24, 8).unwrap();
+        let iterm = protocol_image(Graphics::Iterm, &at(3, 8, 0), &thumb).unwrap();
         assert!(iterm.contains("\x1b]1337;File=inline=1;"));
         assert!(iterm.contains("width=24;height=8;preserveAspectRatio=1:"));
-        assert_eq!(protocol_image(Graphics::Halfblocks, 1, &thumb, 0, 0, 10, 5), None);
+        assert_eq!(protocol_image(Graphics::Halfblocks, &at(3, 8, 0), &thumb), None);
+        // Three of eight rows scrolled off the top, then two off the bottom.
+        let cut = protocol_reposition(Graphics::Kitty, &at(0, 5, 3), &thumb).unwrap();
+        assert!(cut.contains("c=24,r=5,y=300,h=500,"), "{cut}");
+        let cut = protocol_image(Graphics::Kitty, &at(9, 6, 0), &thumb).unwrap();
+        assert!(cut.contains("c=24,r=6,y=0,h=600,"), "{cut}");
         assert_eq!(
             protocol_hide(Graphics::Kitty, 0xC500).as_deref(),
             Some("\x1b_Ga=d,d=i,i=50432,p=1,q=2\x1b\\")

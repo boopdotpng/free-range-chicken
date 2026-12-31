@@ -46,9 +46,13 @@ fn fade_in(buf: &mut Buffer, rows: &[Rect], cx: &Cx) {
                 left = f.chars;
                 k = age.as_secs_f64() / INK_FADE.as_secs_f64();
             }
+            left -= 1;
+            if crate::math::Unrender::is_tile(cell.symbol()) {
+                // Fading some cells of a formula would cut it into pieces.
+                continue;
+            }
             let full = if cell.fg == Color::Reset { ink() } else { cell.fg };
             cell.fg = blend(dim(), full, k);
-            left -= 1;
         }
     }
 }
@@ -536,7 +540,8 @@ impl Component for TranscriptView {
             }
             let mut prose_rows: Vec<Rect> = Vec::new();
             let mut end_shown = false;
-            let mut img_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
+            // Where each image starts to show, and how many of its rows are above that.
+            let mut img_top: Vec<Option<(u16, u16)>> = vec![None; cached.laid.images.len()];
             let mut img_vis: Vec<u16> = vec![0; cached.laid.images.len()];
             let mut hit_top: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
             let mut hit_bot: Vec<Option<u16>> = vec![None; cached.laid.images.len()];
@@ -564,9 +569,7 @@ impl Component for TranscriptView {
                 }
                 for (k, img_box) in cached.laid.images.iter().enumerate() {
                     if li >= img_box.row_start && li < img_box.row_start + img_box.rows as usize {
-                        if li == img_box.row_start {
-                            img_top[k] = Some(sy);
-                        }
+                        img_top[k].get_or_insert((sy, (li - img_box.row_start) as u16));
                         img_vis[k] += 1;
                     }
                     if li >= img_box.block_start && li < img_box.block_start + img_box.block_rows {
@@ -620,19 +623,22 @@ impl Component for TranscriptView {
                         true,
                     ));
                 }
-                // Place a crisp Retina Kitty/iTerm2 image whenever all interior rows fit on screen.
+                // Place a crisp Retina image over the rows on screen. iTerm2 can't show part of
+                // one, so there it has to fit.
                 if cx.graphics != Graphics::Halfblocks
                     && img_box.ready
-                    && let Some(sy) = img_top[k]
-                    && img_vis[k] == img_box.rows
+                    && let Some((sy, skip)) = img_top[k]
+                    && (img_vis[k] == img_box.rows || cx.graphics == Graphics::Kitty)
                     && cx.gallery.thumb(&img_box.path).is_some()
                 {
                     let x = area.x + TRANSCRIPT_MARGIN + img_box.col_start;
-                    if x + img_box.cols <= area.right() && sy + img_box.rows <= bottom {
+                    if x + img_box.cols <= area.right() && sy + img_vis[k] <= bottom {
                         canvas.placements.push(Placement {
                             id: INLINE_IMAGE_BASE + (i as u32) * 32 + k as u32,
                             path: img_box.path.clone(),
-                            rect: Rect::new(x, sy, img_box.cols, img_box.rows),
+                            rect: Rect::new(x, sy, img_box.cols, img_vis[k]),
+                            skip,
+                            rows: img_box.rows,
                         });
                     }
                 }

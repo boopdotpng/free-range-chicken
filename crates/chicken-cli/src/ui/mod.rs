@@ -110,7 +110,12 @@ pub struct Link {
 pub struct Placement {
     pub id: u32,
     pub path: PathBuf,
+    /// The cells it covers. When it is partly scrolled away, only the rows that show.
     pub rect: Rect,
+    /// Rows of the image above `rect`.
+    pub skip: u16,
+    /// Rows the whole image takes.
+    pub rows: u16,
 }
 
 /// The frame being drawn plus what ratatui can't express: links, protocol images, the cursor.

@@ -101,6 +101,8 @@ impl Component for ImagePreview {
                 id: PREVIEW_ID,
                 path: path.clone(),
                 rect: Rect::new(rect.x + 1, rect.y + 1, w - 2, h - 2),
+                skip: 0,
+                rows: h - 2,
             });
         }
     }

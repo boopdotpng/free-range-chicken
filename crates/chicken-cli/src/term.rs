@@ -432,20 +432,13 @@ impl Term {
                             continue;
                         }
                         let (p, _) = &entry;
-                        let Rect { x, y, width, height } = p.rect;
+                        let Some(thumb) = gallery.thumb(&p.path) else { continue };
                         let already_uploaded = self
                             .kitty_uploaded
                             .iter()
                             .any(|(id, path)| *id == p.id && *path == p.path);
                         if already_uploaded {
-                            if let Some(s) = images::protocol_reposition(
-                                Graphics::Kitty,
-                                p.id,
-                                x,
-                                y,
-                                width,
-                                height,
-                            ) {
+                            if let Some(s) = images::protocol_reposition(Graphics::Kitty, p, &thumb) {
                                 seq.push_str(&s);
                                 touch_kitty(&mut self.kitty_uploaded, p.id, &p.path);
                                 retained.push(entry);
@@ -459,16 +452,7 @@ impl Term {
                                 seq.push_str(&s);
                             }
                         }
-                        let Some(thumb) = gallery.thumb(&p.path) else { continue };
-                        let Some(s) = images::protocol_image(
-                            Graphics::Kitty,
-                            p.id,
-                            &thumb,
-                            x,
-                            y,
-                            width,
-                            height,
-                        ) else {
+                        let Some(s) = images::protocol_image(Graphics::Kitty, p, &thumb) else {
                             continue;
                         };
                         seq.push_str(&s);
@@ -501,17 +485,8 @@ impl Term {
                         self.deferred_iterm = false;
                         let mut seq = String::new();
                         want.retain(|(p, _)| {
-                            let Rect { x, y, width, height } = p.rect;
                             let Some(thumb) = gallery.thumb(&p.path) else { return false };
-                            let Some(s) = images::protocol_image(
-                                Graphics::Iterm,
-                                p.id,
-                                &thumb,
-                                x,
-                                y,
-                                width,
-                                height,
-                            ) else {
+                            let Some(s) = images::protocol_image(Graphics::Iterm, p, &thumb) else {
                                 return false;
                             };
                             seq.push_str(&s);

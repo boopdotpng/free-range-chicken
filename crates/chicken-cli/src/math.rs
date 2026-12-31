@@ -30,6 +30,8 @@ const MIN_SCALE: f64 = 0.6;
 const SNUG: f64 = 0.87;
 /// How many formulas we count on the terminal remembering. It keeps 1024.
 const MAX_LIVE: usize = 1000;
+/// How many measurements to remember.
+const MAX_SIZES: usize = 8192;
 /// Stands in for the nth formula while Markdown is parsed.
 const MARK: u32 = 0xF0000;
 const MAX_MARKS: usize = 0x1000;
@@ -46,6 +48,8 @@ struct Store {
     ids: HashMap<Formula, u32>,
     formulas: HashMap<u32, Formula>,
     next: u32,
+    /// The unfinished formula last shown: its source so far, and what was typeset.
+    partial: Option<(String, String)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -82,6 +86,20 @@ pub fn set_cell_size(width: f64, height: f64) {
     }
 }
 
+fn size(store: &mut Store, src: &str, display: bool) -> Option<(f64, f64)> {
+    let key = (src.to_owned(), display);
+    if let Some(size) = store.sizes.get(&key) {
+        return *size;
+    }
+    // Every step of a streamed formula ends up here.
+    if store.sizes.len() >= MAX_SIZES {
+        store.sizes.clear();
+    }
+    let size = measure(src, display);
+    store.sizes.insert(key, size);
+    size
+}
+
 fn measure(src: &str, display: bool) -> Option<(f64, f64)> {
     let style = if display { MathStyle::Display } else { MathStyle::Text };
     let measured = std::panic::catch_unwind(|| {
@@ -103,8 +121,19 @@ pub fn tiles(src: &str, max_cols: usize) -> Option<Vec<String>> {
 
 /// The cells that show `src` within a line of text, or `None` to show the source instead.
 pub fn inline_tiles(src: &str, max_cols: usize) -> Option<String> {
-    let rows = ENABLED.load(Ordering::Relaxed).then(|| place(src, false, max_cols)).flatten()?;
-    rows.into_iter().next()
+    ENABLED.load(Ordering::Relaxed).then(|| place_inline(src, max_cols)).flatten()
+}
+
+fn place_inline(src: &str, max_cols: usize) -> Option<String> {
+    let rows = place(src, false, max_cols).or_else(|| {
+        // Display style is too tall for a line of text.
+        let compact = src
+            .replace("\\displaystyle", "\\textstyle")
+            .replace("\\dfrac", "\\tfrac")
+            .replace("\\limits", "\\nolimits");
+        (compact != src).then(|| place(&compact, false, max_cols)).flatten()
+    });
+    rows?.into_iter().next()
 }
 
 fn place(src: &str, display: bool, max_cols: usize) -> Option<Vec<String>> {
@@ -112,15 +141,7 @@ fn place(src: &str, display: bool, max_cols: usize) -> Option<Vec<String>> {
         return None;
     }
     let mut store = store();
-    let key = (src.to_owned(), display);
-    let (w, h) = match store.sizes.get(&key) {
-        Some(size) => *size,
-        None => {
-            let size = measure(src, display);
-            store.sizes.insert(key, size);
-            size
-        }
-    }?;
+    let (w, h) = size(&mut store, src, display)?;
     let max = max_cols.min(BASE as usize) as f64;
     let aspect = ASPECT.load(Ordering::Relaxed) as f64 / 1000.;
     let mut scale = (max / (w * EM_COLS)).min(1.);
@@ -343,27 +364,199 @@ impl Extracted {
     }
 }
 
-/// While a message streams, hide a formula that isn't finished instead of showing its source
-/// for a moment.
-pub fn hide_open(text: &str) -> &str {
+/// While a message streams, close the formula that isn't finished so it can be shown as it
+/// grows, or leave it out until there is something to show.
+pub fn close_open(text: &str) -> Cow<'_, str> {
     if !maybe(text) {
-        return text;
+        return Cow::Borrowed(text);
     }
     let mut pos = 0;
     while let Some(open) = find_open(text, pos) {
+        let body = &text[open.start + open.len..];
         match open.end {
             Some(end) => pos = end,
             // Something this long, or with a paragraph break, was never a formula.
-            None if !open.likely
-                || text.len() - open.start > MAX_SOURCE
-                || text[open.start..].contains("\n\n") =>
-            {
+            None if !open.likely || body.len() > MAX_SOURCE || body.contains("\n\n") => {
                 pos = open.start + open.len;
             }
-            None => return text[..open.start].trim_end(),
+            None => {
+                let before = &text[..open.start];
+                let delimiter = &text[open.start..open.start + open.len];
+                let body = clean(body);
+                // What follows a lone dollar sign could still be a shell variable.
+                let unsure = open.len == 1
+                    && (!body.contains(['\\', '^', '_', '=', '{'])
+                        || body.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
+                let shown = if unsure {
+                    None
+                } else if ENABLED.load(Ordering::Relaxed) {
+                    complete(&body, open.display)
+                } else {
+                    // The source is shown, so it only has to stay inside its delimiters.
+                    let body = body.trim_end_matches(['\\', '$']).trim_end();
+                    (!body.is_empty()).then(|| body.to_owned())
+                };
+                let Some(shown) = shown else { return Cow::Borrowed(before.trim_end()) };
+                let close = match delimiter {
+                    "\\[" => "\\]",
+                    "\\(" => "\\)",
+                    dollars => dollars,
+                };
+                return Cow::Owned(format!("{before}{delimiter}{shown}{close}"));
+            }
         }
     }
-    text
+    Cow::Borrowed(text)
+}
+
+/// Something open in LaTeX, and so what closes it.
+#[derive(Clone)]
+enum Group {
+    /// An argument, with how many more its command takes after it.
+    Brace(usize),
+    Left,
+    Env(String),
+}
+
+/// A place to cut a formula.
+struct Cut {
+    end: usize,
+    groups: Vec<Group>,
+    /// How many arguments the command before it still takes.
+    args: usize,
+}
+
+/// Commands that take two arguments, which mean nothing with one.
+const TWO_ARGS: [&str; 13] = [
+    "frac", "dfrac", "tfrac", "cfrac", "binom", "dbinom", "tbinom", "stackrel", "overset",
+    "underset", "textcolor", "colorbox", "raisebox",
+];
+
+/// How far back to look for a prefix that can be typeset.
+const MAX_BACK: usize = 24;
+
+/// Turn the beginning of a formula into one that can be typeset, by closing what is open and
+/// leaving out what can't be shown yet.
+fn complete(src: &str, display: bool) -> Option<String> {
+    let mut found = None;
+    'cuts: for Cut { end, groups, args } in cuts(src).into_iter().rev() {
+        let head = src[..end].trim_end();
+        let mut tail = "{}".repeat(args);
+        for group in groups.iter().rev() {
+            match group {
+                Group::Brace(args) => tail.push_str(&format!("}}{}", "{}".repeat(*args))),
+                Group::Left => tail.push_str("\\right."),
+                Group::Env(name) => tail.push_str(&format!("\\end{{{name}}}")),
+            }
+        }
+        // Any other command may still be waiting for an argument.
+        for args in ["", "{}"] {
+            let candidate = format!("{head}{args}{tail}");
+            if size(&mut store(), &candidate, display).is_some() {
+                found = Some(candidate);
+                break 'cuts;
+            }
+        }
+    }
+    let mut store = store();
+    if let Some(found) = found {
+        store.partial = Some((src.to_owned(), found.clone()));
+        return Some(found);
+    }
+    // Keep showing what there was rather than blinking.
+    let (before, shown) = store.partial.as_ref()?;
+    src.starts_with(before.as_str()).then(|| shown.clone())
+}
+
+/// The last places `src` can be cut without splitting a token, with the groups open there.
+fn cuts(src: &str) -> VecDeque<Cut> {
+    let bytes = src.as_bytes();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut cuts = VecDeque::new();
+    let mut args = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let letters = bytes[i + 1..].iter().take_while(|b| b.is_ascii_alphabetic()).count();
+                let name = &src[i + 1..i + 1 + letters];
+                i += 1 + letters;
+                if letters == 0 {
+                    // A one character command, like `\\` or `\{`.
+                    let Some(c) = src[i..].chars().next() else { break };
+                    i += c.len_utf8();
+                } else if i == bytes.len() {
+                    // The rest of its name may be on the way.
+                    break;
+                }
+                args = args.saturating_sub(1);
+                match name {
+                    name if TWO_ARGS.contains(&name) => args = 2,
+                    "left" | "right" => {
+                        let Some(end) = delimiter(src, i) else { break };
+                        i = end;
+                        if name == "left" {
+                            groups.push(Group::Left);
+                        } else if matches!(groups.last(), Some(Group::Left)) {
+                            groups.pop();
+                        }
+                    }
+                    "begin" | "end" => {
+                        let Some(len) = src[i..].find('}') else { break };
+                        let env = src[i..i + len].trim_start().trim_start_matches('{');
+                        i += len + 1;
+                        if name == "begin" {
+                            groups.push(Group::Env(env.to_owned()));
+                        } else if matches!(groups.last(), Some(Group::Env(_))) {
+                            groups.pop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b'{' => {
+                groups.push(Group::Brace(args.saturating_sub(1)));
+                args = 0;
+                i += 1;
+            }
+            b'}' => {
+                if let Some(Group::Brace(more)) = groups.last() {
+                    args = *more;
+                    groups.pop();
+                }
+                i += 1;
+            }
+            // Nothing to attach yet.
+            b'^' | b'_' => {
+                i += 1;
+                continue;
+            }
+            b' ' => i += 1,
+            _ => {
+                args = args.saturating_sub(1);
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        cuts.push_back(Cut { end: i, groups: groups.clone(), args });
+        if cuts.len() > MAX_BACK {
+            cuts.pop_front();
+        }
+    }
+    cuts
+}
+
+/// The end of the delimiter that follows `\left` or `\right`.
+fn delimiter(src: &str, from: usize) -> Option<usize> {
+    let rest = src[from..].trim_start();
+    let start = src.len() - rest.len();
+    let Some(command) = rest.strip_prefix('\\') else {
+        return Some(start + rest.chars().next()?.len_utf8());
+    };
+    let letters = command.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if letters == 0 {
+        return Some(start + 1 + command.chars().next()?.len_utf8());
+    }
+    (letters < command.len()).then_some(start + 1 + letters)
 }
 
 struct Open {
@@ -582,25 +775,97 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_formulas_are_hidden_while_streaming() {
-        assert_eq!(hide_open("So:\n\n\\[ \\frac{a}"), "So:");
-        assert_eq!(hide_open("So:\n$$ x"), "So:");
-        assert_eq!(hide_open(r"\[x\] then \[y"), r"\[x\] then");
-        assert_eq!(hide_open(r"where $\alpha + "), "where");
-        assert_eq!(hide_open(r"where \(a + "), "where");
-        for whole in ["costs $5 a", "set $HOME to", "$x$ is"] {
-            assert_eq!(hide_open(whole), whole);
+    fn unfinished_formulas_close_while_streaming() {
+        // Where the source is shown, it streams as it is.
+        assert_eq!(close_open("So:\n\n\\[ \\frac{a}"), "So:\n\n\\[\\frac{a}\\]");
+        assert_eq!(close_open("So:\n$$ x \\"), "So:\n$$x$$");
+        assert_eq!(close_open(r"where \(a + "), r"where \(a +\)");
+        assert_eq!(close_open(r"\[x\] then \["), r"\[x\] then");
+        assert_eq!(close_open("the $HOME_D"), "the");
+        for whole in ["costs $5 a", "set $HOME to", "$x$ is", "plain", r"\[x\] done", "kill $$ now", "`\\[`", "\\[ no\n\nsuch formula"] {
+            assert_eq!(close_open(whole), whole);
         }
-        for whole in ["plain", r"\[x\] done", "kill $$ now", "`\\[`", "\\[ no\n\nsuch formula"] {
-            assert_eq!(hide_open(whole), whole);
+    }
+
+    #[test]
+    fn completes_the_beginning_of_a_formula() {
+        let done = |src| complete(src, true).unwrap();
+        assert_eq!(done(r"\frac{a"), r"\frac{a}{}");
+        assert_eq!(done(r"\frac{a}{b"), r"\frac{a}{b}");
+        assert_eq!(done(r"\frac{\sqrt{a"), r"\frac{\sqrt{a}}{}");
+        assert_eq!(done(r"\frac12"), r"\frac12");
+        assert_eq!(done(r"x^"), "x");
+        assert_eq!(done(r"x + \alp"), "x +");
+        assert_eq!(done(r"\sqrt{\left( x"), r"\sqrt{\left( x\right.}");
+        assert_eq!(done(r"\left\langle x \right\ran"), r"\left\langle x\right.");
+        assert_eq!(done(r"\begin{aligned} a &= b \\ c"), r"\begin{aligned} a &= b \\ c\end{aligned}");
+        assert_eq!(done(r"a \begin{pma"), "a");
+        assert!(complete(r"\fra", true).is_none());
+    }
+
+    #[test]
+    fn formulas_grow_steadily_as_they_stream() {
+        for src in STREAMED {
+            assert!(measure(src, true).is_some(), "{src}");
+            let (mut started, mut last) = (false, 0);
+            for (i, _) in src.char_indices().skip(1) {
+                let Some(shown) = complete(&src[..i], true) else {
+                    assert!(!started, "vanished at {:?}", &src[..i]);
+                    continue;
+                };
+                started = true;
+                // Never falls far behind what has arrived.
+                assert!(i < 30 || shown.len() + 40 > i, "stuck at {:?}: {shown:?}", &src[..i]);
+                assert!(shown.len() + 40 > last, "shrank at {:?}: {shown:?}", &src[..i]);
+                last = shown.len();
+            }
         }
+    }
+
+    const STREAMED: [&str; 6] = [
+        r"\boxed{\left\langle\prod_{k=1}^{n}\phi(x_k)\right\rangle=\left.\frac{1}{\mathcal{Z}[0]}\frac{\delta^n\mathcal{Z}[J]}{\delta J(x_1)\,\delta J(x_2)\cdots\delta J(x_n)}\right|_{J=0}}",
+        r"\begin{aligned} \nabla\cdot\mathbf{E} &= \frac{\rho}{\varepsilon_0} \\[4pt] \nabla\times\mathbf{B} &= \mu_0\mathbf{J}+\mu_0\varepsilon_0\frac{\partial\mathbf{E}}{\partial t} \end{aligned}",
+        r"f(x)=\begin{cases} 1 & \text{if } x = 0 \\ \displaystyle\sum_{k=1}^{\infty} \frac{1}{k^2} & \text{otherwise} \end{cases}",
+        r"\left[\begin{array}{cc|c} 1 & 0 & a \\ \hline 0 & 1 & \sqrt[3]{b} \end{array}\right]^{-1}",
+        r"\underbrace{a+\cdots+z}_{26}\xrightarrow{\;f\;}\color{red}{\widehat{xyz}}\in\mathbb{R}^{n\times m}",
+        r"\operatorname*{arg\,min}_{\theta\in\Theta}\;\mathbb{E}_{x\sim p}\bigl[\lVert f_\theta(x)-y\rVert_2^2\bigr]",
+    ];
+
+    #[test]
+    fn tall_inline_formulas_use_a_compact_form() {
+        let src = r"\displaystyle\sum_{k=1}^{\infty}\frac{1}{k^2}=\frac{\pi^2}{6}";
+        assert!(place(src, false, 80).is_none());
+        assert!(place_inline(src, 80).is_some());
+    }
+
+    #[test]
+    fn malformed_formulas_are_not_guessed_at() {
+        // Either could mean more than one thing, so the source is shown.
+        assert!(place(r"\sqrt{a}+b}", true, 80).is_none());
+        assert!(place(r"\sqrt{a+b", true, 80).is_none());
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn streaming_cost() {
+        let (mut n, mut worst) = (0, std::time::Duration::ZERO);
+        let all = std::time::Instant::now();
+        for src in STREAMED {
+            for (i, _) in src.char_indices() {
+                let t = std::time::Instant::now();
+                complete(&src[..i], true);
+                worst = worst.max(t.elapsed());
+                n += 1;
+            }
+        }
+        println!("{n} updates, mean {:?}, worst {worst:?}", all.elapsed() / n);
     }
 
     #[test]
     fn every_streamed_prefix_is_safe() {
         let text = "é \\[ \\text{ü}\\\\[1pt] x \\] `\\[` $$\n$$y$$ $é$ $\\ü$ \\(ö\\) \\";
         for (i, _) in text.char_indices() {
-            hide_open(&text[..i]);
+            close_open(&text[..i]);
             Extracted::take(&text[..i]);
         }
     }

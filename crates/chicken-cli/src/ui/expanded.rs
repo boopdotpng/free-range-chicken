@@ -90,6 +90,8 @@ impl Component for ExpandedImage {
                 id: EXPANDED_ID,
                 path: self.path.clone(),
                 rect: Rect::new(img_x + 1, img_y + 1, img_w - 2, img_h - 2),
+                skip: 0,
+                rows: img_h - 2,
             });
         }
     }
